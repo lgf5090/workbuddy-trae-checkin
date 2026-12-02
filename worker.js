@@ -6,10 +6,15 @@
  * 按 trae: / wb: / qoder: 前缀隔离，互不干扰。
  *
  * 代码结构（四段）：
- *   1. Trae 模块      设备身份、抖音扫码授权、签到与积分查询
- *   2. WorkBuddy 模块 扫码授权、令牌轮换、签到
- *   3. Qoder 模块     设备授权（PKCE）、令牌续期、活动领取（国内版）
- *   4. 外壳           绑定适配 + 路由分发 + 控制台页面
+ *   1. Trae 模块      设备身份、抖音扫码授权、签到与积分查询（国内版）
+ *   2. WorkBuddy 模块 扫码授权、令牌轮换、签到（国内版 / 国际版）
+ *   3. Qoder 模块     设备授权（PKCE）、令牌续期、活动领取（国内版 / 国际版）
+ *   4. 外壳           绑定适配 + 路由分发 + 控制台页面 + 积分统计
+ *
+ * 签到策略：
+ *   默认「先查后签」——本地记着今天已签、或服务端状态已是 checked，就直接跳过，
+ *   不再提交 claim；只有「强制重签」才会忽略这些判断重新提交一次。
+ *   每次运行的结果会按天写进 stat:YYYY-MM，统计页只读这份记录，不额外打平台接口。
  *
  * 环境绑定（三个平台共用一个 KV，按 trae: / wb: / qoder: 前缀隔离）：
  *
@@ -21,13 +26,14 @@
  * 只认这几个名字，不需要按平台拆成多份绑定。
  *
  * 路由：
- *   /                     控制台（Trae / WorkBuddy / Qoder 三个标签页）
+ *   /                     控制台（Trae / WorkBuddy / Qoder / 统计 四个标签页）
  *   /cron                 定时入口，三个平台依次签到
  *   /api/ping             密码校验
  *   /api/run-all          三个平台一起签
- *   /trae/api/*           Trae 的管理接口
- *   /wb/api/*             WorkBuddy 的管理接口
- *   /qoder/api/*          Qoder 的管理接口
+ *   /api/stats?days=30    积分统计（只读 KV，不触发平台请求）
+ *   /trae/api/*           Trae 的管理接口（含 run-one 单账号签到）
+ *   /wb/api/*             WorkBuddy 的管理接口（含 run-one）
+ *   /qoder/api/*          Qoder 的管理接口（含 run-one）
  *   /oauth/callback       Trae 扫码回调（授权链接里写死这个路径，必须在根）
  *
  * Cron 配置（Cloudflare 的 cron 走 UTC，比北京时间慢 8 小时）：
@@ -547,6 +553,47 @@ function cooldownMinutes() {
 }
 
 /* ------------------------------------------------------------------ */
+/* 每日统计埋点                                                        */
+/*                                                                     */
+/* 只记「结果」不记「令牌」：一条 stat:YYYY-MM 里按天、按账号存        */
+/*   [状态, 当日到账, 余额, 备注]                                       */
+/* 一个月一条键，读统计最多只翻 3~4 个键，不会把 KV 读配额打满。       */
+/* 写失败绝不影响签到主流程。                                           */
+/* ------------------------------------------------------------------ */
+
+const STAT_TTL = 300 * 86400;
+
+async function recordStats(env, results, day = bjDay()) {
+  const rows = (results || []).filter((r) => r && r.id);
+  if (!rows.length) return;
+  const key = 'stat:' + day.slice(0, 7);
+  try {
+    let box = {};
+    const raw = await env.TRAE_KV.get(key);
+    if (raw) box = JSON.parse(raw) || {};
+    const bucket = box[day] || (box[day] = {});
+    for (const r of rows) {
+      const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
+      const bal = Number(r.credits);
+      const label = String(r.label || '').slice(0, 40);
+      const prev = bucket[r.id];
+      const prevPt = prev ? Number(prev[1]) || 0 : 0;
+      const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
+      // 同一天可能跑好几轮：后面那轮多半是「已签跳过」，
+      // 不能把前面已经记下的到账覆盖成 0，否则趋势图会凭空少一天。
+      if (prev && prevPt > pt) {
+        bucket[r.id] = [prev[0], prevPt, prev[2] ?? balNow, prev[3] || label];
+      } else {
+        bucket[r.id] = [String(r.state || ''), pt, balNow, label];
+      }
+    }
+    await env.TRAE_KV.put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
+  } catch {
+    /* 统计是旁路，坏了不影响签到 */
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* 单个账号的完整签到流程                                               */
 /* ------------------------------------------------------------------ */
 
@@ -587,7 +634,24 @@ async function signinOne(env, acct, { force = false } = {}) {
     }
   }
 
-  // 2) 提交签到（鉴权类错误刷新一次再试）
+  // 2) 先只读查一次今日状态：服务端说已签就直接收工，不再提交 claim。
+  //    既省掉一次无用的写入请求，也避免把「今天已经签过」当成失败去重试。
+  if (!force) {
+    const st0 = await statusOf(token, acct).catch(() => null);
+    if (st0 && st0.ok && st0.checked) {
+      acct.lastState = 'already';
+      acct.lastMsg = '今日已签（状态查询确认）';
+      acct.lastOkDate = today;
+      acct.cooldownUntil = 0;
+      acct.checkedIn = true;
+      if (typeof st0.credits === 'number') acct.credits = st0.credits;
+      acct.lastRun = now;
+      await putAccount(env, acct);
+      return { ...base, state: 'already', msg: '今日已签', credits: acct.credits ?? null };
+    }
+  }
+
+  // 3) 提交签到（鉴权类错误刷新一次再试）
   let res = await claim(token, acct);
 
   if (AUTH_FAIL_CODES.includes(res.code)) {
@@ -610,7 +674,7 @@ async function signinOne(env, acct, { force = false } = {}) {
 
   acct.lastRun = now;
 
-  // 3) 限流：换个假设备号也没用，9074 会原样返回，按账号冷却等下轮
+  // 4) 限流：换个假设备号也没用，9074 会原样返回，按账号冷却等下轮
   if (res.code === CODE_RATE || res.status === 429 || res.status >= 500) {
     const mins = cooldownMinutes();
     acct.cooldownUntil = now + mins * 60000;
@@ -620,7 +684,7 @@ async function signinOne(env, acct, { force = false } = {}) {
     return { ...base, state: 'rate', msg: acct.lastMsg };
   }
 
-  // 4) 今日已签
+  // 5) 今日已签
   if (res.code === CODE_ALREADY) {
     acct.lastState = 'already';
     acct.lastMsg = '今日已签';
@@ -635,7 +699,7 @@ async function signinOne(env, acct, { force = false } = {}) {
     return { ...base, state: 'already', msg: '今日已签', credits: acct.credits ?? null };
   }
 
-  // 5) 其它失败
+  // 6) 其它失败
   if (res.code !== CODE_OK) {
     acct.lastState = 'error';
     acct.lastMsg = `签到失败 code=${res.code} ${res.msg ?? ''}`.trim();
@@ -643,7 +707,7 @@ async function signinOne(env, acct, { force = false } = {}) {
     return { ...base, state: 'error', msg: acct.lastMsg };
   }
 
-  // 6) code=0 未必真到账：用同一 deviceId 回查 checked_in 是否翻转
+  // 7) code=0 未必真到账：用同一 deviceId 回查 checked_in 是否翻转
   let confirmed = false;
   let credits = null;
   try {
@@ -799,6 +863,7 @@ async function handleRun(request, env, force) {
       results.push({ id: a.id, label: a.label, state: 'error', msg: e.message });
     }
   }
+  await recordStats(env, results);
   return json({
     at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     accounts: results.length,
@@ -808,6 +873,29 @@ async function handleRun(request, env, force) {
     cooling: results.filter((r) => ['rate', 'cooldown', 'pending'].includes(r.state)).length,
     results,
   });
+}
+
+/**
+ * 单账号签到：控制台每一行的「签到 / 重签」按钮走这里。
+ * force=false 时已签、冷却中都会直接跳过；force=true 忽略本地记录再提交一次。
+ */
+async function handleRunOne(request, env) {
+  const body = await readBody(request);
+  const id = String(body.id ?? '').trim();
+  const force = body.force === true || body.force === 1 || body.force === '1';
+  if (!id) return json({ error: '缺少 id' }, 400);
+
+  const acct = await getAccount(env, id);
+  if (!acct) return json({ error: '账号不存在' }, 404);
+
+  let r;
+  try {
+    r = await signinOne(env, acct, { force });
+  } catch (e) {
+    r = { id: acct.id, label: acct.label, state: 'error', msg: e.message };
+  }
+  await recordStats(env, [r]);
+  return json(r);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1199,6 +1287,7 @@ function oauthPage(title, detail, ok, label = '') {
   const html =
     '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escHtml(title) + '</title>' +
+    '<link rel="icon" type="image/svg+xml" href="/favicon.svg">' +
     '<style>*{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;' +
     'font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;' +
     'background:#eef1f5;color:#0c141d;padding:24px}' +
@@ -1405,6 +1494,7 @@ const __mod = {
         const force = url.searchParams.get('force') === '1';
         return handleRun(request, env, force);
       }
+      if (path === '/api/run-one' && method === 'POST') return handleRunOne(request, env);
 
       return json({ error: 'not found' }, 404);
     } catch (e) {
@@ -1417,15 +1507,17 @@ const __mod = {
     ctx.waitUntil(
       (async () => {
         const list = await listAccounts(env);
+        const results = [];
         for (const meta of list) {
           const acct = await getAccount(env, meta.id);
           if (!acct) continue;
           try {
-            await signinOne(env, acct, { force: false });
-          } catch {
-            /* 单账号失败不影响其他账号 */
+            results.push(await signinOne(env, acct, { force: false }));
+          } catch (e) {
+            results.push({ id: acct.id, label: acct.label, state: 'error', msg: e.message });
           }
         }
+        await recordStats(env, results);
       })()
     );
   },
@@ -1444,7 +1536,25 @@ return { fetch: __mod.fetch, scheduled: __mod.scheduled, __internal };
 /* ================================================================== */
 
 const WorkBuddy = (() => {
-const API = 'https://copilot.tencent.com';
+/* 国内版与国际版接口完全同构，只差域名和 X-Domain 头。
+   国际版的活动规则由服务端下发，能不能签以接口返回为准。 */
+const REGIONS = {
+  cn: {
+    key: 'cn',
+    name: '国内版',
+    api: 'https://copilot.tencent.com',
+    domain: 'copilot.tencent.com',
+  },
+  intl: {
+    key: 'intl',
+    name: '国际版',
+    api: 'https://www.workbuddy.ai',
+    domain: 'www.workbuddy.ai',
+  },
+};
+
+/** 老账号没有 region 字段，一律按国内版处理 */
+const regionOf = (key) => REGIONS[key] || REGIONS.cn;
 
 /* ------------------------------------------------------------------ */
 /* 编码工具                                                            */
@@ -1567,18 +1677,56 @@ async function putAccount(env, acct) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 每日统计埋点（与 Trae 同构，只是 KV 前缀不同）                        */
+/* ------------------------------------------------------------------ */
+
+const STAT_TTL = 300 * 86400;
+const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
+
+async function recordStats(env, results, day = bjDay()) {
+  const rows = (results || []).filter((r) => r && r.id);
+  if (!rows.length) return;
+  const key = 'stat:' + day.slice(0, 7);
+  try {
+    let box = {};
+    const raw = await env.WB_KV.get(key);
+    if (raw) box = JSON.parse(raw) || {};
+    const bucket = box[day] || (box[day] = {});
+    for (const r of rows) {
+      const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
+      const bal = Number(r.credits);
+      const label = String(r.label || '').slice(0, 40);
+      const prev = bucket[r.id];
+      const prevPt = prev ? Number(prev[1]) || 0 : 0;
+      const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
+      // 同一天可能跑好几轮：后面那轮多半是「已签跳过」，
+      // 不能把前面已经记下的到账覆盖成 0，否则趋势图会凭空少一天。
+      if (prev && prevPt > pt) {
+        bucket[r.id] = [prev[0], prevPt, prev[2] ?? balNow, prev[3] || label];
+      } else {
+        bucket[r.id] = [String(r.state || ''), pt, balNow, label];
+      }
+    }
+    await env.WB_KV.put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
+  } catch {
+    /* 统计是旁路，坏了不影响签到 */
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* 与 WorkBuddy 服务端交互                                              */
 /* ------------------------------------------------------------------ */
 
-async function wbFetch(path, { method = 'POST', headers = {}, body = '{}', timeout = 20000 } = {}) {
+async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000 } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   try {
-    const res = await fetch(API + path, {
+    const res = await fetch(region.api + path, {
       method,
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': 'workbuddy-signin-worker/1.0',
+        'X-Domain': region.domain,
         ...headers,
       },
       body: method === 'GET' ? undefined : body,
@@ -1601,12 +1749,11 @@ async function wbFetch(path, { method = 'POST', headers = {}, body = '{}', timeo
  * 用 refresh_token 换新的双令牌。
  * 注意：refreshToken 会轮换，先前签发的随即失效，调用方必须立刻保存新的。
  */
-async function refreshTokens(refreshToken) {
-  const { status, json } = await wbFetch('/v2/plugin/auth/token/refresh', {
+async function refreshTokens(refreshToken, region = REGIONS.cn) {
+  const { status, json } = await wbFetch(region, '/v2/plugin/auth/token/refresh', {
     headers: {
       'X-Refresh-Token': refreshToken,
       'X-Auth-Refresh-Source': 'plugin',
-      'X-Domain': 'copilot.tencent.com',
     },
   });
 
@@ -1632,14 +1779,13 @@ async function refreshTokens(refreshToken) {
  * 扫码登录第一步：向服务端申请一个登录态。
  * 返回的 authUrl 就是官方登录页（微信扫码页），state 用来轮询结果。
  */
-async function requestLoginState() {
-  const { status, json } = await wbFetch('/v2/plugin/auth/state?platform=workbuddy', {
+async function requestLoginState(region = REGIONS.cn) {
+  const { status, json } = await wbFetch(region, '/v2/plugin/auth/state?platform=workbuddy', {
     headers: {
       'X-No-Authorization': 'true',
       'X-No-User-Id': 'true',
       'X-No-Enterprise-Id': 'true',
       'X-No-Department-Info': 'true',
-      'X-Domain': 'copilot.tencent.com',
     },
   });
   if (json?.code !== 0 || !json?.data?.state) {
@@ -1653,8 +1799,9 @@ async function requestLoginState() {
  *   code 11217 → 还在等扫码/确认
  *   code 0     → 已经拿到令牌
  */
-async function pollLoginToken(state) {
+async function pollLoginToken(state, region = REGIONS.cn) {
   const { status, json } = await wbFetch(
+    region,
     `/v2/plugin/auth/token?state=${encodeURIComponent(state)}`,
     {
       method: 'GET',
@@ -1663,7 +1810,6 @@ async function pollLoginToken(state) {
         'X-No-User-Id': 'true',
         'X-No-Enterprise-Id': 'true',
         'X-No-Department-Info': 'true',
-        'X-Domain': 'copilot.tencent.com',
       },
     }
   );
@@ -1673,11 +1819,11 @@ async function pollLoginToken(state) {
 }
 
 /** 尽量取一个昵称当备注名，取不到就算了，不影响登录 */
-async function fetchNickname(at) {
+async function fetchNickname(at, region = REGIONS.cn) {
   try {
-    const { json } = await wbFetch('/v2/accounts', {
+    const { json } = await wbFetch(region, '/v2/accounts', {
       method: 'GET',
-      headers: { ...authHeader(at), 'X-Domain': 'copilot.tencent.com' },
+      headers: authHeader(at),
     });
     const list = json?.data?.accounts ?? json?.data;
     const first = Array.isArray(list) ? list[0] : null;
@@ -1688,15 +1834,17 @@ async function fetchNickname(at) {
 }
 
 /** 把一条令牌落成账号记录（加密存 KV + 更新索引） */
-async function persistAccount(env, { refreshToken, label, accessToken }) {
+async function persistAccount(env, { refreshToken, label, accessToken, region = 'cn' }) {
+  const reg = regionOf(region);
   const id = randomId(9);
   let name = String(label ?? '').trim().slice(0, 40);
-  if (!name && accessToken) name = await fetchNickname(accessToken);
-  if (!name) name = `账号-${id.slice(0, 4)}`;
+  if (!name && accessToken) name = await fetchNickname(accessToken, reg);
+  if (!name) name = `${reg.key === 'intl' ? 'WB Intl' : '账号'}-${id.slice(0, 4)}`;
 
   const acct = {
     id,
     label: name,
+    region: reg.key,
     refreshToken,
     createdAt: Date.now(),
     lastState: 'new',
@@ -1714,8 +1862,8 @@ async function persistAccount(env, { refreshToken, label, accessToken }) {
 
 const authHeader = (at) => ({ Authorization: `Bearer ${at}` });
 
-async function checkinStatus(at) {
-  const { json } = await wbFetch('/v2/billing/meter/checkin-activity-status', {
+async function checkinStatus(at, region = REGIONS.cn) {
+  const { json } = await wbFetch(region, '/v2/billing/meter/checkin-activity-status', {
     headers: authHeader(at),
   });
   if (json?.code !== 0 || !json?.data) {
@@ -1724,8 +1872,8 @@ async function checkinStatus(at) {
   return { ok: true, data: json.data };
 }
 
-async function doCheckin(at) {
-  const { json } = await wbFetch('/v2/billing/meter/daily-checkin', {
+async function doCheckin(at, region = REGIONS.cn) {
+  const { json } = await wbFetch(region, '/v2/billing/meter/daily-checkin', {
     headers: authHeader(at),
   });
   if (json?.code === 0) {
@@ -1744,6 +1892,7 @@ async function doCheckin(at) {
 async function signinOne(env, acct, { force = false } = {}) {
   const now = Date.now();
   const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10); // 按北京时间算日期
+  const region = regionOf(acct.region);
 
   // 今天已成功过、且没要求强制，直接跳过（省一次请求，也避免无谓刷新）
   if (!force && acct.lastOkDate === today && acct.lastState !== 'error') {
@@ -1752,7 +1901,7 @@ async function signinOne(env, acct, { force = false } = {}) {
 
   let tokens;
   try {
-    tokens = await refreshTokens(acct.refreshToken);
+    tokens = await refreshTokens(acct.refreshToken, region);
   } catch (e) {
     acct.lastState = e.fatal ? 'token_dead' : 'error';
     acct.lastMsg = e.message;
@@ -1765,9 +1914,38 @@ async function signinOne(env, acct, { force = false } = {}) {
   acct.refreshToken = tokens.refreshToken;
   acct.tokenRefreshedAt = now;
 
+  // 只读查一次今日状态：服务端说已签就直接收工，不再提交签到请求。
+  // 国际版的活动状态也走同一个接口，返回结构一致。
+  if (!force) {
+    try {
+      const st0 = await checkinStatus(tokens.accessToken, region);
+      if (st0.ok && st0.data.checked_in_today === true) {
+        acct.lastState = 'already';
+        acct.lastMsg = '今日已签（状态查询确认）';
+        acct.lastOkDate = today;
+        acct.lastRun = now;
+        acct.streak = st0.data.streak_days ?? acct.streak ?? null;
+        acct.total = st0.data.total_credits ?? acct.total ?? null;
+        await putAccount(env, acct);
+        return {
+          id: acct.id,
+          label: acct.label,
+          state: 'already',
+          msg: acct.lastMsg,
+          streak: acct.streak,
+          total: acct.total,
+          points: 0,
+          credits: acct.total,
+        };
+      }
+    } catch {
+      /* 状态查不到就照常提交，别把签到卡在这里 */
+    }
+  }
+
   let result;
   try {
-    result = await doCheckin(tokens.accessToken);
+    result = await doCheckin(tokens.accessToken, region);
   } catch (e) {
     acct.lastState = 'error';
     acct.lastMsg = `签到请求异常: ${e.message}`;
@@ -1779,7 +1957,7 @@ async function signinOne(env, acct, { force = false } = {}) {
   let streak = null;
   let total = null;
   try {
-    const st = await checkinStatus(tokens.accessToken);
+    const st = await checkinStatus(tokens.accessToken, region);
     if (st.ok) {
       streak = st.data.streak_days ?? null;
       total = st.data.total_credits ?? null;
@@ -1817,6 +1995,8 @@ async function signinOne(env, acct, { force = false } = {}) {
     msg: acct.lastMsg,
     streak,
     total,
+    points: result.state === 'checked' ? Number(result.credit) || 0 : 0,
+    credits: total,
   };
 }
 
@@ -1867,10 +2047,15 @@ async function readBody(request) {
 
 /** 扫码登录：申请二维码（其实是一个官方登录页地址） */
 async function handleLoginStart(request, env) {
-  const { state, authUrl } = await requestLoginState();
-  // 记一下 state 是我们发出去的，避免有人拿别人的 state 来轮询
-  await env.WB_KV.put(`login:${state}`, String(Date.now()), { expirationTtl: 900 });
-  return json({ ok: true, state, authUrl });
+  const body = await readBody(request);
+  const region = regionOf(body.region);
+  const { state, authUrl } = await requestLoginState(region);
+  // 记一下 state 是我们发出去的，避免有人拿别人的 state 来轮询。
+  // 值里带 region，轮询时才知道该用哪个域名换令牌。
+  await env.WB_KV.put(`login:${state}`, JSON.stringify({ region: region.key, at: Date.now() }), {
+    expirationTtl: 900,
+  });
+  return json({ ok: true, state, authUrl, region: region.key, regionName: region.name });
 }
 
 /** 扫码登录：轮询授权结果，拿到令牌就顺手存成账号 */
@@ -1882,15 +2067,28 @@ async function handleLoginPoll(request, env) {
   const known = await env.WB_KV.get(`login:${state}`);
   if (!known) return json({ error: '登录会话已过期，请重新获取二维码' }, 400);
 
-  const r = await pollLoginToken(state);
+  // 老会话存的是时间戳字符串，按国内版处理
+  let region = REGIONS.cn;
+  try {
+    const box = JSON.parse(known);
+    if (box && typeof box === 'object') region = regionOf(box.region);
+  } catch {
+    /* 旧格式 */
+  }
+
+  const r = await pollLoginToken(state, region);
   if (r.pending) return json({ status: 'pending' });
 
   const rt = String(r.tokens.refreshToken ?? '').trim();
   if (!rt) return json({ error: '登录成功但服务端没返回 refreshToken' }, 502);
 
-  const acct = await persistAccount(env, { refreshToken: rt, accessToken: r.tokens.accessToken });
+  const acct = await persistAccount(env, {
+    refreshToken: rt,
+    accessToken: r.tokens.accessToken,
+    region: region.key,
+  });
   await env.WB_KV.delete(`login:${state}`);
-  return json({ status: 'ok', id: acct.id, label: acct.label });
+  return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key });
 }
 
 async function handleList(request, env) {
@@ -1899,9 +2097,12 @@ async function handleList(request, env) {
   for (const meta of list) {
     const a = await getAccount(env, meta.id);
     if (!a) continue;
+    const reg = regionOf(a.region);
     out.push({
       id: a.id,
       label: a.label,
+      region: reg.key,
+      regionName: reg.name,
       lastState: a.lastState,
       lastMsg: a.lastMsg,
       lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
@@ -1963,7 +2164,28 @@ async function handleRun(request, env, force) {
     failed: results.filter((r) => r.state === 'error' || r.state === 'token_dead').length,
     results,
   };
+  await recordStats(env, results);
   return json(summary);
+}
+
+/** 单账号签到：控制台每一行的「签到 / 重签」按钮走这里 */
+async function handleRunOne(request, env) {
+  const body = await readBody(request);
+  const id = String(body.id ?? '').trim();
+  const force = body.force === true || body.force === 1 || body.force === '1';
+  if (!id) return json({ error: '缺少 id' }, 400);
+
+  const acct = await getAccount(env, id);
+  if (!acct) return json({ error: '账号不存在' }, 404);
+
+  let r;
+  try {
+    r = await signinOne(env, acct, { force });
+  } catch (e) {
+    r = { id: acct.id, label: acct.label, state: 'error', msg: e.message };
+  }
+  await recordStats(env, [r]);
+  return json(r);
 }
 
 const PAGE = '<!DOCTYPE html><meta charset="utf-8"><title>控制台</title><p>控制台在根路径 <a href="/">/</a>。</p>';
@@ -2006,6 +2228,7 @@ const __mod = {
         const force = url.searchParams.get('force') === '1';
         return handleRun(request, env, force);
       }
+      if (path === '/api/run-one' && method === 'POST') return handleRunOne(request, env);
 
       return json({ error: 'not found' }, 404);
     } catch (e) {
@@ -2018,15 +2241,17 @@ const __mod = {
     ctx.waitUntil(
       (async () => {
         const list = await listAccounts(env);
+        const results = [];
         for (const meta of list) {
           const acct = await getAccount(env, meta.id);
           if (!acct) continue;
           try {
-            await signinOne(env, acct, { force: false });
-          } catch {
-            /* 单账号失败不影响其他账号 */
+            results.push(await signinOne(env, acct, { force: false }));
+          } catch (e) {
+            results.push({ id: acct.id, label: acct.label, state: 'error', msg: e.message });
           }
         }
+        await recordStats(env, results);
       })()
     );
   },
@@ -2042,20 +2267,31 @@ return { fetch: __mod.fetch, scheduled: __mod.scheduled };
 /* ================================================================== */
 
 const Qoder = (() => {
-/* 只做国内版：qoder.com.cn，授权页与接口同构，
-   差别只在域名、client_id、redirect_uri 和接口语言。 */
-const REGION = {
-  key: 'cn',
-  name: '国内版',
-  web: 'https://qoder.com.cn',
-  api: 'https://openapi.qoder.com.cn',
-  clientId: '',
-  redirectUri: '',
-  lang: 'zh-CN',
+/* 国内版与国际版是两套独立站点：授权页、接口域名、语言都不同，
+   但设备授权（PKCE）和活动领取的接口形状完全一致。 */
+const REGIONS = {
+  cn: {
+    key: 'cn',
+    name: '国内版',
+    web: 'https://qoder.com.cn',
+    api: 'https://openapi.qoder.com.cn',
+    clientId: '',
+    redirectUri: '',
+    lang: 'zh-CN',
+  },
+  intl: {
+    key: 'intl',
+    name: '国际版',
+    web: 'https://qoder.com',
+    api: 'https://openapi.qoder.sh',
+    clientId: '',
+    redirectUri: '',
+    lang: 'en-US',
+  },
 };
 
-/** 只做国内版；老记录里残留的 region 字段一律忽略 */
-const regionOf = () => REGION;
+/** 老记录里可能没有 region，默认按国内版处理 */
+const regionOf = (key) => REGIONS[key] || REGIONS.cn;
 
 const EP = {
   devicePage: '/device/selectAccounts',
@@ -2199,7 +2435,42 @@ async function putAccount(env, acct) {
   await env.QODER_KV.put(acctKey(acct.id), await sealRecord(env, acct));
 }
 
+/* ------------------------------------------------------------------ */
+/* 每日统计埋点（与 Trae 同构，只是 KV 前缀不同）                        */
+/* ------------------------------------------------------------------ */
+
 const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
+const STAT_TTL = 300 * 86400;
+
+async function recordStats(env, results, day = bjDay()) {
+  const rows = (results || []).filter((r) => r && r.id);
+  if (!rows.length) return;
+  const key = 'stat:' + day.slice(0, 7);
+  try {
+    let box = {};
+    const raw = await env.QODER_KV.get(key);
+    if (raw) box = JSON.parse(raw) || {};
+    const bucket = box[day] || (box[day] = {});
+    for (const r of rows) {
+      const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
+      const bal = Number(r.credits);
+      const label = String(r.label || '').slice(0, 40);
+      const prev = bucket[r.id];
+      const prevPt = prev ? Number(prev[1]) || 0 : 0;
+      const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
+      // 同一天可能跑好几轮：后面那轮多半是「已签跳过」，
+      // 不能把前面已经记下的到账覆盖成 0，否则趋势图会凭空少一天。
+      if (prev && prevPt > pt) {
+        bucket[r.id] = [prev[0], prevPt, prev[2] ?? balNow, prev[3] || label];
+      } else {
+        bucket[r.id] = [String(r.state || ''), pt, balNow, label];
+      }
+    }
+    await env.QODER_KV.put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
+  } catch {
+    /* 统计是旁路，坏了不影响签到 */
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /* 与 Qoder 服务端交互                                                  */
@@ -2254,22 +2525,98 @@ const MACHINE_OS = 'x86_64_win32';
 const MACHINE_HOSTNAME = 'DESKTOP';
 
 /**
- * 「设备通行证」= 本机 UMID 组件输出的三件套。
+ * 设备身份（UMID）：Qoder 国际版的活动列表只认带 Cosy-MachineToken + Cosy-MachineType 的请求。
  *
- * 这三者必须**互相配对**：给 token 配一个别的 type，服务端会当成伪造，退化成只发营销卡。
- * 实测对照（同一个真实账号）：
- *   token + 真实 code/type → 2 条（含 CLAIM_BENEFIT/CLAIMABLE）
- *   token + type="3"       → 1 条（只有营销卡）
- *   只给 token、不给 code/type → 1 条
- * 所以三个必须齐全，缺一个就整套不发——发半套不但没用，还会让人误以为已配置。
+ * 实测对照（同一账号，只改请求头）：
+ *   仅 Cosy-ClientType: 10                → 1 条 VIEW_DETAILS（营销卡）
+ *   + MachineToken + MachineType          → 2 条，含 CLAIM_BENEFIT/CLAIMABLE/100
+ *   全套 − MachineToken 或 − MachineType  → 退回 1 条
+ * 也就是说这一对必须同时出现，缺一个服务端就整套不下发；MachineCode/MachineId 实测非必需。
+ *
+ * 这两个值只能由本机 Qoder 的 runtime-info 组件生成，Worker 造不出来，所以从环境变量读。
+ * 国内版不校验这对头，但两个地区要用各自客户端生成的身份，因此按 region 分开取。
+ *
+ * 取法（Windows，国际版桌面端）：
+ *   runtime-info.exe 3 --account-stdin   ← stdin 传 {"account":"<uid>"}
+ * 环境号不能省：0 = 国内版桌面端，3 = 国际版桌面端，4 = CLI；环境号不同，算出来的身份也不同。
+ * 身份是机器级的，与账号无关，所以每台机器每个地区配一份即可。
  */
+async function machineIdentity(env, region) {
+  // 控制台保存的优先（加密存 KV）；读不到或损坏时回落到环境变量
+  try {
+    const raw = await env.QODER_KV.get('machine:' + region.key);
+    if (raw) {
+      const saved = await openRecord(env, raw);
+      const token = String(saved?.token || '').trim();
+      const type = String(saved?.type || '').trim();
+      if (token && type) {
+        return {
+          token,
+          type,
+          code: String(saved.code || '').trim(),
+          id: String(saved.id || '').trim(),
+          source: 'kv',
+        };
+      }
+    }
+  } catch {
+    /* 记录损坏就按没配处理，继续看环境变量 */
+  }
+
+  const sfx = region.key === 'intl' ? '_INTL' : '_CN';
+  const pick = (name) => String((env && (env[name + sfx] || env[name])) || '').trim();
+  const token = pick('QODER_MACHINE_TOKEN');
+  const type = pick('QODER_MACHINE_TYPE');
+  return {
+    token,
+    type,
+    code: pick('QODER_MACHINE_CODE'),
+    id: pick('QODER_MACHINE_ID'),
+    source: token && type ? 'env' : 'none',
+  };
+}
+
+/** token / type 必须成对，只有一半时按「没配置」处理 */
+async function hasMachinePair(env, region) {
+  const id = await machineIdentity(env, region);
+  return !!(id.token && id.type);
+}
+
+/** 给控制台看的配置状态：只报有没有，不回传具体值 */
+async function machineStatus(env, region) {
+  const mid = await machineIdentity(env, region);
+  const sfx = region.key === 'intl' ? '_INTL' : '_CN';
+  return {
+    configured: !!(mid.token && mid.type),
+    token: !!mid.token,
+    type: !!mid.type,
+    code: !!mid.code,
+    id: !!mid.id,
+    source: mid.source || 'none',
+    names: ['QODER_MACHINE_TOKEN' + sfx, 'QODER_MACHINE_TYPE' + sfx],
+  };
+}
+
+/** 客户端自报版本：两个地区的客户端版本不同，可用环境变量覆盖 */
+function clientVersionOf(env, region) {
+  const sfx = region.key === 'intl' ? '_INTL' : '_CN';
+  return String((env && (env['QODER_CLIENT_VERSION' + sfx] || env.QODER_CLIENT_VERSION)) || CLIENT_VERSION).trim();
+}
+
 async function riskHeaders(acct, env, overrides) {
+  const region = regionOf(acct?.region);
+  const id = await machineIdentity(env, region);
   const h = {
-    'cosy-version': (overrides && overrides.version) || CLIENT_VERSION,
+    'cosy-version': (overrides && overrides.version) || clientVersionOf(env, region),
     'cosy-machineos': MACHINE_OS,
     'cosy-machinehostname': MACHINE_HOSTNAME,
   };
-  const mid = String(acct?.machineId || '').trim();
+  if (id.token && id.type) {
+    h['cosy-machinetoken'] = id.token;
+    h['cosy-machinetype'] = id.type;
+    if (id.code) h['cosy-machinecode'] = id.code;
+  }
+  const mid = id.id || String(acct?.machineId || '').trim();
   if (mid) h['cosy-machineid'] = mid;
   return h;
 }
@@ -2285,7 +2632,7 @@ async function sha256b64url(str) {
  */
 async function handleLoginStart(request, env) {
   const body = await readBody(request);
-  const region = REGION;
+  const region = regionOf(body.region);
 
   const verifier = randomId(32);
   const challenge = await sha256b64url(verifier);
@@ -2371,11 +2718,11 @@ async function handleLoginPoll(request, env) {
 }
 
 /** 把一条令牌落成账号记录（加密存 KV + 更新索引） */
-async function persistAccount(env, { accessToken, refreshToken, userId, email, machineId, via }) {
+async function persistAccount(env, { accessToken, refreshToken, userId, email, machineId, region = 'cn', via }) {
   const id = randomId(9);
-  const reg = REGION;
+  const reg = regionOf(region);
   const claims = jwtClaims(accessToken);
-  const fallback = (reg.key === 'global' ? 'Qoder-Intl-' : 'Qoder-') + (userId ? userId.slice(-4) : id.slice(0, 4));
+  const fallback = (reg.key === 'intl' ? 'Qoder-Intl-' : 'Qoder-') + (userId ? userId.slice(-4) : id.slice(0, 4));
   const name =
     String(claims.nickname || claims.name || claims.email || email || '').trim().slice(0, 40) || fallback;
 
@@ -2584,6 +2931,12 @@ async function signinOne(env, acct, { force = false } = {}) {
 
   if (!target) {
     const digest = digestCampaigns(list.json);
+    const region = regionOf(acct.region);
+    // 国际版缺设备身份时，服务端 200 但只回营销卡——把原因直接写进状态里，别让人以为活动没下发。
+    const missingId = region.key === 'intl' && !(await hasMachinePair(env, region));
+    const noId = missingId
+      ? '；缺设备身份（QODER_MACHINE_TOKEN_INTL / QODER_MACHINE_TYPE_INTL），国际版只发营销活动'
+      : '';
     // 绝不把营销卡的 CLAIMED 当成「今天已签」，否则会显示已签、实际一个 credits 都没拿到。
     const hasBenefitRow = rows.some((row) => /CLAIM_BENEFIT/i.test(String(row?.actionType || '')));
 
@@ -2596,12 +2949,12 @@ async function signinOne(env, acct, { force = false } = {}) {
         acct.lastMsg = '今日已领取（活动状态已是 CLAIMED）';
       } else {
         acct.lastState = 'wait';
-        acct.lastMsg = '今日没有签到活动，只有营销活动 · ' + digest;
+        acct.lastMsg = '今日没有签到活动，只有营销活动 · ' + digest + noId;
       }
     } else {
       // 接口给了数据但没有可领项
       acct.lastState = 'wait';
-      acct.lastMsg = '没有可领取的活动 · ' + digest;
+      acct.lastMsg = '没有可领取的活动 · ' + digest + noId;
     }
     await putAccount(env, acct);
     return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
@@ -2627,11 +2980,19 @@ async function signinOne(env, acct, { force = false } = {}) {
 
   const body = claim.json || {};
   const already = claim.status === 409 || body.result === 'ALREADY_CLAIMED' || body.replayed === true;
+  // 国际版按设备限额：同一台机器当天已被别的账号领过时，claim 返回 200 但 status=BLOCKED
+  const failureCode = String(body.failureCode || body.failure_code || '').trim();
+  const blocked = String(body.status || '').toUpperCase() === 'BLOCKED'
+    || /SAME_PERSON_ALREADY_CLAIMED/i.test(failureCode);
 
   if (already) {
     acct.lastState = 'already';
     acct.lastOkDate = today;
     acct.lastMsg = '今日已领取';
+  } else if (blocked) {
+    acct.lastState = 'blocked';
+    acct.lastMsg = '同一设备身份今日已有账号领取，本账号被服务端拦截'
+      + (failureCode ? '（' + failureCode + '）' : '');
   } else if (claim.status === 200 || claim.status === 201) {
     const pick = (o) => (o && typeof o === 'object' ? o : {});
     const b1 = pick(body.benefit).amount ?? pick(body.reward).amount ?? body.credits ?? body.creditAmount;
@@ -2666,7 +3027,14 @@ async function signinOne(env, acct, { force = false } = {}) {
   }
 
   await putAccount(env, acct);
-  return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
+  return {
+    id: acct.id,
+    label: acct.label,
+    state: acct.lastState,
+    msg: acct.lastMsg,
+    points: acct.lastState === 'checked' ? Number(acct.lastCredit) || 0 : 0,
+    credits: acct.totalCredit ?? null,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -2706,6 +3074,11 @@ async function handleList(request, env) {
     count: out.length,
     today,
     accounts: out,
+    machine: {
+      cn: await machineStatus(env, REGIONS.cn),
+      intl: await machineStatus(env, REGIONS.intl),
+    },
+    envKeys: env.QODER_ENV_KEYS || [],
   });
 }
 
@@ -2721,11 +3094,32 @@ async function handleRun(request, env, force) {
       results.push({ id: a.id, label: a.label, state: 'error', msg: e.message });
     }
   }
+  await recordStats(env, results);
   return json({
     at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     count: results.length,
     results,
   });
+}
+
+/** 单账号签到：控制台每一行的「签到 / 重签」按钮走这里 */
+async function handleRunOne(request, env) {
+  const body = await readBody(request);
+  const id = String(body.id ?? '').trim();
+  const force = body.force === true || body.force === 1 || body.force === '1';
+  if (!id) return json({ error: '缺少 id' }, 400);
+
+  const acct = await getAccount(env, id);
+  if (!acct) return json({ error: '账号不存在' }, 404);
+
+  let r;
+  try {
+    r = await signinOne(env, acct, { force });
+  } catch (e) {
+    r = { id: acct.id, label: acct.label, state: 'error', msg: e.message };
+  }
+  await recordStats(env, [r]);
+  return json(r);
 }
 
 async function handleRemove(request, env) {
@@ -2753,6 +3147,29 @@ async function handleRename(request, env) {
   const list = await listAccounts(env);
   await saveIndex(env, list.map((x) => (x.id === id ? { ...x, label } : x)));
   return json({ ok: true, id, label });
+}
+
+/** 控制台保存设备身份：加密存 KV，优先于环境变量 */
+async function handleMachineSave(request, env) {
+  const body = await readBody(request);
+  const region = regionOf(body.region);
+  const token = String(body.token || '').trim();
+  const type = String(body.type || '').trim();
+  const code = String(body.code || '').trim();
+  const id = String(body.id || '').trim();
+  if (!token || !type) return json({ error: 'machineToken 与 machineType 必须同时填写' }, 400);
+
+  const box = await sealRecord(env, { token, type, code, id, updatedAt: Date.now() });
+  await env.QODER_KV.put('machine:' + region.key, box);
+  return json({ ok: true, region: region.key, machine: await machineStatus(env, region) });
+}
+
+/** 清除控制台保存的设备身份，回落到环境变量 */
+async function handleMachineClear(request, env) {
+  const body = await readBody(request);
+  const region = regionOf(body.region);
+  await env.QODER_KV.delete('machine:' + region.key);
+  return json({ ok: true, region: region.key, machine: await machineStatus(env, region) });
 }
 
 /**
@@ -2825,6 +3242,7 @@ async function handleInspect(request, env) {
 
   const rh = await riskHeaders(acct, env);
   const sent = Object.keys(authHeaders(at, region, rh)).filter((k) => k !== 'authorization');
+  const idf = await machineIdentity(env, region);
   return json({
     label: acct.label,
     region: region.key,
@@ -2834,7 +3252,14 @@ async function handleInspect(request, env) {
     claimable: rows.filter((x) => x && isClaimable(x.claimStatus)).length,
     digest: digestCampaigns(r.json),
     sentHeaders: sent,
-    clientVersion: CLIENT_VERSION,
+    machineIdentity: {
+      configured: !!(idf.token && idf.type),
+      token: !!idf.token,
+      type: !!idf.type,
+      code: !!idf.code,
+      machineId: !!(idf.id || acct.machineId),
+    },
+    clientVersion: clientVersionOf(env, region),
     versionProbe,
     variants,
     /*** 工具会挑哪一条去领，以及凭哪个字段当 id */
@@ -2855,14 +3280,8 @@ async function handleInspect(request, env) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 设备通行证：本机 UMID 三件套，一次粘贴长期有效                        */
+/* 设备通行证：本机 UMID 三件套，配在环境变量里（见 machineIdentity）      */
 /* ------------------------------------------------------------------ */
-
-/**
- * 保存某个账号的设备身份。必须带 accountId —— 没有「全局默认」这回事，
- * 否则刚添加完账号的人会以为自己已经配好了。
- */
-/** 清除某账号的设备身份（不会回落到别处，因为这个账号就是没有了） */
 /* ------------------------------------------------------------------ */
 /* 通用工具                                                            */
 /* ------------------------------------------------------------------ */
@@ -2924,11 +3343,14 @@ const __mod = {
       if (path === '/api/login/poll' && method === 'GET') return handleLoginPoll(request, env);
       if (path === '/api/remove' && method === 'POST') return handleRemove(request, env);
       if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
+      if (path === '/api/machine' && method === 'POST') return handleMachineSave(request, env);
+      if (path === '/api/machine/clear' && method === 'POST') return handleMachineClear(request, env);
       if (path === '/api/inspect' && method === 'GET') return handleInspect(request, env);
       if (path === '/api/run' && method === 'POST') {
         const force = url.searchParams.get('force') === '1';
         return handleRun(request, env, force);
       }
+      if (path === '/api/run-one' && method === 'POST') return handleRunOne(request, env);
 
       return json({ error: 'not found' }, 404);
     } catch (e) {
@@ -2941,15 +3363,17 @@ const __mod = {
     ctx.waitUntil(
       (async () => {
         const list = await listAccounts(env);
+        const results = [];
         for (const meta of list) {
           const acct = await getAccount(env, meta.id);
           if (!acct) continue;
           try {
-            await signinOne(env, acct, { force: false });
-          } catch {
-            /* 单账号失败不影响其他账号 */
+            results.push(await signinOne(env, acct, { force: false }));
+          } catch (e) {
+            results.push({ id: acct.id, label: acct.label, state: 'error', msg: e.message });
           }
         }
+        await recordStats(env, results);
       })()
     );
   },
@@ -3031,11 +3455,27 @@ function qoderEnv(env) {
     QODER_MASTER_KEY: env.MASTER_KEY,
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
-    // UMID 三件套（可选）：让请求看起来来自一台真实客户端。
+    // 设备身份（可选）：让请求来自一台真实客户端。国际版必需，国内版不校验。
     // 由本机 Qoder 客户端 / qodercli 的 runtime-info 组件生成，Worker 造不出来。
+    // 两个地区用各自客户端生成的身份；带 _INTL / _CN 的优先，未配置时回落到通用名。
     QODER_MACHINE_TOKEN: env.QODER_MACHINE_TOKEN,
     QODER_MACHINE_CODE: env.QODER_MACHINE_CODE,
     QODER_MACHINE_TYPE: env.QODER_MACHINE_TYPE,
+    QODER_MACHINE_ID: env.QODER_MACHINE_ID,
+    QODER_MACHINE_TOKEN_CN: env.QODER_MACHINE_TOKEN_CN,
+    QODER_MACHINE_CODE_CN: env.QODER_MACHINE_CODE_CN,
+    QODER_MACHINE_TYPE_CN: env.QODER_MACHINE_TYPE_CN,
+    QODER_MACHINE_ID_CN: env.QODER_MACHINE_ID_CN,
+    QODER_MACHINE_TOKEN_INTL: env.QODER_MACHINE_TOKEN_INTL,
+    QODER_MACHINE_CODE_INTL: env.QODER_MACHINE_CODE_INTL,
+    QODER_MACHINE_TYPE_INTL: env.QODER_MACHINE_TYPE_INTL,
+    QODER_MACHINE_ID_INTL: env.QODER_MACHINE_ID_INTL,
+    // 客户端版本（可选）：不配时用 CLIENT_VERSION；客户端升级后活动被门控时再覆盖。
+    QODER_CLIENT_VERSION: env.QODER_CLIENT_VERSION,
+    QODER_CLIENT_VERSION_CN: env.QODER_CLIENT_VERSION_CN,
+    QODER_CLIENT_VERSION_INTL: env.QODER_CLIENT_VERSION_INTL,
+    // 只把变量名带进模块，用来在控制台里排查「名字拼错 / 加到别的 Worker 上了」。
+    QODER_ENV_KEYS: Object.keys(env || {}).filter((k) => k.startsWith('QODER_')).sort(),
   };
 }
 
@@ -3521,11 +3961,237 @@ async function notifyRun(env, result) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 积分统计                                                            */
+/*                                                                     */
+/* 数据来自各模块签到后写的 stat:YYYY-MM（按天、按账号），这里只做聚合， */
+/* 不再回查平台接口，所以打开统计页不会消耗任何签到配额。                */
+/* ------------------------------------------------------------------ */
+
+const STAT_PLATFORMS = [
+  { key: 'trae', name: 'Trae' },
+  { key: 'wb', name: 'WorkBuddy' },
+  { key: 'qoder', name: 'Qoder' },
+];
+
+/* 成功 / 失败 / 其它（无活动、冷却）三类，成功率只算前两类 */
+const STAT_OK = new Set(['checked', 'already', 'skipped']);
+const STAT_FAIL = new Set(['error', 'token_dead', 'rate', 'pending']);
+
+const bjDayOf = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
+
+function dayRange(days, end = bjDayOf()) {
+  const out = [];
+  const base = Date.parse(end + 'T00:00:00Z');
+  for (let i = days - 1; i >= 0; i--) {
+    out.push(new Date(base - i * 86400e3).toISOString().slice(0, 10));
+  }
+  return out;
+}
+
+async function readStatMonth(env, platform, month) {
+  try {
+    const raw = await env.KV.get(`${platform}:stat:${month}`);
+    return raw ? JSON.parse(raw) || {} : {};
+  } catch {
+    return {};
+  }
+}
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+async function buildStats(env, days) {
+  if (!env.KV) throw new Error('未绑定 KV：统计需要 KV 命名空间');
+  const n = Math.min(Math.max(Number(days) || 30, 1), 180);
+  const list = dayRange(n);
+  const months = Array.from(new Set(list.map((d) => d.slice(0, 7))));
+
+  // 一个月一个键，30 天最多读 3~4 个键 × 3 个平台
+  const boxes = {};
+  const jobs = [];
+  for (const p of STAT_PLATFORMS) {
+    boxes[p.key] = {};
+    for (const m of months) {
+      jobs.push(
+        readStatMonth(env, p.key, m).then((b) => {
+          boxes[p.key][m] = b;
+        })
+      );
+    }
+  }
+  await Promise.all(jobs);
+
+  const dayRows = [];
+  const accountMap = new Map();
+  const agg = {};
+  for (const p of STAT_PLATFORMS) agg[p.key] = { points: 0, ok: 0, fail: 0 };
+
+  for (const d of list) {
+    const m = d.slice(0, 7);
+    const row = { d, trae: 0, wb: 0, qoder: 0, total: 0, ok: 0, fail: 0 };
+    for (const p of STAT_PLATFORMS) {
+      const bucket = (boxes[p.key][m] || {})[d] || {};
+      let pts = 0;
+      for (const id of Object.keys(bucket)) {
+        const v = bucket[id] || [];
+        const st = String(v[0] || '');
+        const pt = Number(v[1]) || 0;
+        const bal = v[2];
+        const label = String(v[3] || '');
+        pts += pt;
+
+        const good = STAT_OK.has(st);
+        const bad = STAT_FAIL.has(st);
+        if (good) {
+          row.ok++;
+          agg[p.key].ok++;
+        } else if (bad) {
+          row.fail++;
+          agg[p.key].fail++;
+        }
+
+        const k = p.key + '|' + id;
+        const acc =
+          accountMap.get(k) ||
+          { platform: p.key, id, label: label || id, points: 0, okDays: 0, failDays: 0, last: '', balance: null };
+        acc.points += pt;
+        if (label) acc.label = label;
+        if (good) acc.okDays++;
+        if (bad) acc.failDays++;
+        if (d > acc.last) acc.last = d;
+        if (bal != null && Number.isFinite(Number(bal))) acc.balance = Number(bal);
+        accountMap.set(k, acc);
+      }
+      row[p.key] = round2(pts);
+      agg[p.key].points += pts;
+    }
+    row.total = round2(row.trae + row.wb + row.qoder);
+    dayRows.push(row);
+  }
+
+  // 连续签到：从今天往前数，某天至少有一个账号成功就算；今天还没跑时允许从昨天起算
+  let streak = 0;
+  for (let i = dayRows.length - 1; i >= 0; i--) {
+    if (dayRows[i].ok > 0) streak++;
+    else if (i === dayRows.length - 1) continue;
+    else break;
+  }
+
+  const sumOf = (rows) => round2(rows.reduce((s, r) => s + r.total, 0));
+  const today = dayRows[dayRows.length - 1] || { total: 0, ok: 0, fail: 0 };
+  const last7 = dayRows.slice(-7);
+  const last30 = dayRows.slice(-30);
+  const okTotal = dayRows.reduce((s, r) => s + r.ok, 0);
+  const failTotal = dayRows.reduce((s, r) => s + r.fail, 0);
+  const grand = sumOf(dayRows);
+
+  const platforms = STAT_PLATFORMS.map((p) => {
+    const a = agg[p.key];
+    const tried = a.ok + a.fail;
+    return {
+      key: p.key,
+      name: p.name,
+      points: round2(a.points),
+      share: grand > 0 ? round2((a.points / grand) * 100) : 0,
+      ok: a.ok,
+      fail: a.fail,
+      rate: tried ? round2((a.ok / tried) * 100) : null,
+    };
+  });
+
+  const accounts = Array.from(accountMap.values())
+    .map((a) => ({ ...a, points: round2(a.points) }))
+    .sort((x, y) => y.points - x.points || y.okDays - x.okDays);
+
+  const best = dayRows.reduce((m, r) => (r.total > m.total ? r : m), { total: 0, d: '' });
+
+  return {
+    range: { days: n, from: list[0], to: list[list.length - 1] },
+    summary: {
+      today: today.total,
+      week: sumOf(last7),
+      month: sumOf(last30),
+      all: grand,
+      streak,
+      successRate: okTotal + failTotal ? round2((okTotal / (okTotal + failTotal)) * 100) : null,
+      activeDays: dayRows.filter((r) => r.ok > 0).length,
+      bestDay: best.d,
+      bestDayPoints: round2(best.total),
+    },
+    platforms,
+    days: dayRows,
+    accounts,
+    generatedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* 控制台页面                                                          */
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2026-11-02';
+const BUILD = '2026-12-02e';
+
+/* ------------------------------------------------------------------ */
+/* 站点图标                                                            */
+/*                                                                     */
+/* favicon 用 SVG（任意尺寸都清晰）；iOS 主屏图标不认 SVG，           */
+/* 所以额外放一张 180×180 的 PNG，base64 内嵌，不依赖外部图床。        */
+/* ------------------------------------------------------------------ */
+
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<defs>
+<linearGradient id="g" x1="7" y1="3" x2="57" y2="61" gradientUnits="userSpaceOnUse">
+<stop stop-color="#18c78f"/><stop offset=".55" stop-color="#0d9a6b"/><stop offset="1" stop-color="#076a4b"/>
+</linearGradient>
+<radialGradient id="h" cx=".26" cy=".06" r=".9">
+<stop stop-color="#fff" stop-opacity=".28"/><stop offset=".62" stop-color="#fff" stop-opacity="0"/>
+</radialGradient>
+</defs>
+<rect width="64" height="64" rx="14" fill="url(#g)"/>
+<rect width="64" height="64" rx="14" fill="url(#h)"/>
+<path d="M16.6 33.6l9.9 9.9L47.8 21.6" fill="none" stroke="#fff" stroke-width="6.8"
+ stroke-linecap="round" stroke-linejoin="round"/>
+</svg>`;
+
+/* 180×180 PNG（渐变底 + 白勾），由上面的 SVG 渲染后 base64 内嵌 */
+const ICON_180_B64 = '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';
+
+let ICON_180_BYTES = null;
+function appleIcon() {
+  if (!ICON_180_BYTES) {
+    const bin = atob(ICON_180_B64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    ICON_180_BYTES = out;
+  }
+  return ICON_180_BYTES;
+}
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -3533,6 +4199,11 @@ const PAGE = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>签到控制台 · Trae + WorkBuddy + Qoder</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261202">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=20261202">
+<meta name="theme-color" content="#0d8a61" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#070a0e" media="(prefers-color-scheme: dark)">
+<meta name="description" content="Trae / WorkBuddy / Qoder 每日签到控制台：多账号、自动续期、积分统计。">
 <style>
   :root{
     --bg:#eef1f5;--glow-a:rgba(16,160,110,.11);--glow-b:rgba(56,110,220,.09);--grid:rgba(15,23,42,.035);
@@ -3540,6 +4211,7 @@ const PAGE = `<!DOCTYPE html>
     --txt:#0c141d;--dim:#5e6a78;--pri:#0d8a61;--pri-ink:#fff;--ring:rgba(13,138,97,.16);
     --ok:#0d8a61;--ok-bg:rgba(13,138,97,.10);--warn:#9a6407;--warn-bg:rgba(190,124,15,.13);
     --bad:#bf3529;--bad-bg:rgba(191,53,41,.10);--idle:#5e6a78;--idle-bg:rgba(15,23,42,.055);
+    --c-trae:#0d8a61;--c-wb:#2f6fe0;--c-qoder:#7c5cf0;
     --bar:rgba(238,241,245,.78);--sh-1:0 1px 2px rgba(15,23,42,.04),0 10px 26px -16px rgba(15,23,42,.22);
     --sh-2:0 18px 44px -22px rgba(15,23,42,.35);--r:16px;
     --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
@@ -3551,6 +4223,7 @@ const PAGE = `<!DOCTYPE html>
       --txt:#e8eef5;--dim:#8b98a7;--pri:#2fd07e;--pri-ink:#04150d;--ring:rgba(47,208,126,.20);
       --ok:#3ddc97;--ok-bg:rgba(61,220,151,.13);--warn:#e6ae4a;--warn-bg:rgba(230,174,74,.13);
       --bad:#ff7d6e;--bad-bg:rgba(255,125,110,.13);--idle:#8b98a7;--idle-bg:rgba(255,255,255,.06);
+      --c-trae:#3ddc97;--c-wb:#6ea8ff;--c-qoder:#b09bff;
       --bar:rgba(7,10,14,.72);--sh-1:0 1px 0 rgba(255,255,255,.03),0 14px 34px -22px rgba(0,0,0,.95);
       --sh-2:0 26px 60px -30px rgba(0,0,0,1);
     }
@@ -3572,9 +4245,10 @@ const PAGE = `<!DOCTYPE html>
 
   .brand{display:flex;align-items:center;gap:13px}
   .mark{width:44px;height:44px;flex:0 0 auto;border-radius:14px;display:grid;place-items:center;
-        background:linear-gradient(155deg,var(--pri),#0a6a4a);
+        background:radial-gradient(120% 120% at 26% 4%,rgba(255,255,255,.30),rgba(255,255,255,0) 62%),
+                   linear-gradient(155deg,#18c78f,#0d9a6b 55%,#076a4b);
         box-shadow:var(--sh-2),inset 0 1px 0 rgba(255,255,255,.3)}
-  .mark svg{width:21px;height:21px;fill:none;stroke:#fff;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
+  .mark svg{width:22px;height:22px;fill:none;stroke:#fff;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
   .eyebrow{font-family:var(--mono);font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--dim)}
   .eyebrow .ver{display:inline-block;margin-left:6px;padding:1px 5px;border-radius:4px;
     background:var(--idle-bg);color:var(--dim);letter-spacing:0;font-size:9.5px;text-transform:none}
@@ -3677,7 +4351,14 @@ const PAGE = `<!DOCTYPE html>
   .list td.ops{white-space:nowrap}
   .list td.ops button{padding:5px 9px}
   .list td.ops button + button{margin-left:5px}
-  .list table button:hover{color:var(--bad);border-color:var(--bad);background:var(--bad-bg)}
+  /* 行内三个按钮各有各的语义：签到/重签是中性操作，删除才用危险色 */
+  .list table button:hover{color:var(--txt);border-color:var(--line-2);background:var(--surface-2)}
+  .list table button.go{color:var(--pri);border-color:var(--pri)}
+  .list table button.go:hover{color:var(--pri);border-color:var(--pri);background:var(--ok-bg)}
+  .list table button.go:disabled{color:var(--dim);border-color:var(--line);background:var(--surface-2)}
+  .list table button.re{color:var(--dim)}
+  .list table button.re:hover{color:var(--txt);border-color:var(--txt);background:var(--surface-2)}
+  .list table button[data-del]:hover{color:var(--bad);border-color:var(--bad);background:var(--bad-bg)}
 
   /* 版本小标 */
   .list .rgn{display:inline-block;margin-left:7px;padding:1px 7px;border-radius:7px;
@@ -3736,9 +4417,54 @@ const PAGE = `<!DOCTYPE html>
     .list td:first-child::before{display:none}
     .list td.st{flex-wrap:wrap;justify-content:flex-end}
     .list td.st>div{flex:1 1 100%;text-align:right;margin-top:4px}
+    .list td.ops{flex-wrap:wrap;justify-content:flex-end;gap:6px}
+    .list td.ops button + button{margin-left:0}
     .list td:last-child{padding-top:9px}
     .tab{padding:8px 13px;font-size:13px}
   }
+  /* ---------- 积分统计 ---------- */
+  /* 统计页信息密度低，限一下宽度，超宽屏上图表不会拉成一条横幅 */
+  #panel-stats{max-width:1180px;margin:0 auto}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:12px;margin-bottom:16px}
+  .kpi{padding:13px 14px;border:1px solid var(--line);border-radius:13px;background:var(--surface-2)}
+  .kpi .k{font-family:var(--mono);font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
+  .kpi .v{font-size:22px;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums;margin-top:3px;line-height:1.2}
+  .kpi .s{font-size:11px;color:var(--dim);margin-top:2px}
+  .seg{display:inline-flex;gap:2px;padding:3px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2)}
+  .seg button{padding:5px 12px;border:0;border-radius:7px;background:none;font-size:12px;color:var(--dim);box-shadow:none}
+  .seg button:hover{color:var(--txt);transform:none;box-shadow:none}
+  .seg button.on{background:var(--surface);color:var(--txt);box-shadow:0 1px 2px rgba(15,23,42,.10)}
+  .chart-wrap{border:1px solid var(--line);border-radius:13px;padding:12px 12px 4px;background:var(--surface-2);overflow:hidden}
+  .chart-wrap svg{display:block;width:100%;height:auto}
+  .legend{display:flex;flex-wrap:wrap;gap:14px;margin:10px 2px 0;font-size:12px;color:var(--dim)}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+  .legend b{color:var(--txt);font-variant-numeric:tabular-nums}
+  .stats-two{display:grid;grid-template-columns:minmax(0,280px) minmax(0,1fr);gap:18px;margin-top:16px}
+  .donut{display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 0}
+  .donut svg{width:180px;height:180px}
+  .rank{width:100%;border-collapse:collapse;font-size:13px}
+  .rank th{text-align:left;padding:0 8px 8px;font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;
+    text-transform:uppercase;color:var(--dim);border-bottom:1px solid var(--line);font-weight:600;white-space:nowrap}
+  .rank td{padding:8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;vertical-align:middle}
+  .rank tr:last-child td{border-bottom:0}
+  .rank .p{font-weight:700}
+  .rank .bar{height:6px;border-radius:3px;background:var(--idle-bg);overflow:hidden;min-width:56px}
+  .rank .bar i{display:block;height:100%;border-radius:3px}
+  .rank .tag{margin-left:6px}
+  select.sel{font:inherit;font-size:13px;padding:10px 12px;border:1px solid var(--line-2);border-radius:12px;
+    background:var(--surface);color:var(--txt);outline:none;cursor:pointer;transition:border-color .18s,box-shadow .18s}
+  select.sel:focus{border-color:var(--pri);box-shadow:0 0 0 4px var(--ring)}
+  @media (max-width:900px){.stats-two{grid-template-columns:minmax(0,1fr)}}
+  @media (max-width:640px){
+    .rank .bar-cell{display:none}
+    .rank td:first-child{white-space:nowrap;max-width:112px;overflow:hidden;text-overflow:ellipsis}
+    .rank th,.rank td{padding:7px 6px}
+  }
+  #toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,12px);z-index:90;
+    padding:10px 16px;border-radius:11px;background:var(--txt);color:var(--bg);font-size:13px;
+    box-shadow:var(--sh-2);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;max-width:80vw}
+  #toast.show{opacity:1;transform:translate(-50%,0)}
+
   /* ---------- 通知设置弹窗 ---------- */
   .nv-mask{position:fixed;inset:0;z-index:60;background:rgba(8,15,24,.42);
     display:flex;align-items:center;justify-content:center;padding:24px;backdrop-filter:blur(3px)}
@@ -3784,7 +4510,7 @@ const PAGE = `<!DOCTYPE html>
 
   <div id="loginView">
     <div class="brand">
-      <span class="mark"><svg viewBox="0 0 24 24"><path d="M4.5 12.6l4.6 4.6L19.5 6.8"/></svg></span>
+      <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
       <div>
         <div class="eyebrow">Daily Check-in</div>
         <h1>签到控制台</h1>
@@ -3805,7 +4531,7 @@ const PAGE = `<!DOCTYPE html>
   <div id="mainView" hidden>
     <header class="topbar">
       <div class="brand">
-        <span class="mark"><svg viewBox="0 0 24 24"><path d="M4.5 12.6l4.6 4.6L19.5 6.8"/></svg></span>
+        <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
         <div>
           <div class="eyebrow">Daily Check-in <span class="ver">${BUILD}</span></div>
           <h1>签到控制台</h1>
@@ -3827,13 +4553,15 @@ const PAGE = `<!DOCTYPE html>
       <button class="tab on" data-tab="trae">Trae <b id="cntTrae">0</b></button>
       <button class="tab" data-tab="wb">WorkBuddy <b id="cntWb">0</b></button>
       <button class="tab" data-tab="qoder">Qoder <b id="cntQoder">0</b></button>
+      <button class="tab" data-tab="stats">统计 <b id="cntStats">—</b></button>
     </nav>
 
     <section class="panel" id="panel-trae">
       <div class="grid">
         <div class="col">
           <div class="card actions">
-            <button class="pri" data-run="trae">立即签到</button>
+            <button class="pri" data-run="trae" title="已签的账号会自动跳过">立即签到</button>
+            <button data-run-force="trae" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
             <button data-refresh="trae">刷新</button>
             <div class="err" id="err-trae"></div>
           </div>
@@ -3857,6 +4585,7 @@ const PAGE = `<!DOCTYPE html>
               <div class="err" id="traeQrErr"></div>
             </div>
             <div class="hint">扫码走官网抖音授权，设备密钥由本服务现场生成并加密保存。全程无需在本机安装或运行任何东西。</div>
+            <div class="hint">只支持国内版：Trae 国际版（trae.ai）目前没有每日签到领积分活动，接进来也没有可领的东西。</div>
           </div>
         </div>
       </div>
@@ -3866,7 +4595,8 @@ const PAGE = `<!DOCTYPE html>
       <div class="grid">
         <div class="col">
           <div class="card actions">
-            <button class="pri" data-run="wb">立即签到</button>
+            <button class="pri" data-run="wb" title="已签的账号会自动跳过">立即签到</button>
+            <button data-run-force="wb" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
             <button data-refresh="wb">刷新</button>
             <div class="err" id="err-wb"></div>
           </div>
@@ -3879,10 +4609,14 @@ const PAGE = `<!DOCTYPE html>
           <div class="card">
             <div class="card-head"><h2>扫码登录 · WorkBuddy</h2></div>
             <div class="row">
+              <select class="sel" id="wbRegion" aria-label="WorkBuddy 版本">
+                <option value="cn">国内版</option>
+                <option value="intl">国际版</option>
+              </select>
               <button class="pri" id="wbQr">添加账号</button>
             </div>
-            <div class="hint" id="wbQrStatus">点按钮在新窗口打开官方登录页，用微信扫码并确认，账号会自动保存。</div>
-            <div class="hint">二维码由官方登录页渲染，本服务不接触你的微信信息。</div>
+            <div class="hint" id="wbQrStatus">点按钮在新窗口打开官方登录页，扫码并确认，账号会自动保存。</div>
+            <div class="hint">两个版本接口同构、账号互不相通：国内版用微信扫码，国际版用对应账号登录。国际版有没有可领活动由服务端决定，接口不认会在下方提示。</div>
           </div>
         </div>
       </div>
@@ -3892,8 +4626,10 @@ const PAGE = `<!DOCTYPE html>
       <div class="grid">
         <div class="col">
           <div class="card actions">
-            <button class="pri" data-run="qoder">立即签到</button>
+            <button class="pri" data-run="qoder" title="已签的账号会自动跳过">立即签到</button>
+            <button data-run-force="qoder" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
             <button data-refresh="qoder">刷新</button>
+            <button id="qoderMachine" title="配置国际版设备身份（Cosy-MachineToken / Type）">设备身份</button>
             <div class="err" id="err-qoder"></div>
           </div>
           <div class="card">
@@ -3906,12 +4642,32 @@ const PAGE = `<!DOCTYPE html>
             <div class="card-head"><h2>添加账号 · Qoder</h2></div>
             <div class="row">
               <button class="pri" id="qoderAddCn">添加账号（国内版）</button>
+              <button id="qoderAddIntl">添加账号（国际版）</button>
             </div>
             <div class="hint" id="qoderQrStatus">点按钮在新窗口打开官方授权页，用要签到的账号确认一次，账号会自动保存。</div>
+            <div class="hint">国内版（qoder.com.cn）与国际版（qoder.com）是两套独立账号，各自授权、各自签到。国际版为实验性支持，授权页打不开时请先用国内版。</div>
 
           </div>
 
         </div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-stats" hidden>
+      <div class="card">
+        <div class="card-head">
+          <h2>积分统计</h2>
+          <div class="row">
+            <div class="seg" id="statRange">
+              <button type="button" data-days="7">7 天</button>
+              <button type="button" data-days="30" class="on">30 天</button>
+              <button type="button" data-days="90">90 天</button>
+            </div>
+            <button type="button" id="statExport">导出 CSV</button>
+          </div>
+        </div>
+        <div id="statBody"><div class="empty">加载中…</div></div>
+        <div class="hint">只统计本工具实际领到的积分：当天已签但没有新增到账记 0，余额取平台返回值，不是官网实时余额。数据存在你自己的 KV 里，不上传任何地方。</div>
       </div>
     </section>
   </div>
@@ -3920,7 +4676,7 @@ const PAGE = `<!DOCTYPE html>
 <script>
 var $ = function(s){ return document.querySelector(s); };
 var PWD_KEY = 'signin-admin-pwd';
-var state = { tok:'', tab:'trae', data:{ trae:null, wb:null, qoder:null } };
+var state = { tok:'', tab:'trae', data:{ trae:null, wb:null, qoder:null, stats:null } };
 
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
@@ -3973,6 +4729,7 @@ function tagQoder(a, now){
     return '<span class="tag t-warn">限流 ' + Math.ceil((a.cooldownUntil-now)/60000) + ' 分钟</span>';
   }
   if(a.lastState==='token_dead') return '<span class="tag t-bad">令牌失效</span>';
+  if(a.lastState==='blocked' && a.ranToday) return '<span class="tag t-warn">设备已领</span>';
   if(a.lastState==='pending' && a.ranToday) return '<span class="tag t-warn">待确认</span>';
   if(a.lastState==='error' && a.ranToday) return '<span class="tag t-bad">签到失败</span>';
   if(a.lastState==='wait' && a.ranToday){
@@ -3982,7 +4739,7 @@ function tagQoder(a, now){
 }
 function msgQoder(a){
   if(a.signedToday) return a.lastMsg || '';
-  if(a.lastState==='token_dead' || a.lastState==='error' || a.lastState==='pending' || a.lastState==='wait'){
+  if(a.lastState==='token_dead' || a.lastState==='error' || a.lastState==='blocked' || a.lastState==='pending' || a.lastState==='wait'){
     return a.lastMsg || '';
   }
   return '';
@@ -4036,13 +4793,15 @@ function login(password){
 function logout(msg){
   stopWbQr(); stopQoderQr();
   state.tok = '';
-  state.data = { trae:null, wb:null, qoder:null };
+  state.data = { trae:null, wb:null, qoder:null, stats:null };
   localStorage.removeItem(PWD_KEY);
   $('#pwd').value = '';
   $('#list-trae').innerHTML = '<div class="empty">加载中…</div>';
   $('#list-wb').innerHTML = '<div class="empty">加载中…</div>';
   $('#list-qoder').innerHTML = '<div class="empty">加载中…</div>';
+  $('#statBody').innerHTML = '<div class="empty">加载中…</div>';
   $('#statAll').textContent = '—';
+  $('#cntStats').textContent = '—';
   showErr('trae',''); showErr('wb',''); showErr('qoder','');
   setLoginErr(msg || '');
   $('#mainView').hidden = true;
@@ -4054,6 +4813,17 @@ function logout(msg){
 function lastRunOf(list){
   var times = list.map(function(a){ return a.lastRun; }).filter(Boolean).sort();
   return times.length ? times[times.length-1].replace('T',' ').slice(0,16) : (list.length ? '暂无记录' : '暂无账号');
+}
+
+/* 行内操作：签到（已签则禁用）/ 重签（忽略今日记录强制再提交）/ 删除 */
+function opsHtml(p, a){
+  var id = esc(a.id);
+  var signed = !!a.signedToday;
+  return '<button class="go" data-one="' + p + '|' + id + '|0"'
+    + (signed ? ' disabled title="今日已签，点「重签」可强制再提交一次"' : ' title="只签这个账号，已签会跳过"')
+    + '>签到</button>'
+    + '<button class="re" data-one="' + p + '|' + id + '|1" title="忽略今日已签，重新提交一次">重签</button>'
+    + '<button data-del="' + p + '|' + id + '">删除</button>';
 }
 
 function renderTrae(d){
@@ -4073,7 +4843,7 @@ function renderTrae(d){
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="余额">' + fmt(a.credits) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
-          + '<td data-label="操作"><button data-del="trae|' + esc(a.id) + '">删除</button></td>'
+          + '<td data-label="操作" class="ops">' + opsHtml('trae', a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
     + '<div class="thint">点账号名或右边的铅笔，可以改备注</div>';
@@ -4096,13 +4866,15 @@ function renderWb(d){
     + d.accounts.map(function(a){
         var m = msgWb(a);
         return '<tr>'
-          + '<td class="labcell" data-label="备注">' + labCellHtml('wb', a.id, a.label) + '</td>'
+          + '<td class="labcell" data-label="备注">' + labCellHtml('wb', a.id, a.label,
+              '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 www.workbuddy.ai' : '国内版 copilot.tencent.com') + '">'
+              + (a.region === 'intl' ? '国际版' : '国内版') + '</span>') + '</td>'
           + '<td class="st" data-label="状态">' + tagWb(a)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + '</td>'
           + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : a.streak + ' 天') + '</td>'
           + '<td class="num" data-label="本期">' + fmt(a.total) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
-          + '<td data-label="操作"><button data-del="wb|' + esc(a.id) + '">删除</button></td>'
+          + '<td data-label="操作" class="ops">' + opsHtml('wb', a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
     + '<div class="thint">点账号名或右边的铅笔，可以改备注</div>';
@@ -4116,12 +4888,22 @@ function renderQoder(d){
   $('#cntQoder').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>'; return; }
   var warn = '';
+  var hasIntl = d.accounts.some(function(a){ return a.region === 'intl'; });
+  var mi = d.machine && d.machine.intl;
+  if(hasIntl && mi && !mi.configured){
+    var keys = (d.envKeys && d.envKeys.length) ? d.envKeys.join('、') : '（没有读到任何 QODER_* 变量）';
+    warn = '<div class="err" style="margin-bottom:10px">国际版设备身份未配置：'
+      + 'token=' + (mi.token ? '已读到' : '缺失') + '，type=' + (mi.type ? '已读到' : '缺失')
+      + '。当前 QODER_* 变量：' + esc(keys)
+      + '。需要 QODER_MACHINE_TOKEN_INTL / QODER_MACHINE_TYPE_INTL，保存后重新部署。</div>';
+  }
   box.innerHTML = warn
     + '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>累计</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         var m = msgQoder(a);
         var gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
-        var rgn = '<span class="rgn" title="国内版 qoder.com.cn">国内版</span>';
+        var rgn = '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 qoder.com' : '国内版 qoder.com.cn') + '">'
+          + (a.region === 'intl' ? '国际版' : '国内版') + '</span>';
         return '<tr>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('qoder', a.id, a.label, rgn) + '</td>'
           + '<td class="st" data-label="状态">' + tagQoder(a, now)
@@ -4129,8 +4911,7 @@ function renderQoder(d){
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
-          + '<td data-label="操作" class="ops">'
-            + '<button data-del="qoder|' + esc(a.id) + '">删除</button></td>'
+          + '<td data-label="操作" class="ops">' + opsHtml('qoder', a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
     + '<div class="thint">点账号名或右边的铅笔，可以改备注</div>';
@@ -4197,6 +4978,13 @@ function bindDel(){
     };
   });
 
+  document.querySelectorAll('[data-one]').forEach(function(b){
+    b.onclick = function(){
+      var parts = b.dataset.one.split('|');
+      runAccount(parts[0], parts[1], parts[2] === '1');
+    };
+  });
+
   document.querySelectorAll('[data-rename]').forEach(function(el){
     el.onclick = function(ev){ ev.stopPropagation(); startRename(el); };
   });
@@ -4211,11 +4999,171 @@ function renderStat(){
   $('#statAll').textContent = signed + ' / ' + all.length;
 }
 
+/* ---------------- 积分统计 ---------------- */
+
+var statDays = 30;
+
+function fmtNum(n){
+  n = Number(n) || 0;
+  return n % 1 ? n.toFixed(1) : String(n);
+}
+
+function round1(n){ return Math.round((Number(n) || 0) * 10) / 10; }
+
+function toast(msg){
+  var el = document.getElementById('toast');
+  if(!el){ el = document.createElement('div'); el.id = 'toast'; document.body.appendChild(el); }
+  el.textContent = String(msg || '');
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(function(){ el.classList.remove('show'); }, 2600);
+}
+
+function loadStats(days){
+  if(days) statDays = days;
+  var box = $('#statBody');
+  if(!state.tok) return Promise.resolve();
+  box.innerHTML = '<div class="empty">统计中…</div>';
+  return api('/api/stats?days=' + statDays)
+    .then(function(d){ renderStats(d); })
+    .catch(function(e){ box.innerHTML = '<div class="empty">' + esc(e.message || e) + '</div>'; });
+}
+
+/* 堆叠柱状图：每天一根，按平台分段。纯 SVG，不引任何图表库。
+   窄屏换一套更窄的 viewBox，否则按比例缩放后坐标字会小到看不清 */
+function statChart(rows, compact){
+  var W = compact ? 360 : 760, H = compact ? 210 : 232;
+  var pl = compact ? 30 : 40, pr = compact ? 8 : 10, pt = compact ? 10 : 12, pb = compact ? 24 : 26;
+  var iw = W - pl - pr, ih = H - pt - pb;
+  var fs = compact ? 10 : 9;
+  var max = 0;
+  rows.forEach(function(r){ if(r.total > max) max = r.total; });
+  var top = max > 0 ? max : 100;
+  var step = Math.pow(10, Math.floor(Math.log10(top)));
+  top = Math.ceil(top / step) * step;
+  if(top < max * 1.15) top += step;
+
+  var n = rows.length, bw = iw / n;
+  var barW = Math.max(2, Math.min(compact ? 14 : 28, bw * 0.62));
+  var labelEvery = Math.ceil(n / (compact ? 5 : 9));
+  /* 最后一个标签单独补，但别和上一个挤在一起（否则会出现 12-0112-02） */
+  var showLast = (n - 1) % labelEvery >= Math.ceil(labelEvery / 2);
+  var cols = [['trae','--c-trae'],['wb','--c-wb'],['qoder','--c-qoder']];
+
+  var s = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="每日积分趋势">';
+  for(var g = 0; g <= 3; g++){
+    var y = pt + ih - ih * g / 3;
+    s += '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + y + '" y2="' + y + '" stroke="var(--line)" stroke-width="1"/>';
+    s += '<text x="' + (pl - 5) + '" y="' + (y + 3.5) + '" text-anchor="end" font-size="' + fs + '" fill="var(--dim)">'
+      + Math.round(top * g / 3) + '</text>';
+  }
+  rows.forEach(function(r, i){
+    var x = pl + bw * i + (bw - barW) / 2;
+    var y = pt + ih;
+    cols.forEach(function(c){
+      var v = Number(r[c[0]]) || 0;
+      if(v <= 0) return;
+      var h = ih * v / top;
+      y -= h;
+      s += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barW.toFixed(1)
+        + '" height="' + h.toFixed(1) + '" rx="1.5" fill="var(' + c[1] + ')">'
+        + '<title>' + r.d + ' · ' + API_URL.name[c[0]] + ' +' + v + '</title></rect>';
+    });
+    if(i % labelEvery === 0 || (i === n - 1 && showLast)){
+      s += '<text x="' + (x + barW / 2).toFixed(1) + '" y="' + (H - 7)
+        + '" text-anchor="middle" font-size="' + fs + '" fill="var(--dim)">' + r.d.slice(5) + '</text>';
+    }
+  });
+  return s + '</svg>';
+}
+
+function statDonut(ps, total){
+  var R = 68, C = 2 * Math.PI * R, acc = 0;
+  var s = '<svg viewBox="0 0 200 200" role="img" aria-label="平台占比">';
+  s += '<circle cx="100" cy="100" r="' + R + '" fill="none" stroke="var(--idle-bg)" stroke-width="20"/>';
+  ps.forEach(function(p){
+    var v = total > 0 ? p.points / total : 0;
+    if(v <= 0) return;
+    var len = C * v;
+    s += '<circle cx="100" cy="100" r="' + R + '" fill="none" stroke="var(--c-' + p.key + ')" stroke-width="20"'
+      + ' stroke-dasharray="' + len.toFixed(2) + ' ' + (C - len).toFixed(2) + '"'
+      + ' stroke-dashoffset="' + (-acc).toFixed(2) + '" transform="rotate(-90 100 100)">'
+      + '<title>' + p.name + ' ' + p.points + '（' + p.share + '%）</title></circle>';
+    acc += len;
+  });
+  s += '<text x="100" y="97" text-anchor="middle" font-size="21" font-weight="700" fill="var(--txt)">'
+    + fmtNum(total) + '</text>';
+  s += '<text x="100" y="116" text-anchor="middle" font-size="10" fill="var(--dim)">区间总积分</text>';
+  return s + '</svg>';
+}
+
+function statRank(accs){
+  if(!accs.length) return '<div class="empty">区间内还没有账号记录</div>';
+  var top = accs.slice(0, 8);
+  var max = top[0].points || 1;
+  return '<table class="rank"><thead><tr><th>账号</th><th>平台</th><th>积分</th><th class="bar-cell">占比</th><th>成功/失败</th></tr></thead><tbody>'
+    + top.map(function(a){
+        var pct = Math.max(2, Math.round(a.points / max * 100));
+        return '<tr>'
+          + '<td><span class="p">' + esc(a.label) + '</span></td>'
+          + '<td><span class="tag t-idle">' + (API_URL.name[a.platform] || a.platform) + '</span></td>'
+          + '<td class="p">' + fmtNum(a.points) + '</td>'
+          + '<td class="bar-cell"><div class="bar"><i style="width:' + pct + '%;background:var(--c-' + a.platform + ')"></i></div></td>'
+          + '<td>' + a.okDays + ' / ' + a.failDays + '</td>'
+          + '</tr>';
+      }).join('') + '</tbody></table>';
+}
+
+function renderStats(d){
+  var box = $('#statBody');
+  state.data.stats = d;
+  var s = d.summary || {};
+  var ps = d.platforms || [];
+  var rows = d.days || [];
+  var accs = d.accounts || [];
+  if(!rows.length){ box.innerHTML = '<div class="empty">还没有统计数据</div>'; return; }
+
+  $('#cntStats').textContent = fmtNum(s.today);
+
+  var kpi = function(k, v, sub){
+    return '<div class="kpi"><div class="k">' + k + '</div><div class="v">' + v + '</div>'
+      + (sub ? '<div class="s">' + sub + '</div>' : '') + '</div>';
+  };
+  var avg = s.activeDays ? round1(s.all / s.activeDays) : 0;
+  var html = '<div class="kpis">'
+    + kpi('今日', fmtNum(s.today), d.range.to)
+    + kpi('区间合计', fmtNum(s.all), d.range.days + ' 天')
+    + kpi('日均', fmtNum(avg), s.activeDays + ' 个活跃日')
+    + kpi('最佳单日', fmtNum(s.bestDayPoints), s.bestDay || '—')
+    + kpi('连续签到', (s.streak || 0) + ' 天', '至少一个账号成功')
+    + kpi('成功率', s.successRate == null ? '—' : s.successRate + '%', '成功 / 失败')
+    + '</div>';
+
+  html += '<div class="chart-wrap">' + statChart(rows, window.innerWidth < 700) + '</div>';
+  html += '<div class="legend">'
+    + ps.map(function(p){
+        return '<span><i style="background:var(--c-' + p.key + ')"></i>' + p.name
+          + ' <b>' + fmtNum(p.points) + '</b>'
+          + (p.rate == null ? '' : ' · 成功率 ' + p.rate + '%') + '</span>';
+      }).join('')
+    + '</div>';
+
+  html += '<div class="stats-two">'
+    + '<div class="donut">' + statDonut(ps, s.all) + '<div class="cap">平台占比（区间合计）</div></div>'
+    + '<div>' + statRank(accs) + '</div>'
+    + '</div>';
+
+  box.innerHTML = html;
+}
+
 /* ---------------- 加载与签到 ---------------- */
 
 var API_URL = {
   list:  { trae:'/trae/api/list', wb:'/wb/api/list', qoder:'/qoder/api/list' },
-  run:   { trae:'/trae/api/run?force=1', wb:'/wb/api/run?force=1', qoder:'/qoder/api/run?force=1' },
+  /* 默认走智能模式：今日已签、冷却中的账号由服务端直接跳过，不再重复请求平台 */
+  run:   { trae:'/trae/api/run', wb:'/wb/api/run', qoder:'/qoder/api/run' },
+  runForce: { trae:'/trae/api/run?force=1', wb:'/wb/api/run?force=1', qoder:'/qoder/api/run?force=1' },
+  runOne:{ trae:'/trae/api/run-one', wb:'/wb/api/run-one', qoder:'/qoder/api/run-one' },
   rename:{ trae:'/trae/api/rename', wb:'/wb/api/rename', qoder:'/qoder/api/rename' },
   remove:{ trae:'/trae/api/accounts/remove', wb:'/wb/api/remove', qoder:'/qoder/api/remove' },
   name:  { trae:'Trae', wb:'WorkBuddy', qoder:'Qoder' }
@@ -4233,42 +5181,74 @@ function load(p){
 }
 
 function loadAll(){
-  return Promise.all([load('trae'), load('wb'), load('qoder')]);
+  return Promise.all([load('trae'), load('wb'), load('qoder'), loadStats()]);
 }
 
-function runOne(p){
-  var btns = document.querySelectorAll('[data-run="' + p + '"]');
-  btns.forEach(function(b){ b.disabled = true; b.textContent = '签到中…'; });
+function runPlatform(p, force){
+  var btns = document.querySelectorAll('[data-run="' + p + '"],[data-run-force="' + p + '"]');
+  var prim = document.querySelector('[data-run="' + p + '"]');
+  btns.forEach(function(b){ b.disabled = true; });
+  if(prim) prim.textContent = force ? '强制签到中…' : '签到中…';
   showErr(p, '');
-  return api(API_URL.run[p], { method:'POST', body:'{}' })
+  return api(force ? API_URL.runForce[p] : API_URL.run[p], { method:'POST', body:'{}' })
     .then(function(d){
-      var bad = (d.results || []).filter(function(r){ return r.state==='error' || r.state==='token_dead'; });
-      if(bad.length) showErr(p, bad.map(function(r){ return r.label + ': ' + r.msg; }).join('\\n'));
+      var list = d.results || [];
+      var bad = list.filter(function(r){ return r.state==='error' || r.state==='token_dead'; });
+      if(bad.length){
+        showErr(p, bad.map(function(r){ return r.label + ': ' + r.msg; }).join('\\n'));
+      } else {
+        var checked = list.filter(function(r){ return r.state==='checked'; }).length;
+        var skipped = list.filter(function(r){ return r.state==='skipped'; }).length;
+        toast(API_URL.name[p] + '：新签 ' + checked + ' 个' + (skipped ? '，跳过 ' + skipped + ' 个已签' : ''));
+      }
       return load(p);
     })
     .catch(function(e){ showErr(p, e); })
     .then(function(){
-      btns.forEach(function(b){ b.disabled = false; b.textContent = '立即签到'; });
+      btns.forEach(function(b){ b.disabled = false; });
+      if(prim) prim.textContent = '立即签到';
     });
+}
+
+/* 单账号：force=true 时忽略「今日已签」，重新提交一次 */
+function runAccount(p, id, force){
+  var btns = document.querySelectorAll('[data-one^="' + p + '|' + id + '|"]');
+  btns.forEach(function(b){ b.disabled = true; });
+  showErr(p, '');
+  return api(API_URL.runOne[p], { method:'POST', body: JSON.stringify({ id:id, force:!!force }) })
+    .then(function(r){
+      if(r.state === 'error' || r.state === 'token_dead'){
+        showErr(p, (r.label || '') + ': ' + (r.msg || '失败'));
+      } else {
+        toast((r.label || '') + '：' + (r.msg || (r.state === 'skipped' ? '今日已完成' : '完成')));
+      }
+      return load(p);
+    })
+    .catch(function(e){ showErr(p, e); })
+    .then(function(){ btns.forEach(function(b){ b.disabled = false; }); });
 }
 
 function runAll(){
   var btn = $('#runAll');
   btn.disabled = true; btn.textContent = '签到中…';
   showErr('trae',''); showErr('wb','');
-  api('/api/run-all?force=1', { method:'POST', body:'{}' })
+  api('/api/run-all', { method:'POST', body:'{}' })
     .then(function(d){
       var lines = [];
+      var ok = 0, skip = 0;
       ['trae','wb','qoder'].forEach(function(k){
         var r = d[k] || {};
         if(r.error){ lines.push(API_URL.name[k] + ': ' + r.error); return; }
         (r.results || []).forEach(function(x){
           if(x.state==='error' || x.state==='token_dead') lines.push(x.label + ': ' + x.msg);
+          else if(x.state==='checked') ok++;
+          else if(x.state==='skipped' || x.state==='already') skip++;
         });
       });
       if(lines.length){
         showErr('trae', lines.join('\\n'));
       }
+      toast('全部签到完成：新签 ' + ok + ' 个' + (skip ? '，跳过 ' + skip + ' 个已签' : ''));
       return loadAll();
     })
     .catch(function(e){ showErr('trae', e); })
@@ -4282,9 +5262,35 @@ document.querySelectorAll('.tab').forEach(function(t){
     var p = t.dataset.tab;
     state.tab = p;
     document.querySelectorAll('.tab').forEach(function(x){ x.classList.toggle('on', x === t); });
-    ['trae','wb','qoder'].forEach(function(k){ $('#panel-' + k).hidden = p !== k; });
+    ['trae','wb','qoder','stats'].forEach(function(k){ $('#panel-' + k).hidden = p !== k; });
+    if(p === 'stats') loadStats();
   };
 });
+
+/* 统计页：时间范围切换 + 导出 */
+document.querySelectorAll('#statRange button').forEach(function(b){
+  b.onclick = function(){
+    document.querySelectorAll('#statRange button').forEach(function(x){ x.classList.toggle('on', x === b); });
+    loadStats(Number(b.dataset.days));
+  };
+});
+
+$('#statExport').onclick = function(){
+  var d = state.data.stats;
+  if(!d || !d.days || !d.days.length){ toast('还没有可导出的数据'); return; }
+  var lines = ['日期,Trae,WorkBuddy,Qoder,合计,成功,失败'];
+  d.days.forEach(function(r){
+    lines.push([r.d, r.trae, r.wb, r.qoder, r.total, r.ok, r.fail].join(','));
+  });
+  var blob = new Blob(['\\ufeff' + lines.join('\\r\\n')], { type:'text/csv;charset=utf-8' });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'checkin-' + d.range.from + '_' + d.range.to + '.csv';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1500);
+};
 
 /* ---------------- Trae 扫码登录 ---------------- */
 
@@ -4360,11 +5366,15 @@ $('#wbQr').onclick = function(){
   btn.disabled = true; btn.textContent = '获取中…';
   showErr('wb', '');
 
+  var sel = $('#wbRegion');
+  var region = sel ? sel.value : 'cn';
+  var regionName = region === 'intl' ? '国际版' : '国内版';
+
   /* 先同步开一个空窗口：官方登录页禁止被内嵌，只能整页打开；
      又因为后面要等接口返回，异步里再开窗会被弹窗拦截 */
   var win = window.open('about:blank', 'wb-login', 'width=640,height=880');
 
-  api('/wb/api/login/start', { method:'POST', body:'{}' })
+  api('/wb/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
     .then(function(d){
       wbState = d.state;
       var opened = false;
@@ -4372,7 +5382,7 @@ $('#wbQr').onclick = function(){
         try { win.location.href = d.authUrl; opened = true; } catch(e) { opened = false; }
       }
       if(opened){
-        $('#wbQrStatus').textContent = '已在新窗口打开登录页，用微信扫码并确认，本页会自动保存账号。';
+        $('#wbQrStatus').textContent = '已在新窗口打开' + regionName + '登录页，扫码并确认，本页会自动保存账号。';
       }else{
         $('#wbQrStatus').innerHTML = '新窗口被拦截了：'
           + '<a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener">点这里打开登录页</a>';
@@ -4472,6 +5482,7 @@ function bindQoderAdd(sel, region, regionName){
 }
 
 bindQoderAdd('#qoderAddCn', 'cn', '国内版');
+bindQoderAdd('#qoderAddIntl', 'intl', '国际版');
 
 /* ---------------- 事件绑定 ---------------- */
 
@@ -4525,7 +5536,13 @@ function nvSave(){
 $('#runAll').onclick = runAll;
 
 document.querySelectorAll('[data-run]').forEach(function(b){
-  b.onclick = function(){ runOne(b.dataset.run); };
+  b.onclick = function(){ runPlatform(b.dataset.run, false); };
+});
+document.querySelectorAll('[data-run-force]').forEach(function(b){
+  b.onclick = function(){
+    if(!confirm('强制重签会忽略「今日已签」，对全部账号重新提交一次。确定继续？')) return;
+    runPlatform(b.dataset.runForce, true);
+  };
 });
 document.querySelectorAll('[data-refresh]').forEach(function(b){
   b.onclick = function(){ load(b.dataset.refresh); };
@@ -4585,6 +5602,37 @@ if(saved) login(saved);
         <span class="nv-msg" id="nvMsg"></span>
         <button type="button" id="nvTest">发测试</button>
         <button type="button" class="pri" id="nvSave">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设备身份 · Qoder -->
+  <div class="nv-mask" id="qdMachineModal" hidden>
+    <div class="nv-card">
+      <div class="nv-head">
+        <h3>设备身份 · Qoder</h3>
+        <button type="button" class="nv-x" id="qdMachineClose">×</button>
+      </div>
+      <div class="nv-body">
+        <section class="nv-sec">
+          <div class="nv-row"><span>地区</span>
+            <select id="qdMachineRegion">
+              <option value="intl">国际版（桌面端环境号 3）</option>
+              <option value="cn">国内版（桌面端环境号 0）</option>
+            </select>
+          </div>
+          <div class="nv-row"><span>Token</span><input id="qdMachineToken" placeholder="machineToken" autocomplete="off" spellcheck="false"></div>
+          <div class="nv-row"><span>Type</span><input id="qdMachineType" placeholder="machineType" autocomplete="off" spellcheck="false"></div>
+          <div class="nv-row"><span>Code</span><input id="qdMachineCode" placeholder="machineCode（可选）" autocomplete="off" spellcheck="false"></div>
+          <div class="nv-row"><span>MID</span><input id="qdMachineId" placeholder="auth.machine-id（可选）" autocomplete="off" spellcheck="false"></div>
+          <p class="nv-tip">国际版桌面端：<code>runtime-info.exe 3 --account-stdin</code>；国内版把 <code>3</code> 换成 <code>0</code>。Token 与 Type 必须成对，保存后立即生效，不用改 Cloudflare 变量。</p>
+          <p class="nv-tip" id="qdMachineState">—</p>
+        </section>
+      </div>
+      <div class="nv-foot">
+        <span class="nv-msg" id="qdMachineMsg"></span>
+        <button type="button" id="qdMachineClear">清除</button>
+        <button type="button" class="pri" id="qdMachineSave">保存</button>
       </div>
     </div>
   </div>
@@ -4671,6 +5719,73 @@ if(saved) login(saved);
       })
       .then(function(){ testBtn.disabled = false; });
   };
+
+  /* 设备身份弹窗：值保存到 KV，优先于环境变量 */
+  function qdMachineState(){
+    var d = state.data.qoder, reg = document.getElementById('qdMachineRegion').value;
+    var m = d && d.machine && d.machine[reg];
+    document.getElementById('qdMachineState').textContent = !m ? '当前状态未知'
+      : (m.configured ? '当前已配置（来源：' + (m.source === 'kv' ? '控制台' : '环境变量') + '）' : '当前未配置');
+  }
+  var qdMachineBtn = document.getElementById('qoderMachine');
+  if(qdMachineBtn) qdMachineBtn.onclick = function(){
+    var d = state.data.qoder, reg = 'intl';
+    if(d && d.accounts.length && !d.accounts.some(function(a){ return a.region === 'intl'; })) reg = 'cn';
+    document.getElementById('qdMachineRegion').value = reg;
+    ['Token','Type','Code','Id'].forEach(function(k){
+      document.getElementById('qdMachine' + k).value = '';
+    });
+    document.getElementById('qdMachineMsg').textContent = '';
+    qdMachineState();
+    document.getElementById('qdMachineModal').hidden = false;
+  };
+  var qdMachineClose = document.getElementById('qdMachineClose');
+  if(qdMachineClose) qdMachineClose.onclick = function(){
+    document.getElementById('qdMachineModal').hidden = true;
+  };
+  var qdMachineRegion = document.getElementById('qdMachineRegion');
+  if(qdMachineRegion) qdMachineRegion.onchange = qdMachineState;
+
+  var qdMachineSave = document.getElementById('qdMachineSave');
+  if(qdMachineSave) qdMachineSave.onclick = function(){
+    var reg = document.getElementById('qdMachineRegion').value;
+    var body = {
+      region: reg,
+      token: document.getElementById('qdMachineToken').value.trim(),
+      type: document.getElementById('qdMachineType').value.trim(),
+      code: document.getElementById('qdMachineCode').value.trim(),
+      id: document.getElementById('qdMachineId').value.trim(),
+    };
+    if(!body.token || !body.type){
+      document.getElementById('qdMachineMsg').textContent = 'Token 与 Type 必须同时填写';
+      return;
+    }
+    qdMachineSave.disabled = true;
+    document.getElementById('qdMachineMsg').textContent = '保存中…';
+    api('/qoder/api/machine', { method:'POST', body: JSON.stringify(body) })
+      .then(function(){ return load('qoder'); })
+      .then(function(){
+        qdMachineState();
+        document.getElementById('qdMachineMsg').textContent = '已保存';
+        toast('设备身份已保存');
+      })
+      .catch(function(e){
+        document.getElementById('qdMachineMsg').textContent = '保存失败：' + String(e.message || e);
+      })
+      .then(function(){ qdMachineSave.disabled = false; });
+  };
+
+  var qdMachineClear = document.getElementById('qdMachineClear');
+  if(qdMachineClear) qdMachineClear.onclick = function(){
+    var reg = document.getElementById('qdMachineRegion').value;
+    if(!confirm('清除控制台保存的设备身份，回落到环境变量？')) return;
+    api('/qoder/api/machine/clear', { method:'POST', body: JSON.stringify({ region: reg }) })
+      .then(function(){ return load('qoder'); })
+      .then(function(){ qdMachineState(); toast('已清除'); })
+      .catch(function(e){
+        document.getElementById('qdMachineMsg').textContent = '清除失败：' + String(e.message || e);
+      });
+  };
 })();
 </script>
 
@@ -4688,6 +5803,22 @@ export default {
     const method = request.method.toUpperCase();
 
     try {
+      // 站点图标：不需要登录，允许浏览器长缓存
+      if (path === '/favicon.svg') {
+        return new Response(FAVICON_SVG, {
+          headers: {
+            'Content-Type': 'image/svg+xml; charset=utf-8',
+            'Cache-Control': 'public, max-age=604800',
+          },
+        });
+      }
+      if (path === '/favicon.ico') return Response.redirect(url.origin + '/favicon.svg', 302);
+      if (path === '/apple-touch-icon.png') {
+        return new Response(appleIcon(), {
+          headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=604800' },
+        });
+      }
+
       if (path === '/' || path === '/index.html') return htmlResponse(PAGE);
 
       if (path === '/cron') {
@@ -4705,6 +5836,17 @@ export default {
       if (path === '/api/ping' && method === 'GET') {
         const a = requireAdmin(request, env);
         return a.ok ? json({ ok: true }) : a.res;
+      }
+
+      // 积分统计：只读 KV 里的按日记录，不触发任何平台请求
+      if (path === '/api/stats' && method === 'GET') {
+        const a = requireAdmin(request, env);
+        if (!a.ok) return a.res;
+        try {
+          return json(await buildStats(env, url.searchParams.get('days')));
+        } catch (e) {
+          return json({ error: e.message || String(e) }, 500);
+        }
       }
 
       if (path === '/api/run-all' && method === 'POST') {
