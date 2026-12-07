@@ -83,6 +83,14 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 >
 > 不想配环境变量也可以：Qoder 面板点「设备身份」，把同样的三个值粘进去保存（加密存 KV，优先于环境变量；点「清除」可回落到环境变量）。
 
+### 豆包 / 豆包工作：Cookie 查询，默认只读
+
+1. 浏览器登录 `https://www.doubao.com/chat/`，F12 → Network 复制完整 Cookie（必须含 `sessionid` 或 `sessionid_ss`）；
+2. 控制台 → 豆包 → 填备注 / 类型 / Cookie → 添加账号；
+3. 添加时会做一次只读探测，默认**只查询不领取**；要自动领取，点账号行的「自动领取」并确认风险。
+
+> 网页端领取可能返回 `710010702`，并可能**作废当天额度**；豆包工作/企业号通常没有每日签到。Cloudflare 出口不在中国大陆时，活动可能不可见。更稳的做法是用本机豆包电脑版客户端签到。
+
 ## 三、控制台
 
 ![签到控制台：左侧账号列表，右侧登录区](screenshot-console.png)
