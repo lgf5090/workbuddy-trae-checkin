@@ -5604,12 +5604,19 @@ const PAGE = `<!DOCTYPE html>
 
   .list table{width:100%;border-collapse:separate;border-spacing:0;font-size:13.5px}
   .list td.time{white-space:nowrap;font-variant-numeric:tabular-nums;font-size:12.5px;color:var(--dim)}
-  .list th{text-align:left;padding:0 10px 9px;border-bottom:1px solid var(--line);color:var(--dim);
-           font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;
-           font-weight:600;white-space:nowrap}
+  .list th{text-align:left;padding:0 10px 9px;border-bottom:2px solid var(--line-2);color:var(--txt);
+           font-family:var(--mono);font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;
+           font-weight:700;white-space:nowrap;user-select:none;position:relative}
+  .list th.sortable{cursor:pointer;border-radius:6px 6px 0 0;transition:background .15s,color .15s}
+  .list th.sortable:hover{background:var(--surface-2);color:var(--pri)}
+  .list th .sort-icon{display:inline-block;width:14px;height:14px;vertical-align:-2px;margin-left:3px;
+       opacity:.35;transition:opacity .15s,transform .2s}
+  .list th.sortable:hover .sort-icon{opacity:.7}
+  .list th.sort-asc .sort-icon,.list th.sort-desc .sort-icon{opacity:1;color:var(--pri)}
+  .list th.sort-desc .sort-icon{transform:rotate(180deg)}
   .list td{padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
-  .list tbody tr{transition:background .16s ease}
-  .list tbody tr:hover{background:var(--surface-2)}
+  .list tbody tr{transition:background .16s ease,box-shadow .16s ease}
+  .list tbody tr:hover{background:var(--surface-2);box-shadow:inset 3px 0 0 var(--pri)}
   .list tbody tr:last-child td{border-bottom:0}
   .list td:first-child{font-weight:600}
   /* 备注：名字 + 一支常驻的铅笔，点哪个都能就地改名 */
@@ -5632,18 +5639,39 @@ const PAGE = `<!DOCTYPE html>
   .list .thint{color:var(--dim);font-size:11.5px;margin:9px 2px 0;opacity:.85}
   .list .num{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:13px}
   .list .time{font-family:var(--mono);font-size:11.5px;color:var(--dim);white-space:nowrap}
-  .list table button{padding:6px 12px;border-radius:10px;font-size:12.5px;box-shadow:none;white-space:nowrap}
+  .list table button{padding:6px 12px;border-radius:10px;font-size:12.5px;box-shadow:none;white-space:nowrap;
+    display:inline-flex;align-items:center;gap:5px;transition:all .18s ease;font-weight:500}
   .list td.ops{white-space:nowrap}
-  .list td.ops button{padding:5px 9px}
+  .list td.ops button{padding:5px 10px}
   .list td.ops button + button{margin-left:5px}
-  /* 行内三个按钮各有各的语义：签到/重签是中性操作，删除才用危险色 */
-  .list table button:hover{color:var(--txt);border-color:var(--line-2);background:var(--surface-2)}
-  .list table button.go{color:var(--pri);border-color:var(--pri)}
-  .list table button.go:hover{color:var(--pri);border-color:var(--pri);background:var(--ok-bg)}
-  .list table button.go:disabled{color:var(--dim);border-color:var(--line);background:var(--surface-2)}
-  .list table button.re{color:var(--dim)}
-  .list table button.re:hover{color:var(--txt);border-color:var(--txt);background:var(--surface-2)}
-  .list table button[data-del]:hover{color:var(--bad);border-color:var(--bad);background:var(--bad-bg)}
+  /* 签到按钮：绿色主操作 */
+  .list table button.go{color:#fff;background:var(--pri);border-color:transparent;
+    box-shadow:0 2px 8px -3px var(--pri)}
+  .list table button.go:hover{filter:brightness(1.12);background:var(--pri);border-color:transparent;
+    box-shadow:0 4px 14px -4px var(--pri);color:#fff}
+  .list table button.go:disabled{color:var(--dim);border-color:var(--line);background:var(--surface-2);
+    box-shadow:none;filter:none}
+  .list table button.go svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  /* 重签按钮：琥珀色次要操作 */
+  .list table button.re{color:var(--warn);border-color:var(--warn);background:transparent}
+  .list table button.re:hover{color:#fff;background:var(--warn);border-color:transparent;
+    box-shadow:0 2px 8px -3px var(--warn)}
+  .list table button.re svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  /* 账户信息按钮：蓝灰色 */
+  .list table button[data-info]{color:var(--c-wb);border-color:var(--line-2);background:transparent}
+  .list table button[data-info]:hover{color:#fff;background:var(--c-wb);border-color:transparent;
+    box-shadow:0 2px 8px -3px var(--c-wb)}
+  .list table button[data-info] svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  /* 删除按钮：红色危险操作 */
+  .list table button[data-del]{color:var(--bad);border-color:transparent;background:var(--bad-bg)}
+  .list table button[data-del]:hover{color:#fff;background:var(--bad);border-color:transparent;
+    box-shadow:0 2px 8px -3px var(--bad)}
+  .list table button[data-del] svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  /* 豆包特有按钮 */
+  .list table button[data-mode]{color:var(--c-doubao);border-color:var(--line-2);background:transparent}
+  .list table button[data-mode]:hover{color:#fff;background:var(--c-doubao);border-color:transparent}
+  .list table button[data-cookie]{color:var(--c-qoder);border-color:var(--line-2);background:transparent}
+  .list table button[data-cookie]:hover{color:#fff;background:var(--c-qoder);border-color:transparent}
 
   /* 版本小标 */
   .list .rgn{display:inline-block;margin-left:7px;padding:1px 7px;border-radius:7px;
@@ -5803,6 +5831,38 @@ const PAGE = `<!DOCTYPE html>
   .nv-foot button{padding:8px 16px;font-size:13px}
   .nv-msg{flex:1;font-size:12px;color:var(--dim);min-height:16px}
 
+  /* ---------- 平台图标 ---------- */
+  .plat-icon{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;
+    border-radius:6px;flex:0 0 auto;vertical-align:-4px;margin-right:2px}
+  .plat-icon svg{width:14px;height:14px}
+  .plat-icon.pi-trae{background:rgba(13,138,97,.12)}
+  .plat-icon.pi-trae svg{stroke:#0d8a61;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .plat-icon.pi-wb{background:rgba(47,111,224,.12)}
+  .plat-icon.pi-wb svg{stroke:#2f6fe0;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .plat-icon.pi-qoder{background:rgba(124,92,240,.12)}
+  .plat-icon.pi-qoder svg{stroke:#7c5cf0;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .plat-icon.pi-doubao{background:rgba(15,155,215,.12)}
+  .plat-icon.pi-doubao svg{stroke:#0f9bd7;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .tab .plat-icon{width:18px;height:18px;border-radius:5px;margin-right:4px}
+  .tab .plat-icon svg{width:12px;height:12px}
+
+  /* ---------- 右键菜单 ---------- */
+  .ctx-menu{position:fixed;z-index:100;min-width:180px;padding:6px;background:var(--surface);
+    border:1px solid var(--line-2);border-radius:12px;box-shadow:var(--sh-2);
+    font-size:13px;opacity:0;transform:scale(.96);pointer-events:none;
+    transition:opacity .12s,transform .12s}
+  .ctx-menu.show{opacity:1;transform:scale(1);pointer-events:auto}
+  .ctx-item{display:flex;align-items:center;gap:9px;padding:8px 14px;border-radius:8px;cursor:pointer;
+    transition:background .12s;color:var(--txt);border:none;background:none;width:100%;font:inherit;text-align:left}
+  .ctx-item:hover{background:var(--surface-2)}
+  .ctx-item svg{width:15px;height:15px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:2;
+    stroke-linecap:round;stroke-linejoin:round;opacity:.7}
+  .ctx-item.danger{color:var(--bad)}
+  .ctx-item.danger:hover{background:var(--bad-bg)}
+  .ctx-sep{height:1px;margin:4px 8px;background:var(--line)}
+  .ctx-label{padding:5px 14px 3px;font-size:11px;color:var(--dim);font-family:var(--mono);
+    letter-spacing:.08em;text-transform:uppercase;pointer-events:none}
+
 </style>
 </head>
 <body>
@@ -5843,18 +5903,18 @@ const PAGE = `<!DOCTYPE html>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.73.5.9 5.34.9 11.6c0 4.91 3.17 9.07 7.57 10.53.55.1.75-.24.75-.53 0-.26-.01-1.13-.02-2.05-3.08.67-3.73-1.31-3.73-1.31-.5-1.28-1.23-1.62-1.23-1.62-1-.69.08-.67.08-.67 1.11.08 1.7 1.14 1.7 1.14.98 1.69 2.58 1.2 3.21.92.1-.72.39-1.21.7-1.48-2.46-.28-5.05-1.23-5.05-5.48 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.5 10.5 0 0 1 5.56 0c2.11-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.6 5.19-5.07 5.47.4.34.75 1.01.75 2.04 0 1.48-.01 2.68-.01 3.04 0 .29.19.64.76.53 4.4-1.46 7.56-5.62 7.56-10.53C23.1 5.34 18.27.5 12 .5z"/></svg>
           <span class="gh-t">GitHub</span>
         </a>
-        <button id="runAll" class="pri">全部签到</button>
-        <button id="notifyOpen" title="配置签到结果通知">通知</button>
-        <button id="logout">退出登录</button>
+        <button id="runAll" class="pri" title="一键签到所有平台所有账号"><svg style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>全部签到</button>
+        <button id="notifyOpen" title="配置签到结果通知"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>通知</button>
+        <button id="logout" title="退出登录"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>退出</button>
       </div>
     </header>
 
     <nav class="tabs">
-      <button class="tab on" data-tab="trae">Trae <b id="cntTrae">0</b></button>
-      <button class="tab" data-tab="wb">WorkBuddy <b id="cntWb">0</b></button>
-      <button class="tab" data-tab="qoder">Qoder <b id="cntQoder">0</b></button>
-      <button class="tab" data-tab="doubao">豆包 <b id="cntDoubao">0</b></button>
-      <button class="tab" data-tab="stats">统计 <b id="cntStats">—</b></button>
+      <button class="tab on" data-tab="trae"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg></span>Trae <b id="cntTrae">0</b></button>
+      <button class="tab" data-tab="wb"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12l3 3 5-5"/></svg></span>WorkBuddy <b id="cntWb">0</b></button>
+      <button class="tab" data-tab="qoder"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 9l6 3-6 3V9z"/></svg></span>Qoder <b id="cntQoder">0</b></button>
+      <button class="tab" data-tab="doubao"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2a7 7 0 0 1 7 7c0 3-2 5.5-4 7l-3 3-3-3c-2-1.5-4-4-4-7a7 7 0 0 1 7-7z"/><circle cx="12" cy="9" r="2"/></svg></span>豆包 <b id="cntDoubao">0</b></button>
+      <button class="tab" data-tab="stats"><svg style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;vertical-align:-2px;margin-right:3px" viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>统计 <b id="cntStats">—</b></button>
     </nav>
 
     <section class="panel" id="panel-trae">
@@ -6113,13 +6173,13 @@ function msgDoubao(a){
 }
 function opsHtmlDoubao(a){
   const id = esc(a.id);
-  return '<button class="go" data-one="doubao|' + id + '|0">' + (a.autoClaim ? '签到' : '查询') + '</button>'
-    + (a.autoClaim ? '<button class="re" data-one="doubao|' + id + '|1" title="忽略今日已签重新查询；今天已尝试领取则不会重复提交">重签</button>' : '')
-    + '<button data-cookie="' + id + '" title="更新 Cookie">Cookie</button>'
+  return '<button class="go" data-one="doubao|' + id + '|0">' + ICON_CHECK + (a.autoClaim ? '签到' : '查询') + '</button>'
+    + (a.autoClaim ? '<button class="re" data-one="doubao|' + id + '|1" title="忽略今日已签重新查询；今天已尝试领取则不会重复提交">' + ICON_REFRESH + '重签</button>' : '')
+    + '<button data-cookie="' + id + '" title="更新 Cookie">' + ICON_COOKIE + 'Cookie</button>'
     + '<button data-mode="' + id + '" data-on="' + (a.autoClaim ? '1' : '0') + '" title="切换自动领取">'
-      + (a.autoClaim ? '自动领取：开' : '自动领取：关') + '</button>'
-    + '<button data-info="doubao|' + id + '" title="查看积分/连签/累计等账户信息">账户信息</button>'
-    + '<button data-del="doubao|' + id + '">删除</button>';
+      + ICON_TOGGLE + (a.autoClaim ? '自动：开' : '自动：关') + '</button>'
+    + '<button data-info="doubao|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
+    + '<button data-del="doubao|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>';
 }
 
 function api(path, opts){
@@ -6193,16 +6253,24 @@ function lastRunOf(list){
   return times.length ? times[times.length-1].replace('T',' ').slice(0,16) : (list.length ? '暂无记录' : '暂无账号');
 }
 
-/* 行内操作：签到（已签则禁用）/ 重签（忽略今日记录强制再提交）/ 删除 */
+/* 行内操作按钮：带图标和语义色彩 */
+const ICON_CHECK = '<svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>';
+const ICON_REFRESH = '<svg viewBox="0 0 24 24"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>';
+const ICON_INFO = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>';
+const ICON_TRASH = '<svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
+const ICON_COOKIE = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0"/></svg>';
+const ICON_TOGGLE = '<svg viewBox="0 0 24 24"><rect x="1" y="5" width="22" height="14" rx="7"/><circle cx="16" cy="12" r="3"/></svg>';
+const ICON_SORT = '<svg class="sort-icon" viewBox="0 0 24 24"><path d="M12 5l7 7H5z" fill="currentColor" stroke="none"/></svg>';
+
 function opsHtml(p, a){
   const id = esc(a.id);
   const signed = !!a.signedToday;
   return '<button class="go" data-one="' + p + '|' + id + '|0"'
     + (signed ? ' disabled title="今日已签，点「重签」可强制再提交一次"' : ' title="只签这个账号，已签会跳过"')
-    + '>签到</button>'
-    + '<button class="re" data-one="' + p + '|' + id + '|1" title="忽略今日已签，重新提交一次">重签</button>'
-    + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">账户信息</button>'
-    + '<button data-del="' + p + '|' + id + '">删除</button>';
+    + '>' + ICON_CHECK + '签到</button>'
+    + '<button class="re" data-one="' + p + '|' + id + '|1" title="忽略今日已签，重新提交一次">' + ICON_REFRESH + '重签</button>'
+    + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
+    + '<button data-del="' + p + '|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>';
 }
 
 function renderTrae(d){
@@ -6211,11 +6279,20 @@ function renderTrae(d){
   $('#lastRun-trae').textContent = lastRunOf(d.accounts);
   $('#cntTrae').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
-  box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>余额</th><th>上次运行</th><th></th></tr></thead><tbody>'
+  const cols = [
+    { key:'label', label:'备注' },
+    { key:'state', label:'状态' },
+    { key:'gain', label:'本次' },
+    { key:'credits', label:'余额' },
+    { key:'lastRun', label:'上次运行' },
+  ];
+  box.innerHTML = '<table><thead><tr>'
+    + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
+    + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         const m = msgTrae(a);
         const gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
-        return '<tr>'
+        return '<tr data-id="' + esc(a.id) + '">'
           + '<td class="labcell" data-label="备注">' + labCellHtml('trae', a.id, a.label) + '</td>'
           + '<td class="st" data-label="状态">' + tagTrae(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
@@ -6225,14 +6302,14 @@ function renderTrae(d){
           + '<td data-label="操作" class="ops">' + opsHtml('trae', a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
-    + '<div class="thint">点账号名或右边的铅笔，可以改备注</div>';
+    + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
   bindDel();
+  bindSort(box, d.accounts, 'trae');
 }
 
 function renderWb(d){
   const box = $('#list-wb');
   const today = bjToday();
-  // WorkBuddy 的列表接口只返回 lastOkDate / lastRun，这里按当天现算今日状态
   d.accounts.forEach(function(a){
     a.signedToday = a.lastOkDate === today;
     a.ranToday = !!a.lastRun && a.lastRun.slice(0,10) === today;
@@ -6241,10 +6318,19 @@ function renderWb(d){
   $('#lastRun-wb').textContent = lastRunOf(d.accounts);
   $('#cntWb').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
-  box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>本期</th><th>上次运行</th><th></th></tr></thead><tbody>'
+  const cols = [
+    { key:'label', label:'备注' },
+    { key:'state', label:'状态' },
+    { key:'streak', label:'连签' },
+    { key:'total', label:'本期' },
+    { key:'lastRun', label:'上次运行' },
+  ];
+  box.innerHTML = '<table><thead><tr>'
+    + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
+    + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         const m = msgWb(a);
-        return '<tr>'
+        return '<tr data-id="' + esc(a.id) + '">'
           + '<td class="labcell" data-label="备注">' + labCellHtml('wb', a.id, a.label,
               '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 www.workbuddy.ai' : '国内版 copilot.tencent.com') + '">'
               + (a.region === 'intl' ? '国际版' : '国内版') + '</span>') + '</td>'
@@ -6256,8 +6342,9 @@ function renderWb(d){
           + '<td data-label="操作" class="ops">' + opsHtml('wb', a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
-    + '<div class="thint">点账号名或右边的铅笔，可以改备注</div>';
+    + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
   bindDel();
+  bindSort(box, d.accounts, 'wb');
 }
 
 function renderQoder(d){
@@ -6266,7 +6353,7 @@ function renderQoder(d){
   $('#lastRun-qoder').textContent = lastRunOf(d.accounts);
   $('#cntQoder').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>'; return; }
-  const warn = '';
+  let warn = '';
   const hasIntl = d.accounts.some(function(a){ return a.region === 'intl'; });
   const mi = d.machine && d.machine.intl;
   if(hasIntl && mi && !mi.configured){
@@ -6276,14 +6363,23 @@ function renderQoder(d){
       + '。当前 QODER_* 变量：' + esc(keys)
       + '。需要 QODER_MACHINE_TOKEN_INTL / QODER_MACHINE_TYPE_INTL，保存后重新部署。</div>';
   }
+  const cols = [
+    { key:'label', label:'备注' },
+    { key:'state', label:'状态' },
+    { key:'gain', label:'本次' },
+    { key:'totalCredit', label:'累计' },
+    { key:'lastRun', label:'上次运行' },
+  ];
   box.innerHTML = warn
-    + '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>累计</th><th>上次运行</th><th></th></tr></thead><tbody>'
+    + '<table><thead><tr>'
+    + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
+    + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         const m = msgQoder(a);
         const gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
         const rgn = '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 qoder.com' : '国内版 qoder.com.cn') + '">'
           + (a.region === 'intl' ? '国际版' : '国内版') + '</span>';
-        return '<tr>'
+        return '<tr data-id="' + esc(a.id) + '">'
           + '<td class="labcell" data-label="备注">' + labCellHtml('qoder', a.id, a.label, rgn) + '</td>'
           + '<td class="st" data-label="状态">' + tagQoder(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
@@ -6293,8 +6389,9 @@ function renderQoder(d){
           + '<td data-label="操作" class="ops">' + opsHtml('qoder', a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
-    + '<div class="thint">点账号名或右边的铅笔，可以改备注</div>';
+    + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
   bindDel();
+  bindSort(box, d.accounts, 'qoder');
 }
 
 
@@ -6369,6 +6466,81 @@ function bindDel(){
   });
 
   bindInfo();
+}
+
+/* 表头排序：点击切换 升序 → 降序 → 还原，重新排列 tbody 行 */
+function bindSort(box, accounts, platform){
+  const table = box.querySelector('table');
+  if(!table) return;
+  const ths = table.querySelectorAll('th.sortable');
+  const tbody = table.querySelector('tbody');
+  if(!tbody) return;
+  let sortKey = null, sortDir = 0; // 0=none, 1=asc, -1=desc
+
+  function getVal(tr, key){
+    const cells = tr.querySelectorAll('td');
+    const idx = Array.from(ths).findIndex(function(th){ return th.dataset.sort === key; });
+    if(idx < 0 || !cells[idx]) return '';
+    const td = cells[idx];
+    const txt = td.textContent.trim();
+    if(key === 'gain'){
+      const m = txt.match(/[+-]?\d+/);
+      return m ? Number(m[0]) : -Infinity;
+    }
+    if(key === 'credits' || key === 'totalCredit' || key === 'total' || key === 'streak'){
+      const m = txt.match(/[\d,]+/);
+      return m ? Number(m[0].replace(/,/g, '')) : -Infinity;
+    }
+    if(key === 'lastRun'){
+      return txt === '—' ? '' : txt;
+    }
+    if(key === 'state'){
+      const tag = td.querySelector('.tag');
+      if(tag){
+        if(tag.classList.contains('t-ok')) return 'a_' + txt;
+        if(tag.classList.contains('t-warn')) return 'b_' + txt;
+        if(tag.classList.contains('t-bad')) return 'c_' + txt;
+      }
+      return 'd_' + txt;
+    }
+    return txt.toLowerCase();
+  }
+
+  function doSort(key){
+    if(sortKey === key){
+      sortDir = sortDir === 1 ? -1 : sortDir === -1 ? 0 : 1;
+    } else {
+      sortKey = key;
+      sortDir = 1;
+    }
+    ths.forEach(function(th){
+      th.classList.remove('sort-asc', 'sort-desc');
+    });
+    if(sortDir === 0){ sortKey = null; }
+    else {
+      const activeTh = Array.from(ths).find(function(th){ return th.dataset.sort === key; });
+      if(activeTh) activeTh.classList.add(sortDir === 1 ? 'sort-asc' : 'sort-desc');
+    }
+    const rows = Array.from(tbody.querySelectorAll('tr'));
+    if(sortDir === 0){
+      rows.sort(function(a, b){ return (a.dataset.origIdx || 0) - (b.dataset.origIdx || 0); });
+    } else {
+      rows.sort(function(a, b){
+        const va = getVal(a, key), vb = getVal(b, key);
+        if(va < vb) return -sortDir;
+        if(va > vb) return sortDir;
+        return 0;
+      });
+    }
+    rows.forEach(function(r){ tbody.appendChild(r); });
+  }
+
+  const rows = Array.from(tbody.querySelectorAll('tr'));
+  rows.forEach(function(r, i){ r.dataset.origIdx = i; });
+
+  ths.forEach(function(th){
+    th.addEventListener('click', function(){ doSort(th.dataset.sort); });
+  });
 }
 
 /* 「账户信息」弹层：直接用已经拉到本地的 state.data，不额外打接口、不消耗签到配额 */
@@ -6470,8 +6642,17 @@ function renderDoubao(d){
   const warn = risky
     ? '<div class="hint" style="color:var(--warn);margin-bottom:8px">有 ' + risky + ' 个账号开启了自动领取：网页端可能返回 710010702 并作废当天额度，请确认已知晓风险。</div>'
     : '';
+  const cols = [
+    { key:'label', label:'备注' },
+    { key:'state', label:'状态' },
+    { key:'gain', label:'本次' },
+    { key:'totalCredit', label:'累计' },
+    { key:'lastRun', label:'上次运行' },
+  ];
   box.innerHTML = warn
-    + '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>累计</th><th>上次运行</th><th></th></tr></thead><tbody>'
+    + '<table><thead><tr>'
+    + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
+    + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         const m = msgDoubao(a);
         const gain = a.lastState==='checked' && a.lastCredit!=null
@@ -6479,7 +6660,7 @@ function renderDoubao(d){
           : (a.lastState==='available' && a.lastCredit ? '+' + a.lastCredit + ' 待领' : '—');
         const kind = '<span class="rgn" title="' + (a.kind==='work' ? '豆包工作' : '豆包个人号') + '">'
           + (a.kind==='work' ? '豆包工作' : '豆包') + '</span>';
-        return '<tr>'
+        return '<tr data-id="' + esc(a.id) + '">'
           + '<td class="labcell" data-label="备注">' + labCellHtml('doubao', a.id, a.label, kind) + '</td>'
           + '<td class="st" data-label="状态">' + tagDoubao(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
@@ -6489,9 +6670,10 @@ function renderDoubao(d){
           + '<td data-label="操作" class="ops">' + opsHtmlDoubao(a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
-    + '<div class="thint">「查询」只读；开启自动领取后才会提交 claim。Cookie 失效时点「Cookie」更新。</div>';
+    + '<div class="thint">右键行可打开快捷菜单 · 点表头可排序 · 「查询」只读，开启自动领取后才会提交 claim</div>';
   bindDel();
   bindDoubaoOps();
+  bindSort(box, d.accounts, 'doubao');
 }
 
 function renderStat(){
@@ -7647,6 +7829,96 @@ if(saved) login(saved);
       .catch(function(e){
         document.getElementById('qdMachineMsg').textContent = '清除失败：' + String(e.message || e);
       });
+  };
+})();
+</script>
+
+<!-- 右键菜单 -->
+<div class="ctx-menu" id="ctxMenu" hidden>
+  <div class="ctx-label" id="ctxLabel"></div>
+  <button class="ctx-item" id="ctxSign"><svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>签到</button>
+  <button class="ctx-item" id="ctxResign"><svg viewBox="0 0 24 24"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>强制重签</button>
+  <button class="ctx-item" id="ctxInfo"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>账户信息</button>
+  <button class="ctx-item" id="ctxRename"><svg viewBox="0 0 24 24"><path d="M4 20h3.6L19 8.6a2.2 2.2 0 0 0-3.1-3.1L4.5 16.9V20z"/></svg>修改备注</button>
+  <div class="ctx-sep"></div>
+  <button class="ctx-item" id="ctxCopy"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>复制账号名</button>
+  <div class="ctx-sep"></div>
+  <button class="ctx-item danger" id="ctxDelete"><svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>删除账号</button>
+</div>
+<script>
+(function(){
+  const menu = document.getElementById('ctxMenu');
+  let ctxTarget = null;
+
+  function hideCtx(){ menu.classList.remove('show'); setTimeout(function(){ menu.hidden = true; }, 130); }
+
+  document.addEventListener('contextmenu', function(e){
+    const tr = e.target.closest('.list tbody tr');
+    if(!tr) return;
+    const opsBtn = tr.querySelector('[data-one]');
+    const delBtn = tr.querySelector('[data-del]');
+    const infoBtn = tr.querySelector('[data-info]');
+    const renameBtn = tr.querySelector('[data-rename]');
+    if(!opsBtn && !delBtn) return;
+
+    e.preventDefault();
+    ctxTarget = {
+      platform: null, id: null, label: null,
+      oneParts: opsBtn ? opsBtn.dataset.one.split('|') : null,
+      delParts: delBtn ? delBtn.dataset.del.split('|') : null,
+      infoParts: infoBtn ? infoBtn.dataset.info.split('|') : null,
+      renameEl: renameBtn || null,
+    };
+    if(ctxTarget.oneParts) ctxTarget.platform = ctxTarget.oneParts[0];
+    if(ctxTarget.oneParts) ctxTarget.id = ctxTarget.oneParts[1];
+    const labEl = tr.querySelector('.lab');
+    ctxTarget.label = labEl ? labEl.textContent : '';
+
+    document.getElementById('ctxLabel').textContent = ctxTarget.label || '账号操作';
+    menu.hidden = false;
+    const mw = menu.offsetWidth, mh = menu.offsetHeight;
+    const ww = window.innerWidth, wh = window.innerHeight;
+    let x = e.clientX, y = e.clientY;
+    if(x + mw > ww - 8) x = ww - mw - 8;
+    if(y + mh > wh - 8) y = wh - mh - 8;
+    menu.style.left = x + 'px';
+    menu.style.top = y + 'px';
+    requestAnimationFrame(function(){ menu.classList.add('show'); });
+  });
+
+  document.addEventListener('click', hideCtx);
+  document.addEventListener('scroll', hideCtx, true);
+  window.addEventListener('resize', hideCtx);
+
+  document.getElementById('ctxSign').onclick = function(){
+    if(!ctxTarget || !ctxTarget.oneParts) return;
+    const b = document.querySelector('[data-one="' + ctxTarget.oneParts.join('|') + '"]');
+    if(b) b.click();
+  };
+  document.getElementById('ctxResign').onclick = function(){
+    if(!ctxTarget || !ctxTarget.oneParts) return;
+    const parts = [ctxTarget.oneParts[0], ctxTarget.oneParts[1], '1'];
+    const b = document.querySelector('[data-one="' + parts.join('|') + '"]');
+    if(b) b.click();
+  };
+  document.getElementById('ctxInfo').onclick = function(){
+    if(!ctxTarget || !ctxTarget.infoParts) return;
+    showAccountInfo(ctxTarget.infoParts[0], ctxTarget.infoParts[1]);
+  };
+  document.getElementById('ctxRename').onclick = function(){
+    if(!ctxTarget || !ctxTarget.renameEl) return;
+    startRename(ctxTarget.renameEl);
+  };
+  document.getElementById('ctxCopy').onclick = function(){
+    if(!ctxTarget) return;
+    navigator.clipboard.writeText(ctxTarget.label || ctxTarget.id || '').then(function(){
+      toast('已复制：' + (ctxTarget.label || ctxTarget.id));
+    });
+  };
+  document.getElementById('ctxDelete').onclick = function(){
+    if(!ctxTarget || !ctxTarget.delParts) return;
+    const b = document.querySelector('[data-del="' + ctxTarget.delParts.join('|') + '"]');
+    if(b) b.click();
   };
 })();
 </script>
