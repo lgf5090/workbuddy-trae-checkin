@@ -48,6 +48,138 @@
 
 
 /* ================================================================== */
+/* 共享工具：编码 / 加密 / KV / 认证（各模块复用，避免重复）            */
+/* ================================================================== */
+
+const _enc = new TextEncoder();
+const _dec = new TextDecoder();
+
+function b64encode(buf) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+
+function b64decode(str) {
+  const bin = atob(String(str).replace(/\s+/g, ''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function b64urlEncode(buf) {
+  return b64encode(buf).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64urlDecode(str) {
+  const s = String(str).replace(/-/g, '+').replace(/_/g, '/');
+  return b64decode(s + '='.repeat((4 - (s.length % 4)) % 4));
+}
+
+function randomId(bytes = 12) {
+  return b64urlEncode(crypto.getRandomValues(new Uint8Array(bytes)));
+}
+
+function randomHex(bytes = 16) {
+  const b = crypto.getRandomValues(new Uint8Array(bytes));
+  let s = '';
+  for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, '0');
+  return s;
+}
+
+function timingSafeEqual(a, b) {
+  const x = _enc.encode(String(a ?? ''));
+  const y = _enc.encode(String(b ?? ''));
+  const len = Math.max(x.length, y.length);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
+  return diff === 0;
+}
+
+const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
+
+async function _deriveKey(masterKeyB64, infoStr, salt) {
+  if (!masterKeyB64) throw new Error('缺少 MASTER_KEY');
+  let master;
+  try {
+    master = b64decode(masterKeyB64.trim());
+  } catch {
+    throw new Error('MASTER_KEY 不是合法 base64');
+  }
+  if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节（base64 后 44 字符）');
+  const base = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt, info: _enc.encode(infoStr) },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function _sealRecord(masterKeyB64, infoStr, obj) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await _deriveKey(masterKeyB64, infoStr, salt);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, _enc.encode(JSON.stringify(obj)));
+  return JSON.stringify({ v: 1, s: b64encode(salt), i: b64encode(iv), d: b64encode(ct) });
+}
+
+async function _openRecord(masterKeyB64, infoStr, text) {
+  const box = JSON.parse(text);
+  if (box.v !== 1) throw new Error('不认识的记录版本');
+  const key = await _deriveKey(masterKeyB64, infoStr, b64decode(box.s));
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(box.i) }, key, b64decode(box.d));
+  return JSON.parse(_dec.decode(pt));
+}
+
+function makeKvHelpers(kv) {
+  const acctKey = (id) => `acct:${id}`;
+  const INDEX_KEY = 'index:accounts';
+  return {
+    acctKey,
+    INDEX_KEY,
+    async listAccounts() {
+      const raw = await kv.get(INDEX_KEY);
+      return raw ? JSON.parse(raw) : [];
+    },
+    async saveIndex(list) {
+      await kv.put(INDEX_KEY, JSON.stringify(list));
+    },
+    async getAccount(id, masterKeyB64, infoStr) {
+      const raw = await kv.get(acctKey(id));
+      return raw ? openRecord(masterKeyB64, infoStr, raw) : null;
+    },
+    async putAccount(acct, masterKeyB64, infoStr) {
+      await kv.put(acctKey(acct.id), await sealRecord(masterKeyB64, infoStr, acct));
+    },
+  };
+}
+
+async function recordStats(kv, results, day = bjDay()) {
+  const rows = (results || []).filter((r) => r && r.id);
+  if (!rows.length) return;
+  const key = 'stat:' + day.slice(0, 7);
+  try {
+    const raw = await kv.get(key);
+    const bucket = raw ? JSON.parse(raw) : {};
+    for (const r of rows) {
+      const arr = bucket[r.id] || [];
+      arr[0] = r.state;
+      arr[1] = Number(r.points) || 0;
+      if (r.credits != null) arr[2] = r.credits;
+      if (r.label) arr[3] = r.label;
+      bucket[r.id] = arr;
+    }
+    await kv.put(key, JSON.stringify(bucket));
+  } catch {
+    /* 统计写入失败不影响签到本身 */
+  }
+}
+
+
+/* ================================================================== */
 /* 模块一：Trae —— 设备身份 / 扫码授权 / 签到 */
 /* ================================================================== */
 
@@ -92,97 +224,20 @@ const COOLDOWN_MIN = 55;
 const PEAK_COOLDOWN_MIN = 12;
 
 /* ------------------------------------------------------------------ */
-/* 编码工具                                                            */
+/* 编码工具（复用共享 _enc/_dec，模块内仍用 enc/dec 短名）             */
 /* ------------------------------------------------------------------ */
 
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-function b64encode(buf) {
-  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-  let s = '';
-  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-  return btoa(s);
-}
-
-function b64decode(str) {
-  const bin = atob(String(str).replace(/\s+/g, ''));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function b64urlEncode(buf) {
-  return b64encode(buf).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function b64urlDecode(str) {
-  const s = String(str).replace(/-/g, '+').replace(/_/g, '/');
-  return b64decode(s + '='.repeat((4 - (s.length % 4)) % 4));
-}
-
-function randomId(bytes = 12) {
-  return b64urlEncode(crypto.getRandomValues(new Uint8Array(bytes)));
-}
-
-function randomHex(bytes = 16) {
-  const b = crypto.getRandomValues(new Uint8Array(bytes));
-  let s = '';
-  for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, '0');
-  return s;
-}
-
-/** 定长比较，避免口令被时序侧信道猜出来 */
-function timingSafeEqual(a, b) {
-  const x = enc.encode(String(a ?? ''));
-  const y = enc.encode(String(b ?? ''));
-  const len = Math.max(x.length, y.length);
-  let diff = x.length ^ y.length;
-  for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
-  return diff === 0;
-}
+const enc = _enc;
+const dec = _dec;
 
 /* ------------------------------------------------------------------ */
-/* 加密：AES-256-GCM + 每条记录随机 salt，密钥由主密钥 HKDF 派生        */
+/* 加密：委托共享函数，只传入模块特有的参数                              */
 /* ------------------------------------------------------------------ */
 
-async function deriveKey(env, salt) {
-  const raw = env.TRAE_MASTER_KEY;
-  if (!raw) throw new Error('缺少 MASTER_KEY');
-
-  let master;
-  try {
-    master = b64decode(raw.trim());
-  } catch {
-    throw new Error('MASTER_KEY 不是合法 base64');
-  }
-  if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节（base64 后 44 字符）');
-
-  const base = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('trae-signin/v1/account') },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-async function sealRecord(env, obj) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey(env, salt);
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(obj)));
-  return JSON.stringify({ v: 1, s: b64encode(salt), i: b64encode(iv), d: b64encode(ct) });
-}
-
-async function openRecord(env, text) {
-  const box = JSON.parse(text);
-  if (box.v !== 1) throw new Error('不认识的记录版本');
-  const key = await deriveKey(env, b64decode(box.s));
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(box.i) }, key, b64decode(box.d));
-  return JSON.parse(dec.decode(pt));
-}
+const TRAE_INFO = 'trae-signin/v1/account';
+async function deriveKey(env, salt) { return _deriveKey(env.TRAE_MASTER_KEY, TRAE_INFO, salt); }
+async function sealRecord(env, obj) { return _sealRecord(env.TRAE_MASTER_KEY, TRAE_INFO, obj); }
+async function openRecord(env, text) { return _openRecord(env.TRAE_MASTER_KEY, TRAE_INFO, text); }
 
 /* ------------------------------------------------------------------ */
 /* ECDSA：P-256 / SHA-256，输出 base64(DER)，低 s 归一化               */
@@ -1668,98 +1723,20 @@ const REGIONS = {
 const regionOf = (key) => REGIONS[key] || REGIONS.cn;
 
 /* ------------------------------------------------------------------ */
-/* 编码工具                                                            */
+/* 编码工具（复用共享）                                                  */
 /* ------------------------------------------------------------------ */
 
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-function b64encode(buf) {
-  const bytes = new Uint8Array(buf);
-  let s = '';
-  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-  return btoa(s);
-}
-
-function b64decode(str) {
-  const bin = atob(str);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function b64urlEncode(buf) {
-  return b64encode(buf).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function b64urlDecode(str) {
-  const s = str.replace(/-/g, '+').replace(/_/g, '/');
-  return b64decode(s + '='.repeat((4 - (s.length % 4)) % 4));
-}
-
-function randomId(bytes = 12) {
-  return b64urlEncode(crypto.getRandomValues(new Uint8Array(bytes)));
-}
-
-/** 定长比较，避免口令被时序侧信道猜出来 */
-function timingSafeEqual(a, b) {
-  const x = enc.encode(String(a ?? ''));
-  const y = enc.encode(String(b ?? ''));
-  const len = Math.max(x.length, y.length);
-  let diff = x.length ^ y.length;
-  for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
-  return diff === 0;
-}
+const enc = _enc;
+const dec = _dec;
 
 /* ------------------------------------------------------------------ */
-/* 加密：AES-256-GCM + 每条记录随机 salt，密钥由主密钥 HKDF 派生        */
+/* 加密：委托共享函数                                                  */
 /* ------------------------------------------------------------------ */
 
-async function deriveKey(env, salt) {
-  const raw = env.WB_MASTER_KEY;
-  if (!raw) throw new Error('缺少 MASTER_KEY');
-
-  let master;
-  try {
-    master = b64decode(raw.trim());
-  } catch {
-    throw new Error('MASTER_KEY 不是合法 base64');
-  }
-  if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节（base64 后 44 字符）');
-
-  const base = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('wb-signin/v1/account') },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-async function sealRecord(env, obj) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey(env, salt);
-  const ct = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    key,
-    enc.encode(JSON.stringify(obj))
-  );
-  return JSON.stringify({ v: 1, s: b64encode(salt), i: b64encode(iv), d: b64encode(ct) });
-}
-
-async function openRecord(env, text) {
-  const box = JSON.parse(text);
-  if (box.v !== 1) throw new Error('不认识的记录版本');
-  const key = await deriveKey(env, b64decode(box.s));
-  const pt = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: b64decode(box.i) },
-    key,
-    b64decode(box.d)
-  );
-  return JSON.parse(dec.decode(pt));
-}
+const WB_INFO = 'wb-signin/v1/account';
+async function deriveKey(env, salt) { return _deriveKey(env.WB_MASTER_KEY, WB_INFO, salt); }
+async function sealRecord(env, obj) { return _sealRecord(env.WB_MASTER_KEY, WB_INFO, obj); }
+async function openRecord(env, text) { return _openRecord(env.WB_MASTER_KEY, WB_INFO, text); }
 
 /* ------------------------------------------------------------------ */
 /* KV 读写                                                             */
@@ -2521,54 +2498,11 @@ const LOGIN_TTL = 900;      // 授权会话 15 分钟
 const COOLDOWN_MIN = 30;    // 撞 429 后冷却多久
 
 /* ------------------------------------------------------------------ */
-/* 编码工具                                                            */
+/* 编码工具（复用共享）                                                  */
 /* ------------------------------------------------------------------ */
 
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-function b64encode(buf) {
-  const b = new Uint8Array(buf);
-  let s = '';
-  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
-  return btoa(s);
-}
-
-function b64decode(str) {
-  const bin = atob(String(str));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function b64urlEncode(buf) {
-  return b64encode(buf).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function b64urlDecode(str) {
-  const s = String(str).replace(/-/g, '+').replace(/_/g, '/');
-  return b64decode(s + '='.repeat((4 - (s.length % 4)) % 4));
-}
-
-function randomId(bytes = 12) {
-  return b64urlEncode(crypto.getRandomValues(new Uint8Array(bytes)));
-}
-
-function randomHex(bytes = 16) {
-  const b = crypto.getRandomValues(new Uint8Array(bytes));
-  let s = '';
-  for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, '0');
-  return s;
-}
-
-function timingSafeEqual(a, b) {
-  const x = enc.encode(String(a ?? ''));
-  const y = enc.encode(String(b ?? ''));
-  const len = Math.max(x.length, y.length);
-  let diff = x.length ^ y.length;
-  for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
-  return diff === 0;
-}
+const enc = _enc;
+const dec = _dec;
 
 /* 令牌若是 JWT，载荷里可能带昵称；只当备注用，不校验签名 */
 function jwtClaims(tok) {
@@ -2582,46 +2516,13 @@ function jwtClaims(tok) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 加密：AES-256-GCM + 每条记录随机 salt，密钥由主密钥 HKDF 派生        */
+/* 加密：委托共享函数                                                  */
 /* ------------------------------------------------------------------ */
 
-async function deriveKey(env, salt) {
-  const raw = env.QODER_MASTER_KEY;
-  if (!raw) throw new Error('缺少 MASTER_KEY');
-
-  let master;
-  try {
-    master = b64decode(raw.trim());
-  } catch {
-    throw new Error('MASTER_KEY 不是合法 base64');
-  }
-  if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节（base64 后 44 字符）');
-
-  const base = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('qoder-signin/v1/account') },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-async function sealRecord(env, obj) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey(env, salt);
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(obj)));
-  return JSON.stringify({ v: 1, s: b64encode(salt), i: b64encode(iv), d: b64encode(ct) });
-}
-
-async function openRecord(env, text) {
-  const box = JSON.parse(text);
-  if (box.v !== 1) throw new Error('不认识的记录版本');
-  const key = await deriveKey(env, b64decode(box.s));
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(box.i) }, key, b64decode(box.d));
-  return JSON.parse(dec.decode(pt));
-}
+const QODER_INFO = 'qoder-signin/v1/account';
+async function deriveKey(env, salt) { return _deriveKey(env.QODER_MASTER_KEY, QODER_INFO, salt); }
+async function sealRecord(env, obj) { return _sealRecord(env.QODER_MASTER_KEY, QODER_INFO, obj); }
+async function openRecord(env, text) { return _openRecord(env.QODER_MASTER_KEY, QODER_INFO, text); }
 
 /* ------------------------------------------------------------------ */
 /* KV 读写                                                             */
@@ -3688,57 +3589,15 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const COOLDOWN_MIN = 30;
 const OFFICIAL_CODE = 710010702;   // 需要官方活动页 SDK；继续重试只会浪费当天机会
 
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
+const enc = _enc;
+const dec = _dec;
 
-/* ---------------- 加密：和 Qoder 同构，只是 HKDF info 不同 ---------------- */
+/* ---------------- 加密：委托共享函数 ---------------- */
 
-function b64encode(buf) {
-  const b = new Uint8Array(buf);
-  let s = '';
-  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
-  return btoa(s);
-}
-function b64decode(str) {
-  const bin = atob(String(str));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-async function deriveKey(env, salt) {
-  const raw = env.DOUBAO_MASTER_KEY;
-  if (!raw) throw new Error('缺少 MASTER_KEY');
-  let master;
-  try {
-    master = b64decode(raw.trim());
-  } catch {
-    throw new Error('MASTER_KEY 不是合法 base64');
-  }
-  if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节（base64 后 44 字符）');
-  const base = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('doubao-signin/v1/account') },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-async function sealRecord(env, obj) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey(env, salt);
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(obj)));
-  return JSON.stringify({ v: 1, s: b64encode(salt), i: b64encode(iv), d: b64encode(ct) });
-}
-async function openRecord(env, text) {
-  const box = JSON.parse(text);
-  if (box.v !== 1) throw new Error('不认识的记录版本');
-  const key = await deriveKey(env, b64decode(box.s));
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(box.i) }, key, b64decode(box.d));
-  return JSON.parse(dec.decode(pt));
-}
+const DOUBAO_INFO = 'doubao-signin/v1/account';
+async function deriveKey(env, salt) { return _deriveKey(env.DOUBAO_MASTER_KEY, DOUBAO_INFO, salt); }
+async function sealRecord(env, obj) { return _sealRecord(env.DOUBAO_MASTER_KEY, DOUBAO_INFO, obj); }
+async function openRecord(env, text) { return _openRecord(env.DOUBAO_MASTER_KEY, DOUBAO_INFO, text); }
 
 /* ---------------- KV ---------------- */
 
