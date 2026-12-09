@@ -7812,6 +7812,12 @@ export default {
         });
       }
 
+      if (path === '/health') {
+        return new Response('ok', {
+          headers: { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' },
+        });
+      }
+
       if (path === '/' || path === '/index.html') return htmlResponse(PAGE);
 
       if (path === '/cron') {
