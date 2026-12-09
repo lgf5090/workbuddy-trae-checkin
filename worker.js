@@ -5079,22 +5079,21 @@ async function notifyConfigForUi(env) {
   const bk = cfg.bark || {};
   const em = cfg.email || {};
   return {
-    // 明文字段：这个接口要 admin token 才能调，方便用户下次打开核对/修改
-    telegram: { enabled: t.enabled !== false, token: t.token || '', chatId: t.chatId || '', tokenSet: !!t.token },
+    telegram: { enabled: t.enabled !== false, token: mask(t.token), chatId: t.chatId || '', tokenSet: !!t.token },
     qq: {
       enabled: q.enabled !== false,
-      appId: q.appId || '', secret: q.secret || '', secretSet: !!q.secret,
+      appId: q.appId || '', secret: mask(q.secret), secretSet: !!q.secret,
       openid: q.openid || '', sandbox: !!q.sandbox,
     },
     bark: {
       enabled: bk.enabled !== false,
-      server: bk.server || '', key: bk.key || '', keySet: !!bk.key,
+      server: bk.server || '', key: mask(bk.key), keySet: !!bk.key,
       sound: bk.sound || '', group: bk.group || '',
       onlyOnFailure: bk.onlyOnFailure !== false,
     },
     email: {
       enabled: em.enabled !== false,
-      accountId: em.accountId || '', apiToken: em.apiToken || '', apiTokenSet: !!em.apiToken,
+      accountId: em.accountId || '', apiToken: mask(em.apiToken), apiTokenSet: !!em.apiToken,
       from: em.from || '', fromName: em.fromName || '', to: em.to || '',
       onlyOnFailure: em.onlyOnFailure !== false,
     },
@@ -7289,19 +7288,20 @@ function nvOpen(){
     var tg = c.telegram || {}, qq = c.qq || {}, bk = c.bark || {}, em = c.email || {};
     $('#tgOn').checked = tg.enabled !== false;
     $('#tgChat').value = tg.chatId || '';
-    $('#tgToken').value = tg.token || '';
-    $('#tgToken').placeholder = '123456:ABC-DEF...';
+    $('#tgToken').value = '';
+    $('#tgToken').placeholder = tg.tokenSet ? tg.token : '123456:ABC-DEF...';
 
     $('#qqOn').checked = qq.enabled !== false;
     $('#qqAppId').value = qq.appId || '';
     $('#qqOpenid').value = qq.openid || '';
     if(window.renderHelperCmds) window.renderHelperCmds();
-    $('#qqSecret').value = qq.secret || '';
-    $('#qqSecret').placeholder = 'AppSecret';
+    $('#qqSecret').value = '';
+    $('#qqSecret').placeholder = qq.secretSet ? qq.secret : 'AppSecret';
 
     $('#bkOn').checked = bk.enabled !== false;
     $('#bkServer').value = bk.server || '';
-    $('#bkKey').value = bk.key || '';
+    $('#bkKey').value = '';
+    $('#bkKey').placeholder = bk.keySet ? bk.key : '打开 Bark App 首页复制';
     $('#bkGroup').value = bk.group || '';
     $('#bkSound').value = bk.sound || '';
     $('#bkOnlyFail').checked = bk.onlyOnFailure !== false;
@@ -7309,8 +7309,8 @@ function nvOpen(){
 
     $('#emailOn').checked = em.enabled !== false;
     $('#emailAccountId').value = em.accountId || '';
-    $('#emailApiToken').value = em.apiToken || '';
-    $('#emailApiToken').placeholder = 'API Token';
+    $('#emailApiToken').value = '';
+    $('#emailApiToken').placeholder = em.apiTokenSet ? em.apiToken : 'API Token';
     $('#emailFrom').value = em.from || '';
     $('#emailFromName').value = em.fromName || '';
     $('#emailTo').value = em.to || '';
