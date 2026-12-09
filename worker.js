@@ -102,6 +102,54 @@ function randomHex(bytes = 16) {
 
 const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
 
+/* ------------------------------------------------------------------ */
+/* 上游客户端版本号                                                    */
+/*                                                                     */
+/* 这几个值都是从官方客户端抓包得到的，客户端一升级就可能失效：          */
+/*   Trae   x-app-version / ClientVersion / IDEVersion / UA            */
+/*   Qoder  cosy-version（活动是否下发按它门控）                        */
+/*   豆包   pc_version / runtime_version                               */
+/* 统一放在这里，改一处就够；Qoder 额外支持环境变量覆盖（见下）。        */
+/* ------------------------------------------------------------------ */
+
+const UPSTREAM_VERSIONS = {
+  trae: { ide: '1.107.1', oauthApp: '3.3.100', oauthPlugin: '2.3.83560' },
+  wb: { ua: 'workbuddy-signin-worker/1.0' },
+  qoder: { client: '0.4.8' },
+  doubao: { client: '2.33.5', runtime: '3.42.2' },
+};
+
+/** Qoder 客户端自报版本：两个地区可能不同，环境变量优先（客户端升级后活动被门控时改这里） */
+function clientVersionOf(env, region) {
+  const sfx = region.key === 'intl' ? '_INTL' : '_CN';
+  return String(
+    (env && (env['QODER_CLIENT_VERSION' + sfx] || env.QODER_CLIENT_VERSION)) || UPSTREAM_VERSIONS.qoder.client
+  ).trim();
+}
+
+/** 当前生效的上游版本：给 /api/version 用，方便和真实客户端比对 */
+function effectiveVersions(env) {
+  return {
+    trae: {
+      ide: UPSTREAM_VERSIONS.trae.ide,
+      oauthApp: UPSTREAM_VERSIONS.trae.oauthApp,
+      oauthPlugin: UPSTREAM_VERSIONS.trae.oauthPlugin,
+    },
+    wb: { ua: UPSTREAM_VERSIONS.wb.ua },
+    qoder: {
+      cn: clientVersionOf(env, { key: 'cn' }),
+      intl: clientVersionOf(env, { key: 'intl' }),
+    },
+    doubao: {
+      client: UPSTREAM_VERSIONS.doubao.client,
+      runtime: UPSTREAM_VERSIONS.doubao.runtime,
+      // 单个账号可以在记录里覆盖 pc_version（acct.clientVersion）
+      perAccountOverride: true,
+    },
+  };
+}
+
+
 /** 从 JWT 里取过期时间（秒）。兼容自定义声明 TokenExpireAt（秒/毫秒都可能） */
 function jwtExp(token) {
   try {
@@ -654,14 +702,14 @@ const EP = {
 
 const CLIENT_ID_IDE = 'ono9krqynydwx5';
 const CLIENT_ID_OLD = 'en1oxy7wnw8j9n';
-const IDE_VERSION = '1.107.1';
+const IDE_VERSION = UPSTREAM_VERSIONS.trae.ide;
 const UA = 'Trae/' + IDE_VERSION;
 
 /* 扫码登录（网页授权）用到的固定参数，随官网版本更新而变 */
 const AUTHORIZE_BASE = 'https://www.trae.cn';
 const OAUTH_APP_ID = '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8';
-const OAUTH_APP_VERSION = '3.3.100';
-const OAUTH_PLUGIN_VERSION = '2.3.83560';
+const OAUTH_APP_VERSION = UPSTREAM_VERSIONS.trae.oauthApp;
+const OAUTH_PLUGIN_VERSION = UPSTREAM_VERSIONS.trae.oauthPlugin;
 
 /* 回调地址：官网只认 http://127.0.0.1:<端口>，换成域名（包括 localhost、https、无端口）
    都会让登录页立刻显示「登录失败 · 网络错误」，与扫码无关。
@@ -2558,7 +2606,7 @@ function authHeaders(at, region, extra) {
    缺设备身份时服务端会静默退化成只给营销卡（VIEW_DETAILS），拿不到「每天领 credits」那条。 */
 // 客户端自报的版本号。服务端会按它决定下发哪些活动——版本太旧时只推营销活动、不给每日签到。
 // 实测客户端 0.4.8 能看到「每天领 100 Credits」，而 0.2.5 拿不到，所以这里跟客户端保持一致。
-const CLIENT_VERSION = '0.4.8';
+// 默认值统一放在文件顶部的 UPSTREAM_VERSIONS，可用 QODER_CLIENT_VERSION(_CN/_INTL) 覆盖。
 const MACHINE_OS = 'x86_64_win32';
 const MACHINE_HOSTNAME = 'DESKTOP';
 
@@ -2662,14 +2710,7 @@ async function machineStatus(env, region) {
   };
 }
 
-/** 客户端自报版本：两个地区的客户端版本不同，可用环境变量覆盖 */
-function clientVersionOf(env, region) {
-  const sfx = region.key === 'intl' ? '_INTL' : '_CN';
-  return String((env && (env['QODER_CLIENT_VERSION' + sfx] || env.QODER_CLIENT_VERSION)) || CLIENT_VERSION).trim();
-}
-
-async function riskHeaders(acct, env, overrides) {
-  const region = regionOf(acct?.region);
+async function riskHeaders(acct, env, overrides) {  const region = regionOf(acct?.region);
   const id = await machineIdentityFor(acct, env);
   const h = {
     'cosy-version': (overrides && overrides.version) || clientVersionOf(env, region),
@@ -3347,8 +3388,8 @@ const EP = {
   claim: '/alice/ug/campaign/landing/checkin',
 };
 const V3_GROUP = 'pc_incentive_task_mvp_v3';
-const CLIENT_VERSION = '2.33.5';
-const RUNTIME_VERSION = '3.42.2';
+const CLIENT_VERSION = UPSTREAM_VERSIONS.doubao.client;
+const RUNTIME_VERSION = UPSTREAM_VERSIONS.doubao.runtime;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36';
 const COOLDOWN_MIN = 30;
 const OFFICIAL_CODE = 710010702;   // 需要官方活动页 SDK；继续重试只会浪费当天机会
@@ -8385,6 +8426,21 @@ export default {
         } catch (e) {
           return json({ error: e.message || String(e) }, 500);
         }
+      }
+
+      // 上游版本核对：接口突然不认请求时，先确认线上跑的是哪一版、用的是哪个客户端版本号
+      if (path === '/api/version' && method === 'GET') {
+        const a = await guardAdmin(request, env);
+        if (!a.ok) return a.res;
+        return json({
+          build: BUILD,
+          upstream: effectiveVersions(env),
+          overrides: {
+            qoder: ['QODER_CLIENT_VERSION', 'QODER_CLIENT_VERSION_CN', 'QODER_CLIENT_VERSION_INTL'],
+            doubao: ['账号记录里的 clientVersion（添加/更新账号时写入）'],
+            trae: ['无：客户端升级后需要改 UPSTREAM_VERSIONS.trae'],
+          },
+        });
       }
 
       if (path === '/api/run-all' && method === 'POST') {

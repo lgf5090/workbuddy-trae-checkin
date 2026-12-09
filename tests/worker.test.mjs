@@ -319,4 +319,29 @@ test('公开入口：/health 与 /qq/openid-helper.mjs 不需要口令且不含�
   }
 });
 
+test('上游版本核对：/api/version 需要登录，环境变量覆盖能反映到返回值', async () => {
+  const env = makeEnv();
+
+  let res = await call(env, '/api/version', { token: '' });
+  assert.equal(res.status, 401);
+
+  res = await call(env, '/api/version');
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(typeof data.build, 'string');
+  assert.equal(data.upstream.trae.ide, '1.107.1');
+  assert.equal(data.upstream.qoder.cn, '0.4.8');
+  assert.equal(data.upstream.qoder.intl, '0.4.8');
+  assert.equal(data.upstream.doubao.client, '2.33.5');
+  // 返回值里不能带任何密钥
+  assert.equal(JSON.stringify(data).includes(env.MASTER_KEY), false);
+  assert.equal(JSON.stringify(data).includes(env.ADMIN_TOKEN), false);
+
+  // Qoder 支持覆盖：只有国际版被改，国内版保持默认
+  env.QODER_CLIENT_VERSION_INTL = '0.9.9';
+  const d2 = await (await call(env, '/api/version')).json();
+  assert.equal(d2.upstream.qoder.intl, '0.9.9');
+  assert.equal(d2.upstream.qoder.cn, '0.4.8');
+});
+
 

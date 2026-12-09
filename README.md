@@ -331,3 +331,40 @@ npm run lint       # eslint worker.js tests
 控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到每个平台用 4 路并发自请求，单账号入口带 KV 锁，降低并发轮换令牌的概率。
 
 `/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 一律要会话 Cookie 或 `INTERNAL_SECRET`。
+
+---
+
+## 九、上游版本号与兼容性核对
+
+上游接口会看「请求来自哪个客户端版本」。这些版本号都是抓包得到的写死值，**客户端一升级就可能失效**，所以集中放在 `worker.js` 顶部的 `UPSTREAM_VERSIONS`，改一处就够：
+
+| 平台 | 用在哪 | 默认值 | 覆盖方式 |
+| --- | --- | --- | --- |
+| Trae | `x-app-version`、`ClientVersion`、`IDEVersion`、UA | `1.107.1` | 暂无环境变量，改 `UPSTREAM_VERSIONS.trae.ide` |
+| Trae 扫码 | `x_app_version`、`plugin_version`、登录页 UA | `3.3.100` / `2.3.83560` | 同上 |
+| Qoder | `cosy-version`（活动是否下发按它门控） | `0.4.8` | `QODER_CLIENT_VERSION` / `_CN` / `_INTL` |
+| 豆包 | `pc_version` / `runtime_version` | `2.33.5` / `3.42.2` | 单账号可在记录里覆盖 `clientVersion` |
+| WorkBuddy | UA（自报，服务端不校验版本） | `workbuddy-signin-worker/1.0` | 无需 |
+
+线上跑的是哪一版、当前生效的上游版本号，用一个需要登录的只读接口就能看：
+
+```bash
+# 先登录拿 HttpOnly 会话 Cookie
+curl -c jar -X POST https://你的域名/api/ping \
+  -H 'Content-Type: application/json' -d '{"password":"你的ADMIN_TOKEN"}'
+curl -b jar https://你的域名/api/version
+```
+
+返回里的 `build` 是页面版本，`upstream` 是四个平台当前生效的客户端版本，`overrides` 列出各自的覆盖入口。
+
+**失效症状对照**（都需要真实账号才能确认，本地单测只覆盖逻辑，不会连上游）：
+
+| 现象 | 大概率原因 |
+| --- | --- |
+| Trae 签到返回 401/403 或突然 404 | `IDE_VERSION` 被服务端拒绝，或接口路径已改 |
+| Trae 扫码页报「登录失败 · 网络错误」 | `client_id` / `OAUTH_APP_VERSION` 与官网不匹配 |
+| Qoder 接口 200 但只有营销卡、没有「每天领 100 Credits」 | `cosy-version` 被门控，或设备身份 `QODER_MACHINE_*` 缺失 |
+| 豆包活动列表为空 / 返回 `710010702` | `pc_version` 过旧，或 Cookie 已失效 |
+
+改完版本号后重新部署，用 `/api/version` 确认新值生效，再拿一个真实账号点一次「签到」看结果。**没有真实账号环境时，这一步只能保持「未验证」状态，别把本地测试当成兼容性验证。**
+
