@@ -775,11 +775,9 @@ function json(data, status = 200) {
 }
 
 function requireAdmin(request, env) {
-  const url = new URL(request.url);
   const given =
     request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
-    url.searchParams.get('token');
+    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
   if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
   if (!timingSafeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
   return { ok: true };
@@ -787,8 +785,7 @@ function requireAdmin(request, env) {
 
 function requireCron(request, env) {
   const secret = env.CRON_SECRET || env.ADMIN_TOKEN;
-  const url = new URL(request.url);
-  const given = request.headers.get('X-Cron-Secret') || url.searchParams.get('key');
+  const given = request.headers.get('X-Cron-Secret');
   if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET / ADMIN_TOKEN' }, 500) };
   if (!timingSafeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
   return { ok: true };
@@ -2133,11 +2130,9 @@ function json(data, status = 200) {
 }
 
 function requireAdmin(request, env) {
-  const url = new URL(request.url);
   const given =
     request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
-    url.searchParams.get('token');
+    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
   if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
   if (!timingSafeEqual(given, env.ADMIN_TOKEN)) {
     return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
@@ -2147,8 +2142,7 @@ function requireAdmin(request, env) {
 
 function requireCron(request, env) {
   const secret = env.CRON_SECRET || env.ADMIN_TOKEN;
-  const url = new URL(request.url);
-  const given = request.headers.get('X-Cron-Secret') || url.searchParams.get('key');
+  const given = request.headers.get('X-Cron-Secret');
   if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET / ADMIN_TOKEN' }, 500) };
   if (!timingSafeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
   return { ok: true };
@@ -3549,11 +3543,9 @@ function json(data, status = 200) {
 }
 
 function requireAdmin(request, env) {
-  const url = new URL(request.url);
   const given =
     request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
-    url.searchParams.get('token');
+    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
   if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
   if (!timingSafeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
   return { ok: true };
@@ -3561,8 +3553,7 @@ function requireAdmin(request, env) {
 
 function requireCron(request, env) {
   const secret = env.CRON_SECRET || env.ADMIN_TOKEN;
-  const url = new URL(request.url);
-  const given = request.headers.get('X-Cron-Secret') || url.searchParams.get('key');
+  const given = request.headers.get('X-Cron-Secret');
   if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET / ADMIN_TOKEN' }, 500) };
   if (!timingSafeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
   return { ok: true };
@@ -4419,19 +4410,16 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 function requireAdmin(request, env) {
-  const url = new URL(request.url);
   const given =
     request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
-    url.searchParams.get('token');
+    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
   const token = String(env.ADMIN_TOKEN || '');
   if (!token) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
   if (!timingSafeEqual(given, token)) return { ok: false, res: json({ error: '口令不对' }, 401) };
   return { ok: true };
 }
 function requireCron(request, env) {
-  const url = new URL(request.url);
-  const given = request.headers.get('X-Cron-Secret') || url.searchParams.get('key');
+  const given = request.headers.get('X-Cron-Secret');
   const secret = String(env.CRON_SECRET || env.ADMIN_TOKEN || '');
   if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET / ADMIN_TOKEN' }, 500) };
   if (!timingSafeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
@@ -4649,11 +4637,9 @@ function safeEqual(a, b) {
 }
 
 function requireAdmin(request, env) {
-  const url = new URL(request.url);
   const given =
     request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
-    url.searchParams.get('token');
+    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
   if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
   if (!safeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
   return { ok: true };
@@ -4661,8 +4647,7 @@ function requireAdmin(request, env) {
 
 function requireCron(request, env) {
   const secret = env.CRON_SECRET || env.ADMIN_TOKEN;
-  const url = new URL(request.url);
-  const given = request.headers.get('X-Cron-Secret') || url.searchParams.get('key');
+  const given = request.headers.get('X-Cron-Secret');
   if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET / ADMIN_TOKEN' }, 500) };
   if (!safeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
   return { ok: true };
