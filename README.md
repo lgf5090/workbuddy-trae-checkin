@@ -30,10 +30,10 @@
 | --------------- | ------------- | -------------------------------------------- |
 | KV Namespace 绑定 | `KV`          | 先到 **Storage & Databases → KV** 建一个命名空间，回来选中 |
 | Secret          | `MASTER_KEY`  | 32 字节随机值的 base64，用来加密所有令牌                    |
-| Secret          | `ADMIN_TOKEN` | 你自己定的**页面登录密码**                              |
+| Secret          | `ADMIN_TOKEN` | 你自己定的**页面登录密码**；只在 `/api/ping` 接受，登录后改用 HttpOnly 会话 Cookie |
 | Secret          | `CRON_SECRET` | `/cron` 专用口令，**必填**（不再回退 `ADMIN_TOKEN`）        |
-| Secret          | `INTERNAL_SECRET` | （可选）模块间自请求的独立口令；配置后网络上不再传 `ADMIN_TOKEN` |
-| Secret          | `SESSION_SECRET` | （可选）会话令牌签名密钥；不配时用 `ADMIN_TOKEN`，换密码即让旧会话失效 |
+| Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求的独立口令；不配时批量签到降级为单次调用直接执行，账号多时可能触达子请求上限，且网络上不会再传 `ADMIN_TOKEN` |
+| Secret          | `SESSION_SECRET` | （可选）会话 Cookie 签名密钥；不配时用 `ADMIN_TOKEN`，换密码即让所有旧会话失效 |
 | Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求用它，避免从 KV 学 origin |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
 
@@ -51,7 +51,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 
 ## 二、添加账号
 
-打开 `https://signin-all.<你的子域>.workers.dev`，输入 `ADMIN_TOKEN` 登录，然后按平台添加。
+打开 `https://signin-all.<你的子域>.workers.dev`，输入 `ADMIN_TOKEN` 作为登录密码，然后按平台添加。
 
 ### Trae：抖音扫码
 
@@ -302,7 +302,9 @@ Qoder  ⚠️ 1/2 · 失败 1
 
 ## 七、说明
 
-**安全**：KV 里存的是 AES-256-GCM 密文（每条记录独立 salt + IV，密钥由 `MASTER_KEY` 经 HKDF 派生）；账号记录从 v2 起把记录所在的 KV key 作为 AAD 绑进密文，旧 v1 记录仍可读，下次写回自动升级。接口不返回任何令牌；登录密码、Cron 口令、内部自请求口令三者分离（`ADMIN_TOKEN` / `CRON_SECRET` / `INTERNAL_SECRET`），泄露一个不会连带另外两个。控制台登录后拿的是 12 小时短期会话令牌（`sessionStorage` 里不再存 `ADMIN_TOKEN`），改密码或配 `SESSION_SECRET` 即可让旧会话失效。边界是：令牌在 Worker 内存里必然有一刻是明文，云端能看到什么取决于你是否信任它——介意就部署到自己账号下。
+**安全**：KV 里存的是 AES-256-GCM 密文（每条记录独立 salt + IV，密钥由 `MASTER_KEY` 经 HKDF 派生）；账号记录从 v2 起把记录所在的 KV key 作为 AAD 绑进密文，旧 v1 记录仍可读，下次写回自动升级。接口不返回任何令牌；登录密码、Cron 口令、内部自请求口令三者分离（`ADMIN_TOKEN` / `CRON_SECRET` / `INTERNAL_SECRET`），泄露一个不会连带另外两个。控制台登录成功后服务端只下发 12 小时 `HttpOnly; Secure; SameSite=Strict` 会话 Cookie，前端不保存任何令牌；`ADMIN_TOKEN` 只在 `/api/ping` 接受，其它接口只认会话 Cookie 或内部密钥；退出登录会写全局吊销水位，让已签发会话失效（KV 最终一致，跨边缘节点可能有最多约 60 秒延迟）。边界是：令牌在 Worker 内存里必然有一刻是明文，云端能看到什么取决于你是否信任它——介意就部署到自己账号下。
+
+> 用 curl / 脚本调用管理接口时，先 `POST /api/ping`，body 为 `{"password":"你的ADMIN_TOKEN"}` 并保存返回的 Cookie（`curl -c cookies.txt`），后续请求带 `-b cookies.txt`。`ADMIN_TOKEN` 不再直接用于其它接口。
 
 **限制**：四个平台的接口都是逆向得到的，客户端升级可能需要跟进适配；只做签到，没做成长期任务/兑换那套；扫码依赖官方登录页。Trae 国际版没有签到活动，WorkBuddy 国际版的活动规则由服务端下发，Qoder 国际版为实验性支持；豆包走 Cookie 接入，默认只读查询，自动领取有作废当天额度的风险。
 
@@ -322,6 +324,6 @@ npm test           # node --test tests/*.test.mjs
 npm run lint       # eslint worker.js tests
 ```
 
-单测覆盖 JWT 过期解析、AAD v2 加解密、会话令牌签名/过期、状态口径、统计聚合、并发池、KV 锁、静态资源拆分等纯逻辑；`worker.js` 末尾的 `__test` 导出只给测试用，不含任何密钥。
+单测覆盖 JWT 过期解析、AAD v2 加解密、会话签名/登出水位、状态口径、统计聚合、并发池、KV 锁、静态资源拆分等纯逻辑；`worker.js` 末尾的 `__test` 导出只给测试用，不含任何密钥。
 
 控制台页面在运行时把 PAGE 里的 `<style>` / `<script>` 抽成 `/app.css`、`/app.js`，HTML 只留骨架；静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到每个平台用 4 路并发自请求，单账号入口带 KV 锁，降低并发轮换令牌的概率。

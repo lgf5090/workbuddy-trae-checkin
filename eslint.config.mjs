@@ -30,7 +30,7 @@ export default [
       'no-undef': 'error',
       'no-redeclare': 'error',
       'no-const-assign': 'error',
-      'no-unused-vars': 'off',
+      'no-unused-vars': ['warn', { args: 'none', caughtErrors: 'none' }],
     },
   },
 ];

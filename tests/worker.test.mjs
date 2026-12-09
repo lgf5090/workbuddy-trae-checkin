@@ -70,6 +70,18 @@ test('会话令牌：签名/验签/篡改/过期', async () => {
   assert.equal(await __test.verifySession(env, expired.token), false);
 });
 
+test('登出水位让旧会话失效，新会话仍有效', async () => {
+  const kv = makeKV();
+  const env = { MASTER_KEY: MASTER, KV: kv };
+  const old = await __test.signSession(env, 60);
+  assert.equal(await __test.verifySession(env, old.token), true);
+  await new Promise((r) => setTimeout(r, 2));
+  await __test.revokeSessions(env);
+  assert.equal(await __test.verifySession(env, old.token), false);
+  const fresh = await __test.signSession(env, 60);
+  assert.equal(await __test.verifySession(env, fresh.token), true);
+});
+
 test('tally 把冷却/无活动归为待处理，不误报失败', () => {
   const t = __test.tally({ results: [
     { state: 'checked' }, { state: 'already' }, { state: 'skipped' },
