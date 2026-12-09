@@ -5604,14 +5604,14 @@ const PAGE = `<!DOCTYPE html>
 
   .list table{width:100%;border-collapse:separate;border-spacing:0;font-size:13.5px}
   .list td.time{white-space:nowrap;font-variant-numeric:tabular-nums;font-size:12.5px;color:var(--dim)}
-  .list th{text-align:left;padding:0 10px 9px;border-bottom:2px solid var(--line-2);color:var(--txt);
-           font-family:var(--mono);font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;
-           font-weight:700;white-space:nowrap;user-select:none;position:relative}
+  .list th{text-align:left;padding:0 10px 10px;border-bottom:2px solid var(--line-2);color:var(--txt);
+           font-family:var(--mono);font-size:12.5px;letter-spacing:.06em;text-transform:uppercase;
+           font-weight:800;white-space:nowrap;user-select:none;position:relative}
   .list th.sortable{cursor:pointer;border-radius:6px 6px 0 0;transition:background .15s,color .15s}
   .list th.sortable:hover{background:var(--surface-2);color:var(--pri)}
-  .list th .sort-icon{display:inline-block;width:14px;height:14px;vertical-align:-2px;margin-left:3px;
-       opacity:.35;transition:opacity .15s,transform .2s}
-  .list th.sortable:hover .sort-icon{opacity:.7}
+  .list th .sort-icon{display:inline-block;width:14px;height:14px;vertical-align:-2px;margin-left:4px;
+       opacity:.5;transition:opacity .15s,transform .2s}
+  .list th.sortable:hover .sort-icon{opacity:.8}
   .list th.sort-asc .sort-icon,.list th.sort-desc .sort-icon{opacity:1;color:var(--pri)}
   .list th.sort-desc .sort-icon{transform:rotate(180deg)}
   .list td{padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
@@ -5645,13 +5645,13 @@ const PAGE = `<!DOCTYPE html>
   .list td.ops button{padding:5px 10px}
   .list td.ops button + button{margin-left:5px}
   /* 签到按钮：绿色主操作 */
-  .list table button.go{color:#fff;background:var(--pri);border-color:transparent;
-    box-shadow:0 2px 8px -3px var(--pri)}
-  .list table button.go:hover{filter:brightness(1.12);background:var(--pri);border-color:transparent;
-    box-shadow:0 4px 14px -4px var(--pri);color:#fff}
-  .list table button.go:disabled{color:var(--dim);border-color:var(--line);background:var(--surface-2);
-    box-shadow:none;filter:none}
-  .list table button.go svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .list table button.go{color:#fff;background:#0d8a61;border-color:transparent;
+    box-shadow:0 2px 8px -3px rgba(13,138,97,.4)}
+  .list table button.go:hover{filter:brightness(1.1);background:#0d8a61;border-color:transparent;
+    box-shadow:0 4px 14px -4px rgba(13,138,97,.5);color:#fff}
+  .list table button.go:disabled{color:#9ca3af;border-color:var(--line);background:#f3f4f6;
+    box-shadow:none;filter:none;cursor:not-allowed}
+  .list table button.go svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}
   /* 重签按钮：琥珀色次要操作 */
   .list table button.re{color:var(--warn);border-color:var(--warn);background:transparent}
   .list table button.re:hover{color:#fff;background:var(--warn);border-color:transparent;
@@ -5794,26 +5794,31 @@ const PAGE = `<!DOCTYPE html>
   #toast.show{opacity:1;transform:translate(-50%,0)}
 
   /* ---------- 通知设置弹窗 ---------- */
-  .nv-mask{position:fixed;inset:0;z-index:60;background:rgba(8,15,24,.55);
+  .nv-mask{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.6);backdrop-filter:blur(4px);
     display:flex;align-items:center;justify-content:center;padding:24px}
-  .nv-card{width:min(560px,100%);max-height:min(88vh,820px);display:flex;flex-direction:column;
-    background:var(--surface);border:1px solid var(--line);border-radius:16px;box-shadow:var(--sh-2);overflow:hidden}
-  .nv-head{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid var(--line)}
-  .nv-head h3{margin:0;font-size:15px}
-  .nv-x{border:0;background:none;font-size:20px;line-height:1;color:var(--dim);padding:4px 8px;box-shadow:none}
-  .nv-x:hover{color:var(--txt);transform:none}
-  .nv-body{padding:6px 18px 14px;overflow:auto}
-  .nv-sec{padding:12px 0;border-bottom:1px dashed var(--line)}
+  .nv-card{width:min(600px,100%);max-height:min(90vh,850px);display:flex;flex-direction:column;
+    background:var(--surface);border:1px solid var(--line);border-radius:20px;box-shadow:0 25px 50px -12px rgba(0,0,0,.25);overflow:hidden}
+  .nv-head{display:flex;align-items:center;justify-content:space-between;padding:18px 22px;border-bottom:1px solid var(--line);
+    background:linear-gradient(to bottom, var(--surface), var(--surface-2))}
+  .nv-head h3{margin:0;font-size:17px;font-weight:700;color:var(--txt)}
+  .nv-x{border:0;background:none;font-size:22px;line-height:1;color:var(--dim);padding:6px 10px;border-radius:8px;
+    transition:all .15s}
+  .nv-x:hover{color:var(--txt);background:var(--surface-2);transform:none}
+  .nv-body{padding:10px 22px 18px;overflow:auto}
+  .nv-sec{padding:14px 0;border-bottom:1px dashed var(--line)}
   .nv-sec:last-child{border-bottom:0}
-  .nv-h{display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:700;margin-bottom:10px;cursor:pointer}
-  .nv-h input{width:15px;height:15px;accent-color:var(--pri);cursor:pointer}
-  .nv-row{display:flex;align-items:center;gap:10px;margin-bottom:7px}
-  .nv-row>span{width:56px;flex:none;font-size:12.5px;color:var(--dim)}
-  .nv-row input,.nv-row select{flex:1;min-width:0;font-size:13px;padding:8px 10px;border-radius:9px;
-    border:1px solid var(--line-2);background:var(--surface-2);color:var(--txt);font-family:inherit}
-  .nv-row input:focus,.nv-row select:focus{outline:2px solid var(--ring);border-color:var(--pri)}
-  .nv-tip{margin:8px 0 0;font-size:11.5px;line-height:1.7;color:var(--dim)}
-  .nv-tip code{font-family:var(--mono);font-size:11px;padding:1px 5px;border-radius:5px;background:var(--surface-2)}
+  .nv-h{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:700;margin-bottom:12px;cursor:pointer;
+    color:var(--txt)}
+  .nv-h input{width:16px;height:16px;accent-color:var(--pri);cursor:pointer}
+  .nv-row{display:flex;align-items:center;gap:12px;margin-bottom:9px}
+  .nv-row>span{width:64px;flex:none;font-size:13px;color:var(--dim);font-weight:500}
+  .nv-row input,.nv-row select{flex:1;min-width:0;font-size:13.5px;padding:9px 12px;border-radius:10px;
+    border:1px solid var(--line-2);background:var(--surface-2);color:var(--txt);font-family:inherit;
+    transition:border-color .15s,box-shadow .15s}
+  .nv-row input:focus,.nv-row select:focus{outline:none;border-color:var(--pri);box-shadow:0 0 0 3px var(--ring)}
+  .nv-tip{margin:10px 0 0;font-size:12px;line-height:1.7;color:var(--dim)}
+  .nv-tip code{font-family:var(--mono);font-size:11.5px;padding:2px 6px;border-radius:6px;background:var(--surface-2);
+    border:1px solid var(--line)}
   .nv-warn{color:var(--warn)}
   .nv-tip a{color:var(--pri);text-decoration:none}
   .nv-tip a:hover{text-decoration:underline}
@@ -5827,9 +5832,14 @@ const PAGE = `<!DOCTYPE html>
     color:var(--dim);box-shadow:none}
   .nv-os button:hover{color:var(--pri);transform:none}
   .nv-os button.on{background:var(--surface);color:var(--txt);box-shadow:0 1px 2px rgba(15,23,42,.08)}
-  .nv-foot{display:flex;align-items:center;gap:10px;padding:12px 18px;border-top:1px solid var(--line);background:var(--surface-2)}
-  .nv-foot button{padding:8px 16px;font-size:13px}
-  .nv-msg{flex:1;font-size:12px;color:var(--dim);min-height:16px}
+  .nv-foot{display:flex;align-items:center;gap:12px;padding:16px 22px;border-top:1px solid var(--line);
+    background:linear-gradient(to top, var(--surface-2), var(--surface))}
+  .nv-foot button{padding:10px 20px;font-size:14px;font-weight:600;border-radius:10px;
+    transition:all .15s}
+  .nv-foot button.pri{background:var(--pri);color:#fff;border-color:transparent;
+    box-shadow:0 2px 8px -3px rgba(13,138,97,.4)}
+  .nv-foot button.pri:hover{filter:brightness(1.1);box-shadow:0 4px 14px -4px rgba(13,138,97,.5)}
+  .nv-msg{flex:1;font-size:12.5px;color:var(--dim);min-height:16px}
 
   /* ---------- 平台图标 ---------- */
   .plat-icon{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;
@@ -6260,7 +6270,7 @@ const ICON_INFO = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><pat
 const ICON_TRASH = '<svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
 const ICON_COOKIE = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0"/></svg>';
 const ICON_TOGGLE = '<svg viewBox="0 0 24 24"><rect x="1" y="5" width="22" height="14" rx="7"/><circle cx="16" cy="12" r="3"/></svg>';
-const ICON_SORT = '<svg class="sort-icon" viewBox="0 0 24 24"><path d="M12 5l7 7H5z" fill="currentColor" stroke="none"/></svg>';
+const ICON_SORT = '<svg class="sort-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10l5-5 5 5"/><path d="M7 14l5 5 5-5"/></svg>';
 
 function opsHtml(p, a){
   const id = esc(a.id);
