@@ -3495,7 +3495,7 @@ async function handleInspect(request, env) {
         digest: digestCampaigns(x.json),
       };
     };
-    variants = [
+    constiants = [
       { risk: true, forceRefresh: true, httpStatus: r.status, count: rows.length, digest: digestCampaigns(r.json) },
       await one(false, true),
       await one(true, false),
@@ -3523,7 +3523,7 @@ async function handleInspect(request, env) {
     },
     clientVersion: clientVersionOf(env, region),
     versionProbe,
-    variants,
+    constiants,
     /*** 工具会挑哪一条去领，以及凭哪个字段当 id */
     willClaim: (() => {
       const t = rows
@@ -6126,9 +6126,9 @@ const PAGE = `<!DOCTYPE html>
 
 </div>
 <script>
-var $ = function(s){ return document.querySelector(s); };
-var PWD_KEY = 'signin-admin-pwd';
-var state = { tok:'', tab:'trae', data:{ trae:null, wb:null, qoder:null, doubao:null, stats:null } };
+const $ = function(s){ return document.querySelector(s); };
+const PWD_KEY = 'signin-admin-pwd';
+const state = { tok:'', tab:'trae', data:{ trae:null, wb:null, qoder:null, doubao:null, stats:null } };
 
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
@@ -6136,7 +6136,7 @@ function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
 function fmt(n){ return n==null||n==='' ? '—' : String(n); }
 /* 连续失败≥3次时在状态下方补一行红字提醒，不管当前 state 是什么都显示，方便一眼看出"这个账号已经连续坏了" */
 function failBadge(a){
-  var n = Number(a && a.failStreak) || 0;
+  const n = Number(a && a.failStreak) || 0;
   if (n < 3) return '';
   return '<div class="hint" style="color:var(--bad);margin:2px 0 0">⚠️ 连续失败 ' + n + ' 次，建议检查或重新登录</div>';
 }
@@ -6225,7 +6225,7 @@ function msgDoubao(a){
   return '';
 }
 function opsHtmlDoubao(a){
-  var id = esc(a.id);
+  const id = esc(a.id);
   return '<button class="go" data-one="doubao|' + id + '|0">' + (a.autoClaim ? '签到' : '查询') + '</button>'
     + (a.autoClaim ? '<button class="re" data-one="doubao|' + id + '|1" title="忽略今日已签重新查询；今天已尝试领取则不会重复提交">重签</button>' : '')
     + '<button data-cookie="' + id + '" title="更新 Cookie">Cookie</button>'
@@ -6244,7 +6244,7 @@ function api(path, opts){
   }).then(function(res){
     return res.json().catch(function(){ return { error:'响应无法解析' }; }).then(function(data){
       if(res.status === 401){
-        var msg = data.error || '登录已失效，请重新登录';
+        const msg = data.error || '登录已失效，请重新登录';
         logout(msg);
         throw new Error(msg);
       }
@@ -6260,9 +6260,9 @@ function showErr(p, e){ $('#err-' + p).textContent = e ? String(e.message || e) 
 /* ---------------- 登录 / 登出 ---------------- */
 
 function login(password){
-  var v = String(password==null?'':password).trim();
+  const v = String(password==null?'':password).trim();
   if(!v){ setLoginErr('请输入登录密码'); return; }
-  var btn = $('#loginbtn');
+  const btn = $('#loginbtn');
   btn.disabled = true; btn.textContent = '登录中…';
   return fetch('/api/ping', { headers: { 'X-Admin-Token': v } })
     .then(function(res){
@@ -6302,14 +6302,14 @@ function logout(msg){
 /* ---------------- 列表渲染 ---------------- */
 
 function lastRunOf(list){
-  var times = list.map(function(a){ return a.lastRun; }).filter(Boolean).sort();
+  const times = list.map(function(a){ return a.lastRun; }).filter(Boolean).sort();
   return times.length ? times[times.length-1].replace('T',' ').slice(0,16) : (list.length ? '暂无记录' : '暂无账号');
 }
 
 /* 行内操作：签到（已签则禁用）/ 重签（忽略今日记录强制再提交）/ 删除 */
 function opsHtml(p, a){
-  var id = esc(a.id);
-  var signed = !!a.signedToday;
+  const id = esc(a.id);
+  const signed = !!a.signedToday;
   return '<button class="go" data-one="' + p + '|' + id + '|0"'
     + (signed ? ' disabled title="今日已签，点「重签」可强制再提交一次"' : ' title="只签这个账号，已签会跳过"')
     + '>签到</button>'
@@ -6319,15 +6319,15 @@ function opsHtml(p, a){
 }
 
 function renderTrae(d){
-  var box = $('#list-trae'), now = Date.now();
+  const box = $('#list-trae'), now = Date.now();
   state.data.trae = d;
   $('#lastRun-trae').textContent = lastRunOf(d.accounts);
   $('#cntTrae').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
   box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>余额</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
-        var m = msgTrae(a);
-        var gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
+        const m = msgTrae(a);
+        const gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
         return '<tr>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('trae', a.id, a.label) + '</td>'
           + '<td class="st" data-label="状态">' + tagTrae(a, now)
@@ -6343,8 +6343,8 @@ function renderTrae(d){
 }
 
 function renderWb(d){
-  var box = $('#list-wb');
-  var today = bjToday();
+  const box = $('#list-wb');
+  const today = bjToday();
   // WorkBuddy 的列表接口只返回 lastOkDate / lastRun，这里按当天现算今日状态
   d.accounts.forEach(function(a){
     a.signedToday = a.lastOkDate === today;
@@ -6356,7 +6356,7 @@ function renderWb(d){
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
   box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>本期</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
-        var m = msgWb(a);
+        const m = msgWb(a);
         return '<tr>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('wb', a.id, a.label,
               '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 www.workbuddy.ai' : '国内版 copilot.tencent.com') + '">'
@@ -6374,16 +6374,16 @@ function renderWb(d){
 }
 
 function renderQoder(d){
-  var box = $('#list-qoder'), now = Date.now();
+  const box = $('#list-qoder'), now = Date.now();
   state.data.qoder = d;
   $('#lastRun-qoder').textContent = lastRunOf(d.accounts);
   $('#cntQoder').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>'; return; }
-  var warn = '';
-  var hasIntl = d.accounts.some(function(a){ return a.region === 'intl'; });
-  var mi = d.machine && d.machine.intl;
+  const warn = '';
+  const hasIntl = d.accounts.some(function(a){ return a.region === 'intl'; });
+  const mi = d.machine && d.machine.intl;
   if(hasIntl && mi && !mi.configured){
-    var keys = (d.envKeys && d.envKeys.length) ? d.envKeys.join('、') : '（没有读到任何 QODER_* 变量）';
+    const keys = (d.envKeys && d.envKeys.length) ? d.envKeys.join('、') : '（没有读到任何 QODER_* 变量）';
     warn = '<div class="err" style="margin-bottom:10px">国际版设备身份未配置：'
       + 'token=' + (mi.token ? '已读到' : '缺失') + '，type=' + (mi.type ? '已读到' : '缺失')
       + '。当前 QODER_* 变量：' + esc(keys)
@@ -6392,9 +6392,9 @@ function renderQoder(d){
   box.innerHTML = warn
     + '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>累计</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
-        var m = msgQoder(a);
-        var gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
-        var rgn = '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 qoder.com' : '国内版 qoder.com.cn') + '">'
+        const m = msgQoder(a);
+        const gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
+        const rgn = '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 qoder.com' : '国内版 qoder.com.cn') + '">'
           + (a.region === 'intl' ? '国际版' : '国内版') + '</span>';
         return '<tr>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('qoder', a.id, a.label, rgn) + '</td>'
@@ -6414,7 +6414,7 @@ function renderQoder(d){
 
 /* 备注单元格：名字 + 常驻铅笔，点哪个都能就地改名；extra 用来插版本小标 */
 function labCellHtml(p, id, label, extra){
-  var k = 'data-rename="' + p + '|' + esc(id) + '" data-name="' + esc(label) + '"';
+  const k = 'data-rename="' + p + '|' + esc(id) + '" data-name="' + esc(label) + '"';
   return '<span class="lab-wrap">'
     + '<span class="lab" ' + k + ' title="点击修改备注">' + esc(label) + '</span>'
     + (extra || '')
@@ -6425,27 +6425,27 @@ function labCellHtml(p, id, label, extra){
 
 /* 就地改名：把单元格换成输入框，回车/失焦保存，Esc 放弃 */
 function startRename(el){
-  var td = el.closest('td');
+  const td = el.closest('td');
   if(!td || td.querySelector('.lab-edit')) return;
-  var parts = el.dataset.rename.split('|');
-  var p = parts[0], id = parts[1], old = el.dataset.name || '';
-  var chip = td.querySelector('.rgn');            // 取消编辑时要把版本小标还原回去
-  var extra = chip ? chip.outerHTML : '';
+  const parts = el.dataset.rename.split('|');
+  const p = parts[0], id = parts[1], old = el.dataset.name || '';
+  const chip = td.querySelector('.rgn');            // 取消编辑时要把版本小标还原回去
+  const extra = chip ? chip.outerHTML : '';
   td.innerHTML = '<input class="lab-edit" maxlength="40" aria-label="备注" ' +
                  'title="回车保存，Esc 取消" value="' + esc(old) + '">';
-  var input = td.querySelector('.lab-edit');
+  const input = td.querySelector('.lab-edit');
   input.focus();
   input.select();
 
-  var done = false;
+  let done = false;
   function restore(){ td.innerHTML = labCellHtml(p, id, old, extra); bindDel(); }
   function finish(save){
     if(done) return;
     done = true;
-    var v = input.value.trim();
+    const v = input.value.trim();
     if(!save || !v || v === old){ restore(); return; }
     input.disabled = true;
-    var url = API_URL.rename[p];
+    const url = API_URL.rename[p];
     api(url, { method:'POST', body: JSON.stringify({ id:id, label:v }) })
       .then(function(){ return load(p); })
       .catch(function(e){ showErr(p, e); restore(); });
@@ -6460,10 +6460,10 @@ function startRename(el){
 function bindDel(){
   document.querySelectorAll('[data-del]').forEach(function(b){
     b.onclick = function(){
-      var parts = b.dataset.del.split('|');
-      var p = parts[0], id = parts[1];
+      const parts = b.dataset.del.split('|');
+      const p = parts[0], id = parts[1];
       if(!confirm('删除这个账号？')) return;
-      var url = API_URL.remove[p];
+      const url = API_URL.remove[p];
       api(url, { method:'POST', body: JSON.stringify({ id:id }) })
         .then(function(){ return load(p); })
         .catch(function(e){ showErr(p, e); });
@@ -6472,7 +6472,7 @@ function bindDel(){
 
   document.querySelectorAll('[data-one]').forEach(function(b){
     b.onclick = function(){
-      var parts = b.dataset.one.split('|');
+      const parts = b.dataset.one.split('|');
       runAccount(parts[0], parts[1], parts[2] === '1');
     };
   });
@@ -6485,25 +6485,25 @@ function bindDel(){
 }
 
 /* 「账户信息」弹层：直接用已经拉到本地的 state.data，不额外打接口、不消耗签到配额 */
-var PLATFORM_NAME = { trae:'Trae', wb:'WorkBuddy', qoder:'Qoder', doubao:'豆包' };
+const PLATFORM_NAME = { trae:'Trae', wb:'WorkBuddy', qoder:'Qoder', doubao:'豆包' };
 function bindInfo(){
   document.querySelectorAll('[data-info]').forEach(function(b){
     b.onclick = function(){
-      var parts = b.dataset.info.split('|');
-      var p = parts[0], id = parts[1];
+      const parts = b.dataset.info.split('|');
+      const p = parts[0], id = parts[1];
       showAccountInfo(p, id);
     };
   });
 }
 function showAccountInfo(p, id){
-  var list = (state.data[p] && state.data[p].accounts) || [];
-  var a = list.find(function(x){ return x.id === id; });
+  const list = (state.data[p] && state.data[p].accounts) || [];
+  const a = list.find(function(x){ return x.id === id; });
   if(!a){ toast('没找到这个账户，先刷新一下'); return; }
   renderAccountInfoRows(p, a);
   document.getElementById('infoModal').hidden = false;
 }
 function renderAccountInfoRows(p, a, extraNote){
-  var rows = [
+  const rows = [
     ['备注', esc(a.label)],
     ['平台', PLATFORM_NAME[p] + (a.regionName ? ' · ' + esc(a.regionName) : '')],
     ['状态', esc(a.lastState || '—')],
@@ -6516,28 +6516,28 @@ function renderAccountInfoRows(p, a, extraNote){
     ['今日是否已签', a.signedToday ? '是' : '否'],
     ['连续失败次数', fmt(a.failStreak || 0)],
   ];
-  var body = rows.map(function(r){
+  const body = rows.map(function(r){
     return '<div class="nv-row"><span>' + r[0] + '</span><span style="flex:1;text-align:right;word-break:break-all">' + r[1] + '</span></div>';
   }).join('');
   document.getElementById('infoTitle').textContent = a.label + ' · 账户信息';
   document.getElementById('infoBody').innerHTML = body;
-  var foot = document.getElementById('infoFoot');
+  const foot = document.getElementById('infoFoot');
   if (foot) {
     foot.innerHTML = '<button type="button" id="infoRefreshBtn">实时查询最新</button>'
       + '<span class="nv-msg" id="infoMsg">' + (extraNote ? esc(extraNote) : '只读查询，不会消耗签到配额') + '</span>';
-    var btn = document.getElementById('infoRefreshBtn');
+    const btn = document.getElementById('infoRefreshBtn');
     if (btn) btn.onclick = function(){ refreshAccountInfo(p, a.id); };
   }
 }
 function refreshAccountInfo(p, id){
-  var msg = document.getElementById('infoMsg');
+  const msg = document.getElementById('infoMsg');
   if (msg) msg.textContent = '查询中…';
-  var url = API_URL.info[p] + '?id=' + encodeURIComponent(id);
+  const url = API_URL.info[p] + '?id=' + encodeURIComponent(id);
   api(url)
     .then(function(d){
-      var list = (state.data[p] && state.data[p].accounts) || [];
-      var a = list.find(function(x){ return x.id === id; }) || { id:id, label:'(未知)' };
-      var merged = Object.assign({}, a, {
+      const list = (state.data[p] && state.data[p].accounts) || [];
+      const a = list.find(function(x){ return x.id === id; }) || { id:id, label:'(未知)' };
+      const merged = Object.assign({}, a, {
         credits: d.credits != null ? d.credits : a.credits,
         signedToday: d.checkedToday != null ? d.checkedToday : a.signedToday,
       });
@@ -6549,8 +6549,8 @@ function refreshAccountInfo(p, id){
 function bindDoubaoOps(){
   document.querySelectorAll('[data-cookie]').forEach(function(b){
     b.onclick = function(){
-      var id = b.dataset.cookie;
-      var v = prompt('粘贴新的豆包 Cookie（必须包含 sessionid 或 sessionid_ss）');
+      const id = b.dataset.cookie;
+      const v = prompt('粘贴新的豆包 Cookie（必须包含 sessionid 或 sessionid_ss）');
       if(!v) return;
       api('/doubao/api/cookie', { method:'POST', body: JSON.stringify({ id:id, cookie:v }) })
         .then(function(){ toast('Cookie 已更新'); return load('doubao'); })
@@ -6559,8 +6559,8 @@ function bindDoubaoOps(){
   });
   document.querySelectorAll('[data-mode]').forEach(function(b){
     b.onclick = function(){
-      var id = b.dataset.mode;
-      var on = b.dataset.on === '1';
+      const id = b.dataset.mode;
+      const on = b.dataset.on === '1';
       if(!on && !confirm('开启自动领取后，Worker 会在有可领取任务时直接提交 claim。\\n网页端领取可能返回 710010702，并可能作废当天额度。确定开启？')) return;
       api('/doubao/api/mode', { method:'POST', body: JSON.stringify({ id:id, autoClaim:!on }) })
         .then(function(){ toast('自动领取已' + (on ? '关闭' : '开启')); return load('doubao'); })
@@ -6571,7 +6571,7 @@ function bindDoubaoOps(){
 }
 
 function renderDoubao(d){
-  var box = $('#list-doubao'), now = Date.now();
+  const box = $('#list-doubao'), now = Date.now();
   state.data.doubao = d;
   $('#lastRun-doubao').textContent = lastRunOf(d.accounts);
   $('#cntDoubao').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
@@ -6579,18 +6579,18 @@ function renderDoubao(d){
     box.innerHTML = '<div class="empty">还没有账号，右侧粘贴 Cookie 添加</div>';
     return;
   }
-  var risky = d.accounts.filter(function(a){ return a.autoClaim; }).length;
-  var warn = risky
+  const risky = d.accounts.filter(function(a){ return a.autoClaim; }).length;
+  const warn = risky
     ? '<div class="hint" style="color:var(--warn);margin-bottom:8px">有 ' + risky + ' 个账号开启了自动领取：网页端可能返回 710010702 并作废当天额度，请确认已知晓风险。</div>'
     : '';
   box.innerHTML = warn
     + '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>累计</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
-        var m = msgDoubao(a);
-        var gain = a.lastState==='checked' && a.lastCredit!=null
+        const m = msgDoubao(a);
+        const gain = a.lastState==='checked' && a.lastCredit!=null
           ? '+' + a.lastCredit
           : (a.lastState==='available' && a.lastCredit ? '+' + a.lastCredit + ' 待领' : '—');
-        var kind = '<span class="rgn" title="' + (a.kind==='work' ? '豆包工作' : '豆包个人号') + '">'
+        const kind = '<span class="rgn" title="' + (a.kind==='work' ? '豆包工作' : '豆包个人号') + '">'
           + (a.kind==='work' ? '豆包工作' : '豆包') + '</span>';
         return '<tr>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('doubao', a.id, a.label, kind) + '</td>'
@@ -6608,17 +6608,17 @@ function renderDoubao(d){
 }
 
 function renderStat(){
-  var loaded = ['trae','wb','qoder','doubao'].filter(function(k){ return state.data[k]; });
+  const loaded = ['trae','wb','qoder','doubao'].filter(function(k){ return state.data[k]; });
   if(!loaded.length){ $('#statAll').textContent = '—'; return; }
-  var all = [];
+  const all = [];
   loaded.forEach(function(k){ all = all.concat(state.data[k].accounts || []); });
-  var signed = all.filter(function(a){ return a.signedToday; }).length;
+  const signed = all.filter(function(a){ return a.signedToday; }).length;
   $('#statAll').textContent = signed + ' / ' + all.length;
 }
 
 /* ---------------- 积分统计 ---------------- */
 
-var statDays = 30;
+let statDays = 30;
 
 function fmtNum(n){
   n = Number(n) || 0;
@@ -6629,7 +6629,7 @@ function round1(n){ return Math.round((Number(n) || 0) * 10) / 10; }
 function round2(n){ return Math.round((Number(n) || 0) * 100) / 100; }
 
 function toast(msg){
-  var el = document.getElementById('toast');
+  const el = document.getElementById('toast');
   if(!el){ el = document.createElement('div'); el.id = 'toast'; document.body.appendChild(el); }
   el.textContent = String(msg || '');
   el.classList.add('show');
@@ -6639,7 +6639,7 @@ function toast(msg){
 
 function loadStats(days){
   if(days) statDays = days;
-  var box = $('#statBody');
+  const box = $('#statBody');
   if(!state.tok) return Promise.resolve();
   box.innerHTML = '<div class="empty">统计中…</div>';
   return api('/api/stats?days=' + statDays)
@@ -6652,45 +6652,45 @@ function loadStats(days){
 /* metric: 'points' 画每日积分堆叠柱；'fail' 画每日失败次数堆叠柱——同一张图换个维度看 */
 function statChart(rows, compact, metric){
   metric = metric === 'fail' ? 'fail' : 'points';
-  var W = compact ? 360 : 760, H = compact ? 210 : 232;
-  var pl = compact ? 30 : 40, pr = compact ? 8 : 10, pt = compact ? 10 : 12, pb = compact ? 24 : 26;
-  var iw = W - pl - pr, ih = H - pt - pb;
-  var fs = compact ? 10 : 9;
-  var valueOf = function(r, key){
+  const W = compact ? 360 : 760, H = compact ? 210 : 232;
+  const pl = compact ? 30 : 40, pr = compact ? 8 : 10, pt = compact ? 10 : 12, pb = compact ? 24 : 26;
+  const iw = W - pl - pr, ih = H - pt - pb;
+  const fs = compact ? 10 : 9;
+  const valueOf = function(r, key){
     return metric === 'fail' ? (Number(r[key + '_fail']) || 0) : (Number(r[key]) || 0);
   };
-  var totalOf = function(r){ return metric === 'fail' ? (Number(r.failTotal) || 0) : (Number(r.total) || 0); };
-  var max = 0;
+  const totalOf = function(r){ return metric === 'fail' ? (Number(r.failTotal) || 0) : (Number(r.total) || 0); };
+  const max = 0;
   rows.forEach(function(r){ var t = totalOf(r); if(t > max) max = t; });
-  var top = max > 0 ? max : (metric === 'fail' ? 4 : 100);
-  var step = metric === 'fail' ? Math.max(1, Math.ceil(top / 3)) : Math.pow(10, Math.floor(Math.log10(top)));
+  const top = max > 0 ? max : (metric === 'fail' ? 4 : 100);
+  const step = metric === 'fail' ? Math.max(1, Math.ceil(top / 3)) : Math.pow(10, Math.floor(Math.log10(top)));
   top = metric === 'fail' ? step * 3 : Math.ceil(top / step) * step;
   if(metric !== 'fail' && top < max * 1.15) top += step;
   if(top <= 0) top = metric === 'fail' ? 3 : 100;
 
-  var n = rows.length, bw = iw / n;
-  var barW = Math.max(2, Math.min(compact ? 14 : 28, bw * 0.62));
-  var labelEvery = Math.ceil(n / (compact ? 5 : 9));
+  const n = rows.length, bw = iw / n;
+  const barW = Math.max(2, Math.min(compact ? 14 : 28, bw * 0.62));
+  const labelEvery = Math.ceil(n / (compact ? 5 : 9));
   /* 最后一个标签单独补，但别和上一个挤在一起（否则会出现 12-0112-02） */
-  var showLast = (n - 1) % labelEvery >= Math.ceil(labelEvery / 2);
-  var cols = [['trae','--c-trae'],['wb','--c-wb'],['qoder','--c-qoder'],['doubao','--c-doubao']];
-  var unit = metric === 'fail' ? ' 次失败' : '';
-  var sign = metric === 'fail' ? '' : '+';
+  const showLast = (n - 1) % labelEvery >= Math.ceil(labelEvery / 2);
+  const cols = [['trae','--c-trae'],['wb','--c-wb'],['qoder','--c-qoder'],['doubao','--c-doubao']];
+  const unit = metric === 'fail' ? ' 次失败' : '';
+  const sign = metric === 'fail' ? '' : '+';
 
-  var s = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + (metric === 'fail' ? '每日失败趋势' : '每日积分趋势') + '">';
+  const s = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + (metric === 'fail' ? '每日失败趋势' : '每日积分趋势') + '">';
   for(var g = 0; g <= 3; g++){
-    var y = pt + ih - ih * g / 3;
+    const y = pt + ih - ih * g / 3;
     s += '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + y + '" y2="' + y + '" stroke="var(--line)" stroke-width="1"/>';
     s += '<text x="' + (pl - 5) + '" y="' + (y + 3.5) + '" text-anchor="end" font-size="' + fs + '" fill="var(--dim)">'
       + Math.round(top * g / 3) + '</text>';
   }
   rows.forEach(function(r, i){
-    var x = pl + bw * i + (bw - barW) / 2;
-    var y = pt + ih;
+    const x = pl + bw * i + (bw - barW) / 2;
+    const y = pt + ih;
     cols.forEach(function(c){
-      var v = valueOf(r, c[0]);
+      const v = valueOf(r, c[0]);
       if(v <= 0) return;
-      var h = ih * v / top;
+      const h = ih * v / top;
       y -= h;
       s += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barW.toFixed(1)
         + '" height="' + h.toFixed(1) + '" rx="1.5" fill="var(' + c[1] + ')">'
@@ -6709,15 +6709,15 @@ function statChart(rows, compact, metric){
 }
 
 function statDonut(ps, total){
-  var R = 68, C = 2 * Math.PI * R, acc = 0;
-  var s = '<svg viewBox="0 0 200 200" role="img" aria-label="平台占比">';
+  const R = 68, C = 2 * Math.PI * R, acc = 0;
+  const s = '<svg viewBox="0 0 200 200" role="img" aria-label="平台占比">';
   s += '<circle cx="100" cy="100" r="' + R + '" fill="none" stroke="var(--idle-bg)" stroke-width="20"/>';
   ps.forEach(function(p){
-    var v = total > 0 ? p.points / total : 0;
+    const v = total > 0 ? p.points / total : 0;
     if(v <= 0) return;
-    var len = C * v;
+    const len = C * v;
     // 份额按当前（可能被筛选过）的 total 现算，不用服务端算好的全量 share，筛选平台后饼图才准
-    var pct = Math.round(v * 1000) / 10;
+    const pct = Math.round(v * 1000) / 10;
     s += '<circle cx="100" cy="100" r="' + R + '" fill="none" stroke="var(--c-' + p.key + ')" stroke-width="20"'
       + ' stroke-dasharray="' + len.toFixed(2) + ' ' + (C - len).toFixed(2) + '"'
       + ' stroke-dashoffset="' + (-acc).toFixed(2) + '" transform="rotate(-90 100 100)">'
@@ -6730,16 +6730,16 @@ function statDonut(ps, total){
   return s + '</svg>';
 }
 
-var statSortKey = 'points';
-var statSortDir = 'desc';
-var statRankExpanded = false;
+let statSortKey = 'points';
+let statSortDir = 'desc';
+let statRankExpanded = false;
 
 function statSortAccs(accs){
-  var key = statSortKey;
-  var sign = statSortDir === 'asc' ? 1 : -1;
+  const key = statSortKey;
+  const sign = statSortDir === 'asc' ? 1 : -1;
   return accs.slice().sort(function(x, y){
-    var xv = key === 'fail' ? x.failDays : key === 'ok' ? x.okDays : x.points;
-    var yv = key === 'fail' ? y.failDays : key === 'ok' ? y.okDays : y.points;
+    const xv = key === 'fail' ? x.failDays : key === 'ok' ? x.okDays : x.points;
+    const yv = key === 'fail' ? y.failDays : key === 'ok' ? y.okDays : y.points;
     return (xv - yv) * sign || (y.points - x.points);
   });
 }
@@ -6747,11 +6747,11 @@ function statSortAccs(accs){
 /* 点列标题可以切换排序维度（积分/成功/失败），不再只能按积分看 */
 function statRank(accs){
   if(!accs.length) return '<div class="empty">区间内还没有账号记录</div>';
-  var sorted = statSortAccs(accs);
-  var shown = statRankExpanded ? sorted : sorted.slice(0, 8);
-  var max = sorted.reduce(function(m, a){ return Math.max(m, a.points); }, 0) || 1;
-  var arrow = function(k){ return statSortKey === k ? (statSortDir === 'asc' ? ' ▲' : ' ▼') : ''; };
-  var html = '<table class="rank"><thead><tr>'
+  const sorted = statSortAccs(accs);
+  const shown = statRankExpanded ? sorted : sorted.slice(0, 8);
+  const max = sorted.reduce(function(m, a){ return Math.max(m, a.points); }, 0) || 1;
+  const arrow = function(k){ return statSortKey === k ? (statSortDir === 'asc' ? ' ▲' : ' ▼') : ''; };
+  const html = '<table class="rank"><thead><tr>'
     + '<th>账号</th><th>平台</th>'
     + '<th class="sortable" data-sort="points">积分' + arrow('points') + '</th>'
     + '<th class="bar-cell">占比</th>'
@@ -6759,7 +6759,7 @@ function statRank(accs){
     + '<th class="sortable" data-sort="fail">失败' + arrow('fail') + '</th>'
     + '</tr></thead><tbody>'
     + shown.map(function(a){
-        var pct = Math.max(2, Math.round(a.points / max * 100));
+        const pct = Math.max(2, Math.round(a.points / max * 100));
         return '<tr>'
           + '<td><span class="p">' + esc(a.label) + '</span></td>'
           + '<td><span class="tag t-idle">' + (API_URL.name[a.platform] || a.platform) + '</span></td>'
@@ -6778,10 +6778,10 @@ function statRank(accs){
 
 /* 专门列「出过问题」的账号，按失败次数排序，不用在积分榜里自己找 */
 function statFailList(accs){
-  var fails = accs.filter(function(a){ return a.failDays > 0; })
+  const fails = accs.filter(function(a){ return a.failDays > 0; })
     .slice().sort(function(x, y){ return y.failDays - x.failDays || y.points - x.points; });
   if(!fails.length) return '<div class="empty">🎉 区间内没有失败记录</div>';
-  var shown = fails.slice(0, 20);
+  const shown = fails.slice(0, 20);
   return '<table class="rank"><thead><tr><th>账号</th><th>平台</th><th>失败次数</th><th>成功次数</th><th>最近一次记录</th></tr></thead><tbody>'
     + shown.map(function(a){
         return '<tr>'
@@ -6795,8 +6795,8 @@ function statFailList(accs){
     + (fails.length > 20 ? '<div class="hint">按失败次数只显示前 20 个，还有 ' + (fails.length - 20) + ' 个失败账号</div>' : '');
 }
 
-var statHidden = {};   // platform key -> true 表示已在图表/占比/排行里隐藏
-var statMetric = 'points'; // 'points' | 'fail'：图表看积分还是看失败次数
+const statHidden = {};   // platform key -> true 表示已在图表/占比/排行里隐藏
+let statMetric = 'points'; // 'points' | 'fail'：图表看积分还是看失败次数
 
 function toggleStatPlatform(key){
   statHidden[key] = !statHidden[key];
@@ -6823,25 +6823,25 @@ function bindStatsUI(){
   document.querySelectorAll('#statBody th.sortable[data-sort]').forEach(function(el){
     el.onclick = function(){ setStatSort(el.dataset.sort); };
   });
-  var more = document.getElementById('rankMoreBtn');
+  const more = document.getElementById('rankMoreBtn');
   if(more) more.onclick = function(){ statRankExpanded = !statRankExpanded; renderStats(state.data.stats); };
 }
 
 function renderStats(d){
-  var box = $('#statBody');
+  const box = $('#statBody');
   state.data.stats = d;
-  var s = d.summary || {};
-  var ps = d.platforms || [];
-  var rows = d.days || [];
-  var accs = d.accounts || [];
+  const s = d.summary || {};
+  const ps = d.platforms || [];
+  const rows = d.days || [];
+  const accs = d.accounts || [];
   if(!rows.length){ box.innerHTML = '<div class="empty">还没有统计数据</div>'; return; }
 
   $('#cntStats').textContent = fmtNum(s.today);
 
   // 按平台筛选（点图例切换）重算图表用的每日行、饼图用的平台列表/总量、排行用的账号列表
-  var shownKeys = ['trae','wb','qoder','doubao'].filter(function(k){ return !statHidden[k]; });
-  var filteredRows = rows.map(function(r){
-    var r2 = { d: r.d, total: 0, failTotal: 0 };
+  const shownKeys = ['trae','wb','qoder','doubao'].filter(function(k){ return !statHidden[k]; });
+  const filteredRows = rows.map(function(r){
+    const r2 = { d: r.d, total: 0, failTotal: 0 };
     shownKeys.forEach(function(k){
       r2[k] = r[k]; r2[k + '_fail'] = r[k + '_fail'];
       r2.total += Number(r[k]) || 0;
@@ -6850,16 +6850,16 @@ function renderStats(d){
     r2.total = round1(r2.total);
     return r2;
   });
-  var filteredPs = ps.filter(function(p){ return !statHidden[p.key]; });
-  var filteredTotal = round2(filteredPs.reduce(function(sum, p){ return sum + (p.points || 0); }, 0));
-  var filteredAccs = accs.filter(function(a){ return !statHidden[a.platform]; });
+  const filteredPs = ps.filter(function(p){ return !statHidden[p.key]; });
+  const filteredTotal = round2(filteredPs.reduce(function(sum, p){ return sum + (p.points || 0); }, 0));
+  const filteredAccs = accs.filter(function(a){ return !statHidden[a.platform]; });
 
-  var kpi = function(k, v, sub, cls){
+  const kpi = function(k, v, sub, cls){
     return '<div class="kpi"><div class="k">' + k + '</div><div class="v' + (cls ? ' ' + cls : '') + '">' + v + '</div>'
       + (sub ? '<div class="s">' + sub + '</div>' : '') + '</div>';
   };
-  var avg = s.activeDays ? round1(s.all / s.activeDays) : 0;
-  var html = '<div class="kpis">'
+  const avg = s.activeDays ? round1(s.all / s.activeDays) : 0;
+  const html = '<div class="kpis">'
     + kpi('今日', fmtNum(s.today), d.range.to)
     + kpi('区间合计', fmtNum(s.all), d.range.days + ' 天')
     + kpi('日均', fmtNum(avg), s.activeDays + ' 个活跃日')
@@ -6878,7 +6878,7 @@ function renderStats(d){
   html += '<div class="chart-wrap">' + statChart(filteredRows, window.innerWidth < 700, statMetric) + '</div>';
   html += '<div class="legend">'
     + ps.map(function(p){
-        var off = statHidden[p.key];
+        const off = statHidden[p.key];
         return '<span data-platform="' + p.key + '"' + (off ? ' class="off"' : '') + ' title="点击' + (off ? '显示' : '隐藏') + '这个平台">'
           + '<i style="background:var(--c-' + p.key + ')"></i>' + p.name
           + ' <b>' + fmtNum(p.points) + '</b>'
@@ -6904,7 +6904,7 @@ function renderStats(d){
 
 /* ---------------- 加载与签到 ---------------- */
 
-var API_URL = {
+const API_URL = {
   list:  { trae:'/trae/api/list', wb:'/wb/api/list', qoder:'/qoder/api/list', doubao:'/doubao/api/list' },
   /* 默认走智能模式：今日已签、冷却中的账号由服务端直接跳过，不再重复请求平台 */
   run:   { trae:'/trae/api/run', wb:'/wb/api/run', qoder:'/qoder/api/run', doubao:'/doubao/api/run' },
@@ -6934,21 +6934,21 @@ function loadAll(){
 }
 
 function runPlatform(p, force){
-  var btns = document.querySelectorAll('[data-run="' + p + '"],[data-run-force="' + p + '"]');
-  var prim = document.querySelector('[data-run="' + p + '"]');
+  const btns = document.querySelectorAll('[data-run="' + p + '"],[data-run-force="' + p + '"]');
+  const prim = document.querySelector('[data-run="' + p + '"]');
   btns.forEach(function(b){ b.disabled = true; });
   if(prim) prim.textContent = force ? '强制签到中…' : '签到中…';
   showErr(p, '');
   return api(force ? API_URL.runForce[p] : API_URL.run[p], { method:'POST', body:'{}' })
     .then(function(d){
-      var list = d.results || [];
-      var bad = list.filter(function(r){ return r.state==='error' || r.state==='token_dead' || r.state==='official'; });
+      const list = d.results || [];
+      const bad = list.filter(function(r){ return r.state==='error' || r.state==='token_dead' || r.state==='official'; });
       if(bad.length){
         showErr(p, bad.map(function(r){ return r.label + ': ' + r.msg; }).join('\\n'));
       } else {
-        var checked = list.filter(function(r){ return r.state==='checked'; }).length;
-        var skipped = list.filter(function(r){ return r.state==='skipped'; }).length;
-        var avail = list.filter(function(r){ return r.state==='available'; }).length;
+        const checked = list.filter(function(r){ return r.state==='checked'; }).length;
+        const skipped = list.filter(function(r){ return r.state==='skipped'; }).length;
+        const avail = list.filter(function(r){ return r.state==='available'; }).length;
         toast(API_URL.name[p] + '：新签 ' + checked + ' 个'
           + (skipped ? '，跳过 ' + skipped + ' 个已签' : '')
           + (avail ? '，可领取 ' + avail + ' 个（未开启自动领取）' : ''));
@@ -6964,7 +6964,7 @@ function runPlatform(p, force){
 
 /* 单账号：force=true 时忽略「今日已签」，重新提交一次 */
 function runAccount(p, id, force){
-  var btns = document.querySelectorAll('[data-one^="' + p + '|' + id + '|"]');
+  const btns = document.querySelectorAll('[data-one^="' + p + '|' + id + '|"]');
   btns.forEach(function(b){ b.disabled = true; });
   showErr(p, '');
   return api(API_URL.runOne[p], { method:'POST', body: JSON.stringify({ id:id, force:!!force }) })
@@ -6981,15 +6981,15 @@ function runAccount(p, id, force){
 }
 
 function runAll(){
-  var btn = $('#runAll');
+  const btn = $('#runAll');
   btn.disabled = true; btn.textContent = '签到中…';
   showErr('trae',''); showErr('wb','');
   api('/api/run-all', { method:'POST', body:'{}' })
     .then(function(d){
-      var lines = [];
-      var ok = 0, skip = 0, avail = 0;
+      const lines = [];
+      const ok = 0, skip = 0, avail = 0;
       ['trae','wb','qoder','doubao'].forEach(function(k){
-        var r = d[k] || {};
+        const r = d[k] || {};
         if(r.error){ lines.push(API_URL.name[k] + ': ' + r.error); return; }
         (r.results || []).forEach(function(x){
           if(x.state==='error' || x.state==='token_dead' || x.state==='official') lines.push(x.label + ': ' + x.msg);
@@ -7013,7 +7013,7 @@ function runAll(){
 
 document.querySelectorAll('.tab').forEach(function(t){
   t.onclick = function(){
-    var p = t.dataset.tab;
+    const p = t.dataset.tab;
     state.tab = p;
     document.querySelectorAll('.tab').forEach(function(x){ x.classList.toggle('on', x === t); });
     ['trae','wb','qoder','doubao','stats'].forEach(function(k){ $('#panel-' + k).hidden = p !== k; });
@@ -7030,17 +7030,17 @@ document.querySelectorAll('#statRange button').forEach(function(b){
 });
 
 $('#statExport').onclick = function(){
-  var d = state.data.stats;
+  const d = state.data.stats;
   if(!d || !d.days || !d.days.length){ toast('还没有可导出的数据'); return; }
-  var lines = ['日期,Trae,WorkBuddy,Qoder,豆包,合计,成功,失败,Trae失败,WorkBuddy失败,Qoder失败,豆包失败'];
+  const lines = ['日期,Trae,WorkBuddy,Qoder,豆包,合计,成功,失败,Trae失败,WorkBuddy失败,Qoder失败,豆包失败'];
   d.days.forEach(function(r){
     lines.push([
       r.d, r.trae, r.wb, r.qoder, r.doubao, r.total, r.ok, r.fail,
       r.trae_fail || 0, r.wb_fail || 0, r.qoder_fail || 0, r.doubao_fail || 0,
     ].join(','));
   });
-  var blob = new Blob(['\\ufeff' + lines.join('\\r\\n')], { type:'text/csv;charset=utf-8' });
-  var a = document.createElement('a');
+  const blob = new Blob(['\\ufeff' + lines.join('\\r\\n')], { type:'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'checkin-' + d.range.from + '_' + d.range.to + '.csv';
   document.body.appendChild(a);
@@ -7052,19 +7052,19 @@ $('#statExport').onclick = function(){
 /* ---------------- Trae 扫码登录 ---------------- */
 
 function startTraeQr(){
-  var btn = $('#traeQr');
-  var old = btn.textContent;
+  const btn = $('#traeQr');
+  const old = btn.textContent;
   btn.disabled = true; btn.textContent = '准备中…';
   $('#traeQrErr').textContent = '';
   return api('/trae/api/login/start', { method:'POST', body: '{}' })
     .then(function(d){
-      var w = window.open(d.authUrl, 'trae-login', 'width=520,height=820');
+      const w = window.open(d.authUrl, 'trae-login', 'width=520,height=820');
       if(!w){
         $('#traeQrStatus').innerHTML = '新窗口被拦截了：<a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener">点这里打开登录页</a>';
       }else{
         $('#traeQrStatus').textContent = '已打开登录页：扫码登录，页面跳到一个打不开的 127.0.0.1 地址后，复制地址栏的整段链接粘到下面。';
         /* 登录完成后弹窗就会被关掉，这时把光标送到输入框 */
-        var watch = setInterval(function(){
+        const watch = setInterval(function(){
           if(!w || w.closed){ clearInterval(watch); $('#traeQrUrl').focus(); }
         }, 1200);
       }
@@ -7075,8 +7075,8 @@ function startTraeQr(){
 
 /** 把粘贴进来的授权链接交给后端换取令牌并绑定账号 */
 function claimTrae(){
-  var btn = $('#traeQrClaim');
-  var url = $('#traeQrUrl').value.trim();
+  const btn = $('#traeQrClaim');
+  const url = $('#traeQrUrl').value.trim();
   if(!url || btn.disabled) return;
   $('#traeQrErr').textContent = '';
   btn.disabled = true; btn.textContent = '绑定中…';
@@ -7102,7 +7102,7 @@ $('#traeQrUrl').addEventListener('paste', function(){
 /* 回调页若与本控制台同源，子窗口会直接通知这里 */
 window.addEventListener('message', function(e){
   if(e.origin !== location.origin) return;
-  var d = e.data || {};
+  const d = e.data || {};
   if(d.type !== 'trae-login') return;
   if(d.ok){
     $('#traeQrStatus').textContent = '登录成功，已保存为「' + (d.label || '') + '」';
@@ -7114,27 +7114,27 @@ window.addEventListener('message', function(e){
 
 /* ---------------- WorkBuddy 扫码登录 ---------------- */
 
-var wbState = '', wbTimer = null;
+let wbState = '', wbTimer = null;
 function stopWbQr(){ if(wbTimer){ clearInterval(wbTimer); wbTimer = null; } }
 
 $('#wbQr').onclick = function(){
   stopWbQr();
-  var btn = $('#wbQr');
+  const btn = $('#wbQr');
   btn.disabled = true; btn.textContent = '获取中…';
   showErr('wb', '');
 
-  var sel = $('#wbRegion');
-  var region = sel ? sel.value : 'cn';
-  var regionName = region === 'intl' ? '国际版' : '国内版';
+  const sel = $('#wbRegion');
+  const region = sel ? sel.value : 'cn';
+  const regionName = region === 'intl' ? '国际版' : '国内版';
 
   /* 先同步开一个空窗口：官方登录页禁止被内嵌，只能整页打开；
      又因为后面要等接口返回，异步里再开窗会被弹窗拦截 */
-  var win = window.open('about:blank', 'wb-login', 'width=640,height=880');
+  const win = window.open('about:blank', 'wb-login', 'width=640,height=880');
 
   api('/wb/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
     .then(function(d){
       wbState = d.state;
-      var opened = false;
+      const opened = false;
       if(win && !win.closed){
         try { win.location.href = d.authUrl; opened = true; } catch(e) { opened = false; }
       }
@@ -7147,7 +7147,7 @@ $('#wbQr').onclick = function(){
       btn.textContent = '添加账号';
       btn.disabled = false;
 
-      var n = 0;
+      const n = 0;
       wbTimer = setInterval(function(){
         if(n++ > 150){
           stopWbQr();
@@ -7177,26 +7177,26 @@ $('#wbQr').onclick = function(){
 
 /* ---------------- Qoder 设备授权登录（国内版） ---------------- */
 
-var qoderNonce = '', qoderTimer = null;
+let qoderNonce = '', qoderTimer = null;
 function stopQoderQr(){ if(qoderTimer){ clearInterval(qoderTimer); qoderTimer = null; } }
 
 function bindQoderAdd(sel, region, regionName){
-  var btn = $(sel);
+  const btn = $(sel);
   btn.onclick = function(){
     stopQoderQr();
     btn.disabled = true;
-    var old = btn.textContent;
+    const old = btn.textContent;
     btn.textContent = '获取中…';
     showErr('qoder', '');
     $('#qoderQrStatus').textContent = '正在向' + regionName + '申请设备授权…';
 
     /* 同步先开空窗口，避免接口返回后再开被拦截 */
-    var win = window.open('about:blank', 'qoder-login', 'width=640,height=880');
+    const win = window.open('about:blank', 'qoder-login', 'width=640,height=880');
 
     api('/qoder/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
       .then(function(d){
         qoderNonce = d.nonce;
-        var opened = false;
+        const opened = false;
         if(win && !win.closed){
           try { win.location.href = d.authUrl; opened = true; } catch(e) { opened = false; }
         }
@@ -7209,7 +7209,7 @@ function bindQoderAdd(sel, region, regionName){
         btn.textContent = old;
         btn.disabled = false;
 
-        var n = 0;
+        const n = 0;
         qoderTimer = setInterval(function(){
           if(n++ > 150){
             stopQoderQr();
@@ -7242,10 +7242,10 @@ bindQoderAdd('#qoderAddCn', 'cn', '国内版');
 bindQoderAdd('#qoderAddIntl', 'intl', '国际版');
 
 function bindDoubaoAdd(){
-  var btn = $('#dbAdd');
+  const btn = $('#dbAdd');
   if(!btn) return;
   btn.onclick = function(){
-    var cookie = $('#dbCookie').value.trim();
+    const cookie = $('#dbCookie').value.trim();
     if(!cookie){ $('#dbAddMsg').textContent = '请先粘贴 Cookie'; return; }
     if($('#dbAuto').checked && !confirm('开启自动领取后，Worker 会在有可领取任务时直接提交 claim。\\n网页端领取可能返回 710010702，并可能作废当天额度。确定添加并开启？')) return;
     btn.disabled = true; btn.textContent = '添加中…';
@@ -7284,7 +7284,7 @@ function nvOpen(){
   $('#nvModal').hidden = false;
   $('#nvMsg').textContent = '';
   api('/api/notify').then(function(c){
-    var tg = c.telegram || {}, qq = c.qq || {}, bk = c.bark || {}, em = c.email || {};
+    const tg = c.telegram || {}, qq = c.qq || {}, bk = c.bark || {}, em = c.email || {};
     $('#tgOn').checked = tg.enabled !== false;
     $('#tgChat').value = tg.chatId || '';
     $('#tgToken').value = '';
@@ -7361,22 +7361,22 @@ function nvSave(){
 
 /* 打开详细设置时顺手把对应渠道的开关打开（填了东西没打开开关是最容易踩的坑） */
 function openDetailModal(id, onCheckboxId){
-  var cb = document.getElementById(onCheckboxId);
+  const cb = document.getElementById(onCheckboxId);
   if(cb && !cb.checked) cb.checked = true;
   document.getElementById(id).hidden = false;
 }
 function closeDetailModal(id){ document.getElementById(id).hidden = true; }
 
 function bindDetailModal(prefix, onCheckboxId, statusElId, statusFn){
-  var saveBtn = document.getElementById(prefix + 'ModalSave');
-  var testBtn = document.getElementById(prefix + 'ModalTest');
-  var msgEl = document.getElementById(prefix + 'ModalMsg');
+  const saveBtn = document.getElementById(prefix + 'ModalSave');
+  const testBtn = document.getElementById(prefix + 'ModalTest');
+  const msgEl = document.getElementById(prefix + 'ModalMsg');
   if(saveBtn) saveBtn.onclick = function(){
     msgEl.textContent = '保存中…';
     nvSave().then(function(r){
       msgEl.textContent = '已保存 · 当前渠道：' + (r.channels || []).join('、');
-      var cb = document.getElementById(onCheckboxId);
-      var st = document.getElementById(statusElId);
+      const cb = document.getElementById(onCheckboxId);
+      const st = document.getElementById(statusElId);
       if(st) st.textContent = statusFn();
     }).catch(function(e){ msgEl.textContent = '保存失败：' + (e.message || e); });
   };
@@ -7396,10 +7396,10 @@ $('#runAll').onclick = runAll;
 
 document.querySelectorAll('[data-run]').forEach(function(b){
   b.onclick = function(){
-    var p = b.dataset.run;
+    const p = b.dataset.run;
     if(p === 'doubao'){
-      var accts = (state.data.doubao && state.data.doubao.accounts) || [];
-      var n = accts.filter(function(a){ return a.autoClaim; }).length;
+      const accts = (state.data.doubao && state.data.doubao.accounts) || [];
+      const n = accts.filter(function(a){ return a.autoClaim; }).length;
       if(n && !confirm('有 ' + n + ' 个豆包账号开启了自动领取，会直接提交 claim。\\n网页端可能返回 710010702 并作废当天额度，确定继续？')) return;
     }
     runPlatform(p, false);
@@ -7416,13 +7416,13 @@ document.querySelectorAll('[data-refresh]').forEach(function(b){
 });
 
 /* 页面挂着过夜也能自动翻篇：只在日期真的变了才重新拉列表 */
-var dayMark = bjToday();
+let dayMark = bjToday();
 setInterval(function(){
-  var d = bjToday();
+  const d = bjToday();
   if(d !== dayMark){ dayMark = d; if(state.tok) loadAll(); }
 }, 60000);
 
-var saved = sessionStorage.getItem(PWD_KEY);
+const saved = sessionStorage.getItem(PWD_KEY);
 if(saved) login(saved);
 </script>
 
@@ -7590,21 +7590,21 @@ if(saved) login(saved);
 <script>
 /* 通知弹窗的绑定放这里：它必须等上面的弹窗 DOM 解析完 */
 (function(){
-  var helperOs = (function(){
-    var p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
+  const helperOs = (function(){
+    const p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
     return /mac|linux/i.test(p) ? 'mac' : 'win';
   })();
 
   window.renderHelperCmds = function(){
-    var el = document.getElementById('qqHelperCmd');
-    var run = document.getElementById('qqHelperRun');
+    const el = document.getElementById('qqHelperCmd');
+    const run = document.getElementById('qqHelperRun');
     if(el) el.textContent = (helperOs === 'mac' ? 'curl' : 'curl.exe') + ' -O ' + location.origin + '/qq/openid-helper.mjs';
     if(run) run.textContent = 'node openid-helper.mjs AppID AppSecret';
-    var box = document.getElementById('qqHelperOs');
+    const box = document.getElementById('qqHelperOs');
     if(box) box.querySelectorAll('button').forEach(function(b){
       b.classList.toggle('on', b.dataset.os === helperOs);
     });
-    var note = document.getElementById('qqHelperNote');
+    const note = document.getElementById('qqHelperNote');
     if(note){
       note.innerHTML = helperOs === 'mac'
         ? '两条<b>依次执行</b>即可（macOS / Linux 上也可以直接用 <code>&amp;&amp;</code> 连起来）。第二条里的 AppID / AppSecret 换成上面填的值，跑起来后 60 秒内给机器人发条私聊。'
@@ -7612,50 +7612,50 @@ if(saved) login(saved);
     }
   };
 
-  var osBox = document.getElementById('qqHelperOs');
+  const osBox = document.getElementById('qqHelperOs');
   if(osBox) osBox.querySelectorAll('button').forEach(function(b){
     b.onclick = function(){ helperOs = b.dataset.os; window.renderHelperCmds(); };
   });
 
-  var open = document.getElementById('notifyOpen');
+  const open = document.getElementById('notifyOpen');
   if(open) open.onclick = nvOpen;
 
-  var close = document.getElementById('nvClose');
+  const close = document.getElementById('nvClose');
   if(close) close.onclick = function(){ document.getElementById('nvModal').hidden = true; };
 
-  var mask = document.getElementById('nvModal');
+  const mask = document.getElementById('nvModal');
   if(mask) mask.addEventListener('click', function(ev){ if(ev.target === this) this.hidden = true; });
 
-  var infoClose = document.getElementById('infoClose');
+  const infoClose = document.getElementById('infoClose');
   if(infoClose) infoClose.onclick = function(){ document.getElementById('infoModal').hidden = true; };
-  var infoMask = document.getElementById('infoModal');
+  const infoMask = document.getElementById('infoModal');
   if(infoMask) infoMask.addEventListener('click', function(ev){ if(ev.target === this) this.hidden = true; });
 
-  var barkDetailBtn = document.getElementById('barkDetailBtn');
+  const barkDetailBtn = document.getElementById('barkDetailBtn');
   if(barkDetailBtn) barkDetailBtn.onclick = function(){ openDetailModal('barkModal', 'bkOn'); };
-  var barkModalClose = document.getElementById('barkModalClose');
+  const barkModalClose = document.getElementById('barkModalClose');
   if(barkModalClose) barkModalClose.onclick = function(){ closeDetailModal('barkModal'); };
-  var barkMask = document.getElementById('barkModal');
+  const barkMask = document.getElementById('barkModal');
   if(barkMask) barkMask.addEventListener('click', function(ev){ if(ev.target === this) this.hidden = true; });
   bindDetailModal('bark', 'bkOn', 'bkStatus', function(){ return statusText(!!$('#bkKey').value.trim(), $('#bkOnlyFail').checked); });
 
-  var emailDetailBtn = document.getElementById('emailDetailBtn');
+  const emailDetailBtn = document.getElementById('emailDetailBtn');
   if(emailDetailBtn) emailDetailBtn.onclick = function(){ openDetailModal('emailModal', 'emailOn'); };
-  var emailModalClose = document.getElementById('emailModalClose');
+  const emailModalClose = document.getElementById('emailModalClose');
   if(emailModalClose) emailModalClose.onclick = function(){ closeDetailModal('emailModal'); };
-  var emailMask = document.getElementById('emailModal');
+  const emailMask = document.getElementById('emailModal');
   if(emailMask) emailMask.addEventListener('click', function(ev){ if(ev.target === this) this.hidden = true; });
   bindDetailModal('email', 'emailOn', 'emailStatus', function(){
-    var ok = $('#emailApiToken').value.trim() && $('#emailFrom').value.trim() && $('#emailTo').value.trim();
+    const ok = $('#emailApiToken').value.trim() && $('#emailFrom').value.trim() && $('#emailTo').value.trim();
     return statusText(!!ok, $('#emailOnlyFail').checked);
   });
 
   document.querySelectorAll('.nv-copy[data-copy]').forEach(function(b){
     b.onclick = function(){
-      var el = document.getElementById(b.dataset.copy);
+      const el = document.getElementById(b.dataset.copy);
       if(!el) return;
-      var txt = el.value || el.textContent || '';
-      var done = function(){ b.textContent = '已复制'; setTimeout(function(){ b.textContent = '复制'; }, 1400); };
+      const txt = el.value || el.textContent || '';
+      const done = function(){ b.textContent = '已复制'; setTimeout(function(){ b.textContent = '复制'; }, 1400); };
       if(navigator.clipboard && navigator.clipboard.writeText){
         navigator.clipboard.writeText(txt).then(done, function(){ b.textContent = '复制失败'; });
       } else {
@@ -7665,7 +7665,7 @@ if(saved) login(saved);
     };
   });
 
-  var saveBtn = document.getElementById('nvSave');
+  const saveBtn = document.getElementById('nvSave');
   if(saveBtn) saveBtn.onclick = function(){
     saveBtn.disabled = true;
     document.getElementById('nvMsg').textContent = '保存中…';
@@ -7678,7 +7678,7 @@ if(saved) login(saved);
     }).then(function(){ saveBtn.disabled = false; });
   };
 
-  var testBtn = document.getElementById('nvTest');
+  const testBtn = document.getElementById('nvTest');
   if(testBtn) testBtn.onclick = function(){
     testBtn.disabled = true;
     document.getElementById('nvMsg').textContent = '发送中…';
@@ -7697,14 +7697,14 @@ if(saved) login(saved);
 
   /* 设备身份弹窗：值保存到 KV，优先于环境变量 */
   function qdMachineState(){
-    var d = state.data.qoder, reg = document.getElementById('qdMachineRegion').value;
-    var m = d && d.machine && d.machine[reg];
+    const d = state.data.qoder, reg = document.getElementById('qdMachineRegion').value;
+    const m = d && d.machine && d.machine[reg];
     document.getElementById('qdMachineState').textContent = !m ? '当前状态未知'
       : (m.configured ? '当前已配置（来源：' + (m.source === 'kv' ? '控制台' : '环境变量') + '）' : '当前未配置');
   }
-  var qdMachineBtn = document.getElementById('qoderMachine');
+  const qdMachineBtn = document.getElementById('qoderMachine');
   if(qdMachineBtn) qdMachineBtn.onclick = function(){
-    var d = state.data.qoder, reg = 'intl';
+    const d = state.data.qoder, reg = 'intl';
     if(d && d.accounts.length && !d.accounts.some(function(a){ return a.region === 'intl'; })) reg = 'cn';
     document.getElementById('qdMachineRegion').value = reg;
     ['Token','Type','Code','Id'].forEach(function(k){
@@ -7714,17 +7714,17 @@ if(saved) login(saved);
     qdMachineState();
     document.getElementById('qdMachineModal').hidden = false;
   };
-  var qdMachineClose = document.getElementById('qdMachineClose');
+  const qdMachineClose = document.getElementById('qdMachineClose');
   if(qdMachineClose) qdMachineClose.onclick = function(){
     document.getElementById('qdMachineModal').hidden = true;
   };
-  var qdMachineRegion = document.getElementById('qdMachineRegion');
+  const qdMachineRegion = document.getElementById('qdMachineRegion');
   if(qdMachineRegion) qdMachineRegion.onchange = qdMachineState;
 
-  var qdMachineSave = document.getElementById('qdMachineSave');
+  const qdMachineSave = document.getElementById('qdMachineSave');
   if(qdMachineSave) qdMachineSave.onclick = function(){
-    var reg = document.getElementById('qdMachineRegion').value;
-    var body = {
+    const reg = document.getElementById('qdMachineRegion').value;
+    const body = {
       region: reg,
       token: document.getElementById('qdMachineToken').value.trim(),
       type: document.getElementById('qdMachineType').value.trim(),
@@ -7750,9 +7750,9 @@ if(saved) login(saved);
       .then(function(){ qdMachineSave.disabled = false; });
   };
 
-  var qdMachineClear = document.getElementById('qdMachineClear');
+  const qdMachineClear = document.getElementById('qdMachineClear');
   if(qdMachineClear) qdMachineClear.onclick = function(){
-    var reg = document.getElementById('qdMachineRegion').value;
+    const reg = document.getElementById('qdMachineRegion').value;
     if(!confirm('清除控制台保存的设备身份，回落到环境变量？')) return;
     api('/qoder/api/machine/clear', { method:'POST', body: JSON.stringify({ region: reg }) })
       .then(function(){ return load('qoder'); })
