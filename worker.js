@@ -5910,10 +5910,10 @@ const PAGE = `<!DOCTYPE html>
     </header>
 
     <nav class="tabs">
-      <button class="tab on" data-tab="trae"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg></span>Trae <b id="cntTrae">0</b></button>
-      <button class="tab" data-tab="wb"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12l3 3 5-5"/></svg></span>WorkBuddy <b id="cntWb">0</b></button>
-      <button class="tab" data-tab="qoder"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 9l6 3-6 3V9z"/></svg></span>Qoder <b id="cntQoder">0</b></button>
-      <button class="tab" data-tab="doubao"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2a7 7 0 0 1 7 7c0 3-2 5.5-4 7l-3 3-3-3c-2-1.5-4-4-4-7a7 7 0 0 1 7-7z"/><circle cx="12" cy="9" r="2"/></svg></span>豆包 <b id="cntDoubao">0</b></button>
+      <button class="tab on" data-tab="trae"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span>Trae <b id="cntTrae">0</b></button>
+      <button class="tab" data-tab="wb"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>WorkBuddy <b id="cntWb">0</b></button>
+      <button class="tab" data-tab="qoder"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>Qoder <b id="cntQoder">0</b></button>
+      <button class="tab" data-tab="doubao"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>豆包 <b id="cntDoubao">0</b></button>
       <button class="tab" data-tab="stats"><svg style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;vertical-align:-2px;margin-right:3px" viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>统计 <b id="cntStats">—</b></button>
     </nav>
 
