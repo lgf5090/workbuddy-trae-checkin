@@ -4544,22 +4544,38 @@ return { fetch: __mod.fetch, scheduled: __mod.scheduled };
 
 /* ---------------- 绑定适配 ---------------- */
 
+/** KV 操作偶尔会瞬时失败（Cloudflare 边缘节点抖动），给一次重试机会 */
+async function kvRetry(fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    const msg = String(e.message || e);
+    if (msg.includes('Too many requests') || msg.includes('internal error') || e.name === 'TypeError') {
+      await new Promise((r) => setTimeout(r, 200));
+      return await fn();
+    }
+    throw e;
+  }
+}
+
 /** 把共享 KV 包装成带前缀的视图，各平台互不越界 */
 function kvScope(kv, prefix) {
   const strip = (keys) => (keys || []).map((x) => ({ ...x, name: String(x.name).slice(prefix.length) }));
   return {
     async get(k, o) {
-      return kv.get(prefix + k, o);
+      return kvRetry(() => kv.get(prefix + k, o));
     },
     async put(k, v, o) {
-      return kv.put(prefix + k, v, o);
+      return kvRetry(() => kv.put(prefix + k, v, o));
     },
     async delete(k) {
-      return kv.delete(prefix + k);
+      return kvRetry(() => kv.delete(prefix + k));
     },
     async list(o = {}) {
-      const r = await kv.list({ ...o, prefix: prefix + (o.prefix || '') });
-      return { ...r, keys: strip(r.keys) };
+      return kvRetry(async () => {
+        const r = await kv.list({ ...o, prefix: prefix + (o.prefix || '') });
+        return { ...r, keys: strip(r.keys) };
+      });
     },
   };
 }
