@@ -2702,10 +2702,38 @@ async function machineIdentity(env, region) {
   };
 }
 
+/**
+ * 账号自带的设备身份优先，没配过才回落到该地区的默认身份（控制台 KV → 环境变量）。
+ * 上游按设备身份限领，同区账号共用一份身份时一天只会有一个账号领到，所以要按账号存。
+ */
+async function machineIdentityFor(acct, env) {
+  const own = acct && acct.machine;
+  if (own && String(own.token || '').trim() && String(own.type || '').trim()) {
+    return {
+      token: String(own.token).trim(),
+      type: String(own.type).trim(),
+      code: String(own.code || '').trim(),
+      id: String(own.id || '').trim(),
+      source: 'account',
+    };
+  }
+  return machineIdentity(env, regionOf(acct?.region));
+}
+
 /** token / type 必须成对，只有一半时按「没配置」处理 */
-async function hasMachinePair(env, region) {
-  const id = await machineIdentity(env, region);
+async function hasMachinePair(acct, env) {
+  const id = await machineIdentityFor(acct, env);
   return !!(id.token && id.type);
+}
+
+/** 列表里给每个账号标的身份来源：账号自带 > 地区控制台 > 环境变量 */
+function accountMachineStatus(acct, regionStatus) {
+  const own = !!(acct?.machine && String(acct.machine.token || '').trim() && String(acct.machine.type || '').trim());
+  return {
+    own,
+    configured: own || !!(regionStatus && regionStatus.configured),
+    source: own ? 'account' : (regionStatus ? regionStatus.source : 'none'),
+  };
 }
 
 /** 给控制台看的配置状态：只报有没有，不回传具体值 */
@@ -2731,7 +2759,7 @@ function clientVersionOf(env, region) {
 
 async function riskHeaders(acct, env, overrides) {
   const region = regionOf(acct?.region);
-  const id = await machineIdentity(env, region);
+  const id = await machineIdentityFor(acct, env);
   const h = {
     'cosy-version': (overrides && overrides.version) || clientVersionOf(env, region),
     'cosy-machineos': MACHINE_OS,
@@ -3059,9 +3087,9 @@ async function signinOne(env, acct, { force = false } = {}) {
     const digest = digestCampaigns(list.json);
     const region = regionOf(acct.region);
     // 国际版缺设备身份时，服务端 200 但只回营销卡——把原因直接写进状态里，别让人以为活动没下发。
-    const missingId = region.key === 'intl' && !(await hasMachinePair(env, region));
+    const missingId = region.key === 'intl' && !(await hasMachinePair(acct, env));
     const noId = missingId
-      ? '；缺设备身份（QODER_MACHINE_TOKEN_INTL / QODER_MACHINE_TYPE_INTL），国际版只发营销活动'
+      ? '；缺设备身份（QODER_MACHINE_TOKEN_INTL / QODER_MACHINE_TYPE_INTL，或在账号的「设备身份」里单独配置），国际版只发营销活动'
       : '';
     // 绝不把营销卡的 CLAIMED 当成「今天已签」，否则会显示已签、实际一个 credits 都没拿到。
     const hasBenefitRow = rows.some((row) => /CLAIM_BENEFIT/i.test(String(row?.actionType || '')));
@@ -3174,11 +3202,16 @@ async function handleList(request, env) {
 
   // 账户之间互不依赖，并发读 KV 比逐个 await 快很多
   const accts = await Promise.all(list.map((meta) => getAccount(env, meta.id)));
+  const machine = {
+    cn: await machineStatus(env, REGIONS.cn),
+    intl: await machineStatus(env, REGIONS.intl),
+  };
   const out = accts.filter(Boolean).map((a) => ({
       id: a.id,
       label: a.label,
       region: regionOf(a.region).key,
       regionName: regionOf(a.region).name,
+      machine: accountMachineStatus(a, machine[regionOf(a.region).key]),
       lastState: a.lastState,
       lastMsg: a.lastMsg,
       lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
@@ -3198,10 +3231,7 @@ async function handleList(request, env) {
     count: out.length,
     today,
     accounts: out,
-    machine: {
-      cn: await machineStatus(env, REGIONS.cn),
-      intl: await machineStatus(env, REGIONS.intl),
-    },
+    machine,
     envKeys: env.QODER_ENV_KEYS || [],
   });
 }
@@ -3312,7 +3342,7 @@ async function handleRename(request, env) {
   return json({ ok: true, id, label });
 }
 
-/** 控制台保存设备身份：加密存 KV，优先于环境变量 */
+/** 控制台保存设备身份：加密存 KV，优先于环境变量；带 accountId 时只给这一个账号用 */
 async function handleMachineSave(request, env) {
   const body = await readBody(request);
   const region = regionOf(body.region);
@@ -3322,15 +3352,34 @@ async function handleMachineSave(request, env) {
   const id = String(body.id || '').trim();
   if (!token || !type) return json({ error: 'machineToken 与 machineType 必须同时填写' }, 400);
 
+  const accountId = String(body.accountId || '').trim();
+  if (accountId) {
+    const acct = await getAccount(env, accountId);
+    if (!acct) return json({ error: '账号不存在或已删除' }, 404);
+    acct.machine = { token, type, code, id, updatedAt: Date.now() };
+    await putAccount(env, acct);
+    return json({ ok: true, accountId, machine: { own: true, configured: true, source: 'account' } });
+  }
+
   const box = await sealRecord(env, { token, type, code, id, updatedAt: Date.now() });
   await env.QODER_KV.put('machine:' + region.key, box);
   return json({ ok: true, region: region.key, machine: await machineStatus(env, region) });
 }
 
-/** 清除控制台保存的设备身份，回落到环境变量 */
+/** 清除控制台保存的设备身份，回落到环境变量；带 accountId 时只清这个账号的 */
 async function handleMachineClear(request, env) {
   const body = await readBody(request);
   const region = regionOf(body.region);
+
+  const accountId = String(body.accountId || '').trim();
+  if (accountId) {
+    const acct = await getAccount(env, accountId);
+    if (!acct) return json({ error: '账号不存在或已删除' }, 404);
+    delete acct.machine;
+    await putAccount(env, acct);
+    return json({ ok: true, accountId });
+  }
+
   await env.QODER_KV.delete('machine:' + region.key);
   return json({ ok: true, region: region.key, machine: await machineStatus(env, region) });
 }
@@ -3405,7 +3454,7 @@ async function handleInspect(request, env) {
 
   const rh = await riskHeaders(acct, env);
   const sent = Object.keys(authHeaders(at, region, rh)).filter((k) => k !== 'authorization');
-  const idf = await machineIdentity(env, region);
+  const idf = await machineIdentityFor(acct, env);
   return json({
     label: acct.label,
     region: region.key,
@@ -3417,6 +3466,7 @@ async function handleInspect(request, env) {
     sentHeaders: sent,
     machineIdentity: {
       configured: !!(idf.token && idf.type),
+      source: idf.source || 'none',
       token: !!idf.token,
       type: !!idf.type,
       code: !!idf.code,
@@ -5414,7 +5464,7 @@ async function buildStats(env, days) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2026-12-09a';
+const BUILD = '2026-12-09b';
 
 /* ------------------------------------------------------------------ */
 /* 站点图标                                                            */
@@ -5672,11 +5722,23 @@ const PAGE = `<!DOCTYPE html>
   .list table button[data-mode]:hover{color:#fff;background:var(--c-doubao);border-color:transparent}
   .list table button[data-cookie]{color:var(--c-qoder);border-color:var(--line-2);background:transparent}
   .list table button[data-cookie]:hover{color:#fff;background:var(--c-qoder);border-color:transparent}
+  /* 设备身份按钮：Qoder 特有；共用地区身份时转成琥珀色提醒 */
+  .list table button[data-machine]{color:var(--c-qoder);border-color:var(--line-2);background:transparent}
+  .list table button[data-machine]:hover{color:#fff;background:var(--c-qoder);border-color:transparent}
+  .list table button[data-machine].shared{color:var(--warn);border-color:var(--warn)}
+  .list table button[data-machine].shared:hover{color:#fff;background:var(--warn);border-color:transparent}
+  .list table button[data-machine] svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 
   /* 版本小标 */
   .list .rgn{display:inline-block;margin-left:7px;padding:1px 7px;border-radius:7px;
        font-size:10.5px;font-weight:600;letter-spacing:.02em;vertical-align:2px;
        background:var(--idle-bg);color:var(--dim)}
+  /* 设备身份来源小标 */
+  .list .mid{display:inline-block;margin-left:5px;padding:1px 7px;border-radius:7px;
+       font-size:10.5px;font-weight:600;letter-spacing:.02em;vertical-align:2px;
+       background:var(--ok-bg);color:var(--ok)}
+  .list .mid.shared{background:var(--warn-bg);color:var(--warn)}
+  .list .mid.none{background:var(--bad-bg);color:var(--bad)}
 
   .tag{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;
        font-size:12px;font-weight:600;white-space:nowrap}
@@ -6266,14 +6328,23 @@ const ICON_TRASH = '<svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-
 const ICON_COOKIE = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0"/></svg>';
 const ICON_TOGGLE = '<svg viewBox="0 0 24 24"><rect x="1" y="5" width="22" height="14" rx="7"/><circle cx="16" cy="12" r="3"/></svg>';
 const ICON_SORT = '<svg class="sort-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10l5-5 5 5"/><path d="M7 14l5 5 5-5"/></svg>';
+const ICON_MACHINE = '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>';
 
 function opsHtml(p, a){
   const id = esc(a.id);
   const signed = !!a.signedToday;
+  const machine = p === 'qoder'
+    ? '<button data-machine="' + id + '"' + (a.machine && !a.machine.own ? ' class="shared"' : '')
+      + ' title="' + (a.machine && a.machine.own
+        ? '这个账号有自己的设备身份，点这里查看或修改'
+        : '这个账号正在共用本地区的默认设备身份，国际版同一天只会有一个账号领到；点这里单独配一份') + '">'
+      + ICON_MACHINE + '设备身份</button>'
+    : '';
   return '<button class="go" data-one="' + p + '|' + id + '|0"'
     + (signed ? ' disabled title="今日已签，点「重签」可强制再提交一次"' : ' title="只签这个账号，已签会跳过"')
     + '>' + ICON_CHECK + '签到</button>'
     + '<button class="re" data-one="' + p + '|' + id + '|1" title="忽略今日已签，重新提交一次">' + ICON_REFRESH + '重签</button>'
+    + machine
     + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
     + '<button data-del="' + p + '|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>';
 }
@@ -6359,14 +6430,12 @@ function renderQoder(d){
   $('#cntQoder').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>'; return; }
   let warn = '';
-  const hasIntl = d.accounts.some(function(a){ return a.region === 'intl'; });
-  const mi = d.machine && d.machine.intl;
-  if(hasIntl && mi && !mi.configured){
+  const noId = d.accounts.filter(function(a){ return a.region === 'intl' && a.machine && !a.machine.configured; });
+  if(noId.length){
     const keys = (d.envKeys && d.envKeys.length) ? d.envKeys.join('、') : '（没有读到任何 QODER_* 变量）';
-    warn = '<div class="err" style="margin-bottom:10px">国际版设备身份未配置：'
-      + 'token=' + (mi.token ? '已读到' : '缺失') + '，type=' + (mi.type ? '已读到' : '缺失')
-      + '。当前 QODER_* 变量：' + esc(keys)
-      + '。需要 QODER_MACHINE_TOKEN_INTL / QODER_MACHINE_TYPE_INTL，保存后重新部署。</div>';
+    warn = '<div class="err" style="margin-bottom:10px">国际版设备身份未配置（' + noId.length + ' 个账号）：'
+      + '在账号的「设备身份」里单独配一份，或配置地区默认的 QODER_MACHINE_TOKEN_INTL / QODER_MACHINE_TYPE_INTL。'
+      + '当前 QODER_* 变量：' + esc(keys) + '</div>';
   }
   const cols = [
     { key:'label', label:'备注' },
@@ -6384,8 +6453,14 @@ function renderQoder(d){
         const gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
         const rgn = '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 qoder.com' : '国内版 qoder.com.cn') + '">'
           + (a.region === 'intl' ? '国际版' : '国内版') + '</span>';
+        const mi = a.machine || {};
+        const mid = mi.own
+          ? '<span class="mid" title="这个账号有自己的设备身份">身份：自有</span>'
+          : (mi.configured
+            ? '<span class="mid shared" title="与本地区其他账号共用一份默认设备身份，国际版同一天只会有一个账号领到">身份：共用</span>'
+            : '<span class="mid none" title="还没有设备身份，国际版只会下发营销活动">身份：缺失</span>');
         return '<tr data-id="' + esc(a.id) + '">'
-          + '<td class="labcell" data-label="备注">' + labCellHtml('qoder', a.id, a.label, rgn) + '</td>'
+          + '<td class="labcell" data-label="备注">' + labCellHtml('qoder', a.id, a.label, rgn + mid) + '</td>'
           + '<td class="st" data-label="状态">' + tagQoder(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
@@ -6396,6 +6471,7 @@ function renderQoder(d){
       }).join('') + '</tbody></table>'
     + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
   bindDel();
+  bindMachine();
   bindSort(box, d.accounts, 'qoder');
 }
 
@@ -6418,8 +6494,11 @@ function startRename(el){
   if(!td || td.querySelector('.lab-edit')) return;
   const parts = el.dataset.rename.split('|');
   const p = parts[0], id = parts[1], old = el.dataset.name || '';
-  const chip = td.querySelector('.rgn');            // 取消编辑时要把版本小标还原回去
-  const extra = chip ? chip.outerHTML : '';
+  // 取消编辑时要把版本小标等附加元素还原回去（.lab-wrap 里除名字和铅笔之外的都算）
+  const wrap = td.querySelector('.lab-wrap');
+  const extra = wrap ? Array.prototype.filter.call(wrap.children, function(n){
+    return !n.classList.contains('lab') && !n.classList.contains('pen');
+  }).map(function(n){ return n.outerHTML; }).join('') : '';
   td.innerHTML = '<input class="lab-edit" maxlength="40" aria-label="备注" ' +
                  'title="回车保存，Esc 取消" value="' + esc(old) + '">';
   const input = td.querySelector('.lab-edit');
@@ -6556,6 +6635,13 @@ function bindInfo(){
       const parts = b.dataset.info.split('|');
       const p = parts[0], id = parts[1];
       showAccountInfo(p, id);
+    };
+  });
+}
+function bindMachine(){
+  document.querySelectorAll('[data-machine]').forEach(function(b){
+    b.onclick = function(){
+      if(window.openMachineModal) window.openMachineModal(b.dataset.machine);
     };
   });
 }
@@ -7636,7 +7722,7 @@ if(saved) login(saved);
   <div class="nv-mask" id="qdMachineModal" hidden>
     <div class="nv-card">
       <div class="nv-head">
-        <h3>设备身份 · Qoder</h3>
+        <h3 id="qdMachineTitle">设备身份 · Qoder</h3>
         <button type="button" class="nv-x" id="qdMachineClose">×</button>
       </div>
       <div class="nv-body">
@@ -7651,7 +7737,7 @@ if(saved) login(saved);
           <div class="nv-row"><span>Type</span><input id="qdMachineType" placeholder="machineType" autocomplete="off" spellcheck="false"></div>
           <div class="nv-row"><span>Code</span><input id="qdMachineCode" placeholder="machineCode（可选）" autocomplete="off" spellcheck="false"></div>
           <div class="nv-row"><span>MID</span><input id="qdMachineId" placeholder="auth.machine-id（可选）" autocomplete="off" spellcheck="false"></div>
-          <p class="nv-tip">国际版桌面端：<code>runtime-info.exe 3 --account-stdin</code>；国内版把 <code>3</code> 换成 <code>0</code>。Token 与 Type 必须成对，保存后立即生效，不用改 Cloudflare 变量。</p>
+          <p class="nv-tip">国际版桌面端：<code>runtime-info.exe 3 --account-stdin</code>；国内版把 <code>3</code> 换成 <code>0</code>，stdin 传 <code>{"account":"&lt;该账号 uid&gt;"}</code>。Token 与 Type 必须成对，保存后立即生效，不用改 Cloudflare 变量。</p>
           <p class="nv-tip" id="qdMachineState">—</p>
         </section>
       </div>
@@ -7770,26 +7856,53 @@ if(saved) login(saved);
       .then(function(){ testBtn.disabled = false; });
   };
 
-  /* 设备身份弹窗：值保存到 KV，优先于环境变量 */
+  /* 设备身份弹窗：账号自带优先，没配过才回落地区默认（控制台 KV → 环境变量） */
+  let qdMachineAccount = null;   // null = 配地区默认身份；否则是账号 id
+
+  function qdMachineAccountOf(){
+    const d = state.data.qoder;
+    if(!qdMachineAccount || !d) return null;
+    return (d.accounts || []).find(function(a){ return a.id === qdMachineAccount; }) || null;
+  }
   function qdMachineState(){
     const d = state.data.qoder, reg = document.getElementById('qdMachineRegion').value;
+    const el = document.getElementById('qdMachineState');
+    const a = qdMachineAccountOf();
+    if(a){
+      const m = a.machine || {};
+      el.textContent = !m.configured ? '这个账号还没有设备身份'
+        : (m.own ? '这个账号已有自己的设备身份'
+          : '这个账号正在共用本地区默认身份（来源：' + (m.source === 'kv' ? '控制台' : '环境变量') + '）');
+      return;
+    }
     const m = d && d.machine && d.machine[reg];
-    document.getElementById('qdMachineState').textContent = !m ? '当前状态未知'
-      : (m.configured ? '当前已配置（来源：' + (m.source === 'kv' ? '控制台' : '环境变量') + '）' : '当前未配置');
+    el.textContent = !m ? '当前状态未知'
+      : (m.configured ? '本地区默认身份已配置（来源：' + (m.source === 'kv' ? '控制台' : '环境变量') + '）' : '本地区默认身份未配置');
   }
-  const qdMachineBtn = document.getElementById('qoderMachine');
-  if(qdMachineBtn) qdMachineBtn.onclick = function(){
+  function openMachineModal(accountId){
+    qdMachineAccount = accountId || null;
     const d = state.data.qoder;
+    const a = qdMachineAccountOf();
+    const regSel = document.getElementById('qdMachineRegion');
     let reg = 'intl';
-    if(d && d.accounts.length && !d.accounts.some(function(a){ return a.region === 'intl'; })) reg = 'cn';
-    document.getElementById('qdMachineRegion').value = reg;
+    if(a) reg = a.region;
+    else if(d && d.accounts.length && !d.accounts.some(function(x){ return x.region === 'intl'; })) reg = 'cn';
+    regSel.value = reg;
+    regSel.disabled = !!a;
+    document.getElementById('qdMachineTitle').textContent = a
+      ? '设备身份 · ' + a.label
+      : '设备身份 · Qoder（地区默认）';
     ['Token','Type','Code','Id'].forEach(function(k){
       document.getElementById('qdMachine' + k).value = '';
     });
     document.getElementById('qdMachineMsg').textContent = '';
     qdMachineState();
     document.getElementById('qdMachineModal').hidden = false;
-  };
+  }
+  window.openMachineModal = openMachineModal;
+
+  const qdMachineBtn = document.getElementById('qoderMachine');
+  if(qdMachineBtn) qdMachineBtn.onclick = function(){ openMachineModal(null); };
   const qdMachineClose = document.getElementById('qdMachineClose');
   if(qdMachineClose) qdMachineClose.onclick = function(){
     document.getElementById('qdMachineModal').hidden = true;
@@ -7799,14 +7912,14 @@ if(saved) login(saved);
 
   const qdMachineSave = document.getElementById('qdMachineSave');
   if(qdMachineSave) qdMachineSave.onclick = function(){
-    const reg = document.getElementById('qdMachineRegion').value;
     const body = {
-      region: reg,
+      region: document.getElementById('qdMachineRegion').value,
       token: document.getElementById('qdMachineToken').value.trim(),
       type: document.getElementById('qdMachineType').value.trim(),
       code: document.getElementById('qdMachineCode').value.trim(),
       id: document.getElementById('qdMachineId').value.trim(),
     };
+    if(qdMachineAccount) body.accountId = qdMachineAccount;
     if(!body.token || !body.type){
       document.getElementById('qdMachineMsg').textContent = 'Token 与 Type 必须同时填写';
       return;
@@ -7828,9 +7941,11 @@ if(saved) login(saved);
 
   const qdMachineClear = document.getElementById('qdMachineClear');
   if(qdMachineClear) qdMachineClear.onclick = function(){
-    const reg = document.getElementById('qdMachineRegion').value;
-    if(!confirm('清除控制台保存的设备身份，回落到环境变量？')) return;
-    api('/qoder/api/machine/clear', { method:'POST', body: JSON.stringify({ region: reg }) })
+    const body = { region: document.getElementById('qdMachineRegion').value };
+    if(qdMachineAccount) body.accountId = qdMachineAccount;
+    const a = qdMachineAccountOf();
+    if(!confirm(a ? '清除「' + a.label + '」自己的设备身份，回落到本地区默认身份？' : '清除控制台保存的设备身份，回落到环境变量？')) return;
+    api('/qoder/api/machine/clear', { method:'POST', body: JSON.stringify(body) })
       .then(function(){ return load('qoder'); })
       .then(function(){ qdMachineState(); toast('已清除'); })
       .catch(function(e){
