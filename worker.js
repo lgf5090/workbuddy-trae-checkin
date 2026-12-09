@@ -6756,7 +6756,7 @@ function statChart(rows, compact, metric){
   const unit = m === 'fail' ? ' 次失败' : '';
   const sign = m === 'fail' ? '' : '+';
 
-  const s = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + (m === 'fail' ? '每日失败趋势' : '每日积分趋势') + '">';
+  let s = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + (m === 'fail' ? '每日失败趋势' : '每日积分趋势') + '">';
   for(var g = 0; g <= 3; g++){
     const y = pt + ih - ih * g / 3;
     s += '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + y + '" y2="' + y + '" stroke="var(--line)" stroke-width="1"/>';
@@ -6939,7 +6939,7 @@ function renderStats(d){
       + (sub ? '<div class="s">' + sub + '</div>' : '') + '</div>';
   };
   const avg = s.activeDays ? round1(s.all / s.activeDays) : 0;
-  const html = '<div class="kpis">'
+  let html = '<div class="kpis">'
     + kpi('今日', fmtNum(s.today), d.range.to)
     + kpi('区间合计', fmtNum(s.all), d.range.days + ' 天')
     + kpi('日均', fmtNum(avg), s.activeDays + ' 个活跃日')
