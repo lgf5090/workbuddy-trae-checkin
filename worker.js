@@ -5147,10 +5147,19 @@ async function sendTelegram(cfg, text) {
 }
 
 /* ---- QQ 官方机器人（HTTP 主动消息，不走 WebSocket） ---- */
-let qqToken = null;
 
-async function qqAccessToken(cfg) {
-  if (qqToken && qqToken.appId === cfg.appId && qqToken.exp > Date.now()) return qqToken.token;
+async function qqAccessToken(env, cfg) {
+  const kvKey = 'notify:qq_token';
+  try {
+    if (env && env.KV) {
+      const raw = await env.KV.get(kvKey);
+      if (raw) {
+        const cached = JSON.parse(raw);
+        if (cached.appId === cfg.appId && cached.exp > Date.now()) return cached.token;
+      }
+    }
+  } catch { /* KV 读取失败就继续换 token */ }
+
   const r = await notifyFetch('https://bots.qq.com/app/getAppAccessToken', {
     headers: { 'content-type': 'application/json' },
     body: { appId: cfg.appId, clientSecret: cfg.secret },
@@ -5160,13 +5169,16 @@ async function qqAccessToken(cfg) {
     throw new Error('QQ 换 access_token 失败 HTTP ' + r.status + '：' + r.text.slice(0, 140));
   }
   const ttl = Number(r.json.expires_in || r.json.expiresIn || 7200);
-  qqToken = { appId: cfg.appId, token, exp: Date.now() + Math.max(60, ttl - 120) * 1000 };
+  const entry = { appId: cfg.appId, token, exp: Date.now() + Math.max(60, ttl - 120) * 1000 };
+  try {
+    if (env && env.KV) await env.KV.put(kvKey, JSON.stringify(entry), { expirationTtl: Math.max(120, ttl) });
+  } catch { /* 缓存写入失败不影响本次发送 */ }
   return token;
 }
 
-async function sendQQ(cfg, text) {
+async function sendQQ(env, cfg, text) {
   // QQ 官方机器人：HTTP 主动消息（WebSocket 只用于接收事件，发消息用不上）
-  const token = await qqAccessToken(cfg);
+  const token = await qqAccessToken(env, cfg);
   const base = cfg.sandbox ? 'https://sandbox.api.sgroup.qq.com' : 'https://api.sgroup.qq.com';
   const r = await notifyFetch(base + '/v2/users/' + encodeURIComponent(cfg.openid) + '/messages', {
     headers: { 'content-type': 'application/json', authorization: 'QQBot ' + token },
@@ -5335,7 +5347,7 @@ async function notifyRun(env, result) {
   const jobs = [];
   const skippedOnSuccess = [];
   if (ch.telegram) jobs.push(sendTelegram(ch.telegram, text).then(() => null, (e) => 'Telegram：' + (e.message || e)));
-  if (ch.qq) jobs.push(sendQQ(ch.qq, text).then(() => null, (e) => 'QQ：' + (e.message || e)));
+  if (ch.qq) jobs.push(sendQQ(env, ch.qq, text).then(() => null, (e) => 'QQ：' + (e.message || e)));
 
   const mark = summary.anyBad ? '⚠️' : '✅';
   const title = mark + ' 签到完成 · ' + summary.totalDone + '/' + summary.totalAll
