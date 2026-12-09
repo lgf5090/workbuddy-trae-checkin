@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { __test } from '../worker.js';
+import worker from '../worker.js';
 
 const MASTER = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1)).toString('base64');
 const b64urlJson = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
@@ -161,3 +162,140 @@ test('hashHex 稳定且能区分内容', () => {
   assert.equal(__test.hashHex('abc'), __test.hashHex('abc'));
   assert.notEqual(__test.hashHex('abc'), __test.hashHex('abd'));
 });
+
+/* ---------------- handler 级：走真实路由，覆盖共享管道 ---------------- */
+
+/** 带 metadata 的 KV 桩：共享管道依赖 KV.list 的 metadata 走免解密分支 */
+function makeScopedKV() {
+  const m = new Map();
+  return {
+    async get(k) {
+      const e = m.get(k);
+      return e ? e.value : null;
+    },
+    async put(k, v, o = {}) {
+      m.set(k, { value: String(v), metadata: o.metadata ?? null });
+    },
+    async delete(k) {
+      m.delete(k);
+    },
+    async list({ prefix = '' } = {}) {
+      const keys = [...m.entries()]
+        .filter(([k]) => k.startsWith(prefix))
+        .map(([name, e]) => ({ name, metadata: e.metadata }));
+      return { keys, list_complete: true, cursor: '' };
+    },
+  };
+}
+
+function makeEnv() {
+  return {
+    KV: makeScopedKV(),
+    MASTER_KEY: MASTER,
+    ADMIN_TOKEN: 'admin-pass',
+    CRON_SECRET: 'cron-pass',
+    INTERNAL_SECRET: 'internal-pass',
+  };
+}
+
+const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+
+async function call(env, path, { method = 'GET', body, token = 'internal-pass' } = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers['X-Admin-Token'] = token;
+  return worker.fetch(
+    new Request('https://signin.test' + path, {
+      method,
+      headers,
+      body: body == null ? undefined : JSON.stringify(body),
+    }),
+    env,
+    { waitUntil() {} }
+  );
+}
+
+/** 预置一条账号密文（v2 + AAD），模拟老记录没有 metadata 的情况 */
+async function seedAccount(env, prefix, info, acct) {
+  const key = prefix + 'acct:' + acct.id;
+  const sealed = await __test._sealRecord(MASTER, info, acct, 'acct:' + acct.id);
+  await env.KV.put(key, sealed);
+}
+
+test('共享管道：列表读密文、改名后走 metadata、删除后清空', async () => {
+  const env = makeEnv();
+  await seedAccount(env, 'doubao:', 'doubao-signin/v1/account', {
+    id: 'd1',
+    label: '豆包-测试',
+    kind: 'work',
+    cookie: 'sessionid=secret',
+    lastState: 'checked',
+    lastOkDate: today,
+    lastRun: Date.now(),
+    totalCredit: 12,
+  });
+
+  let res = await call(env, '/doubao/api/list');
+  assert.equal(res.status, 200);
+  let data = await res.json();
+  assert.equal(data.count, 1);
+  assert.equal(data.accounts[0].label, '豆包-测试');
+  assert.equal(data.accounts[0].kindName, '豆包工作');
+  assert.equal(data.accounts[0].signedToday, true);
+  assert.equal(data.accounts[0].totalCredit, 12);
+  // 令牌 / Cookie 这类能冒用身份的字段不能下发
+  assert.equal('cookie' in data.accounts[0], false);
+
+  res = await call(env, '/doubao/api/rename', { method: 'POST', body: { id: 'd1', label: '改过的备注' } });
+  assert.equal(res.status, 200);
+
+  res = await call(env, '/doubao/api/list');
+  data = await res.json();
+  assert.equal(data.accounts[0].label, '改过的备注');
+
+  res = await call(env, '/doubao/api/remove', { method: 'POST', body: { id: 'd1' } });
+  assert.equal(res.status, 200);
+  res = await call(env, '/doubao/api/list');
+  data = await res.json();
+  assert.equal(data.count, 0);
+});
+
+test('共享管道：四个平台的路由都挂上了，坏记录标记为 broken', async () => {
+  const env = makeEnv();
+  // 一条解不开的密文：列表不能整体 500，只把这条标成 broken
+  await env.KV.put('trae:acct:bad', '{"v":2,"s":"x","i":"y","d":"z"}');
+
+  for (const p of ['trae', 'wb', 'qoder', 'doubao']) {
+    const res = await call(env, `/${p}/api/list`);
+    assert.equal(res.status, 200, p + ' 列表应可用');
+    const data = await res.json();
+    assert.equal(Array.isArray(data.accounts), true);
+    assert.equal(typeof data.broken, 'number');
+  }
+
+  const res = await call(env, '/trae/api/list');
+  const data = await res.json();
+  assert.equal(data.broken, 1);
+  assert.deepEqual(data.brokenIds, ['bad']);
+});
+
+test('共享管道：未带口令 401，错误口令也 401', async () => {
+  const env = makeEnv();
+  let res = await call(env, '/wb/api/list', { token: '' });
+  assert.equal(res.status, 401);
+  res = await call(env, '/wb/api/list', { token: 'wrong' });
+  assert.equal(res.status, 401);
+  res = await call(env, '/wb/api/list');
+  assert.equal(res.status, 200);
+});
+
+test('共享管道：批量签到在没有账号时返回空结果并带上汇总字段', async () => {
+  const env = makeEnv();
+  const res = await call(env, '/qoder/api/run', { method: 'POST' });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.accounts, 0);
+  assert.equal(data.count, 0);
+  assert.deepEqual(data.results, []);
+  assert.equal(typeof data.cooling, 'number');
+});
+

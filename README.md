@@ -324,6 +324,8 @@ npm test           # node --test tests/*.test.mjs
 npm run lint       # eslint worker.js tests
 ```
 
-单测覆盖 JWT 过期解析、AAD v2 加解密、会话签名/登出水位、状态口径、统计聚合、并发池、KV 锁、静态资源拆分等纯逻辑；`worker.js` 末尾的 `__test` 导出只给测试用，不含任何密钥。
+单测覆盖 JWT 过期解析、AAD v2 加解密、会话签名/登出水位、状态口径、统计聚合、并发池、KV 锁、静态资源拆分，以及四个平台真实的 `/api/list`、`/api/rename`、`/api/remove`、`/api/run` 路由（含鉴权、坏记录标记）；`worker.js` 末尾的 `__test` 导出只给测试用，不含任何密钥。
+
+四个平台的账号存储、列表摘要、改名删除、单账号自请求、批量执行、每日统计和模块路由都由同一个 `makePlatformKit` 提供，平台只描述自己的差异项（KV 绑定、HKDF info、签到函数、对外字段）。所以改一次并发/锁/鉴权逻辑，四个平台同时生效，不用再改四遍。
 
 控制台页面在运行时把 PAGE 里的 `<style>` / `<script>` 抽成 `/app.css`、`/app.js`，HTML 只留骨架；静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到每个平台用 4 路并发自请求，单账号入口带 KV 锁，降低并发轮换令牌的概率。

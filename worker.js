@@ -5,12 +5,17 @@
  * 四个平台各自独立完成登录态维护与签到，账号数据存在同一个 KV 里，
  * 按 trae: / wb: / qoder: / doubao: 前缀隔离，互不干扰。
  *
- * 代码结构（四段）：
+ * 代码结构：
+ *   0. 平台共用管道   账号存储（加密/AAD/metadata 摘要）、列表、改名删除、
+ *                     单账号自请求、批量执行、每日统计、模块路由与鉴权
  *   1. Trae 模块      设备身份、抖音扫码授权、签到与积分查询（国内版）
  *   2. WorkBuddy 模块 扫码授权、令牌轮换、签到（国内版 / 国际版）
  *   3. Qoder 模块     设备授权（PKCE）、令牌续期、活动领取（国内版 / 国际版）
  *   4. 豆包模块       Cookie 登录、活动查询、可选领取（豆包 / 豆包工作）
  *   5. 外壳           绑定适配 + 路由分发 + 控制台页面 + 积分统计
+ *
+ * 四个平台只实现自己的签到业务（设备签名、令牌轮换、Cookie 等），
+ * 外围管道由 makePlatformKit 统一提供，改一处四个平台一起生效。
  *
  * 签到策略：
  *   默认「先查后签」——本地记着今天已签、或服务端状态已是 checked，就直接跳过，
@@ -93,16 +98,6 @@ function randomHex(bytes = 16) {
   let s = '';
   for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, '0');
   return s;
-}
-
-function timingSafeEqual(a, b) {
-  const x = _enc.encode(String(a ?? ''));
-  const y = _enc.encode(String(b ?? ''));
-  // 固定 1024 次循环，不随输入长度变化，避免通过响应时间推断令牌长度
-  const max = 1024;
-  let diff = (x.length ^ y.length) | (x.length > max ? 1 : 0) | (y.length > max ? 1 : 0);
-  for (let i = 0; i < max; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
-  return diff === 0;
 }
 
 const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
@@ -240,6 +235,409 @@ async function _openRecord(masterKeyB64, infoStr, text, aad) {
 
 
 /* ================================================================== */
+/* 平台共用管道：账号存储 / 列表摘要 / 批量执行 / 统计 / 路由            */
+/*                                                                     */
+/* 四个平台的签到业务各不相同（设备签名、令牌轮换、PKCE、Cookie），但外围 */
+/* 管道是同一套。这里只留一份实现，平台通过 spec 描述自己的差异项，       */
+/* 改一处四个平台一起生效。                                            */
+/* ================================================================== */
+
+const STAT_TTL = 300 * 86400;
+const FAIL_STATES = new Set(['error', 'token_dead']);
+const OK_STATES = new Set(['checked', 'already']);
+
+/**
+ * 造一个平台的公共管道。spec 里只有真正的差异项：
+ *   name       平台标识（日志用）
+ *   kv         (env) => 带前缀的 KV 视图
+ *   masterKey  (env) => 主密钥
+ *   info       HKDF info 串：决定密文与平台绑定，换平台就解不开
+ *   selfPrefix 自请求前缀（'/trae' / '/wb' / '/qoder' / '/doubao'）
+ *   signin     (env, acct, { force }) => 签到结果
+ *   fields     (a, now, today) => 平台专属对外字段
+ *   listHooks  { extra(env, ctx), patch(account, ctx, extra) } 列表附加信息（可选）
+ */
+function makePlatformKit(spec) {
+  const { kv, masterKey, info, selfPrefix, signin, fields, listHooks } = spec;
+  const acctKey = (id) => `acct:${id}`;
+  const ACCT_PREFIX = acctKey('');
+
+  const sealRecord = (env, obj, aad) => _sealRecord(masterKey(env), info, obj, aad);
+  const openRecord = (env, text, aad) => _openRecord(masterKey(env), info, text, aad);
+
+  /** 以 KV.list 为准：索引键在并发写入下会丢账号，账号键本身不会 */
+  async function listAccounts(env) {
+    const out = [];
+    let cursor;
+    do {
+      const r = await kv(env).list({ prefix: ACCT_PREFIX, cursor });
+      for (const k of r.keys) {
+        const id = String(k.name || '').slice(ACCT_PREFIX.length);
+        // metadata 里存着这份记录的对外字段，列表页拿到就不用再逐条解密；老记录没有就是 null
+        if (id) out.push({ id, metadata: k.metadata || null });
+      }
+      cursor = r.list_complete ? null : r.cursor;
+    } while (cursor);
+    return out;
+  }
+
+  async function getAccount(env, id) {
+    const raw = await kv(env).get(acctKey(id));
+    if (!raw) return null;
+    // 记录与所在的 KV key 绑定（AAD）：换个键名解不开，防止密文在账号之间被挪用
+    return openRecord(env, raw, acctKey(id));
+  }
+
+  /** 对外字段：只放页面要展示的；令牌 / 私钥这类能直接冒用身份的字段一律不出去 */
+  function publicAccount(a, now, today) {
+    return {
+      id: a.id,
+      label: a.label,
+      lastState: a.lastState,
+      lastMsg: a.lastMsg,
+      lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
+      lastOkDate: a.lastOkDate ?? null,
+      totalSigned: a.totalSigned ?? 0,
+      cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
+      failStreak: Number(a.failStreak) || 0,
+      today,
+      signedToday: a.lastOkDate === today,
+      ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
+      ...(fields ? fields(a, now, today) : {}),
+    };
+  }
+
+  async function putAccount(env, acct) {
+    const key = acctKey(acct.id);
+    const text = await sealRecord(env, acct, key);
+    // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，按 UTF-8 字节数判断，
+    // 超了先截短说明文字，还超就直接留空（宁可少显示一行，也不能写失败）
+    let meta = publicAccount(acct, Date.now(), bjDay());
+    const size = () => _enc.encode(JSON.stringify(meta)).length;
+    if (size() > 1000) meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
+    if (size() > 1000) meta = { ...meta, lastMsg: '' };
+    await kv(env).put(key, text, { metadata: meta });
+  }
+
+  /**
+   * 每日统计埋点：只记结果不记令牌，一条 stat:YYYY-MM 里按天按账号存
+   *   [状态, 当日到账, 余额, 备注]
+   * 一个月一条键，读统计最多翻 3~4 个键，不会把 KV 读配额打满。
+   */
+  async function recordStats(env, results, day = bjDay()) {
+    const rows = (results || []).filter((r) => r && r.id);
+    if (!rows.length) return;
+    const key = 'stat:' + day.slice(0, 7);
+    // 整月数据是「读整块 → 合并 → 写回」，多轮并发会互相覆盖，用 KV 锁串行化
+    const apply = async () => {
+      let box = {};
+      const raw = await kv(env).get(key);
+      if (raw) box = JSON.parse(raw) || {};
+      const bucket = box[day] || (box[day] = {});
+      for (const r of rows) {
+        const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
+        // 余额缺失（例如这一轮只是「已签跳过」）别当 0 记：Number(null) 会变成 0
+        const bal = r.credits == null ? NaN : Number(r.credits);
+        const label = String(r.label || '').slice(0, 40);
+        const prev = bucket[r.id];
+        const prevPt = prev ? Number(prev[1]) || 0 : 0;
+        const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
+        const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
+        // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
+        // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
+        bucket[r.id] = [
+          String(r.state || ''),
+          Math.max(prevPt, pt),
+          balNow == null ? prevBal : balNow,
+          label || (prev ? prev[3] || '' : ''),
+        ];
+      }
+      await kv(env).put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
+    };
+    try {
+      let locked = await withKvLock(kv(env), key, apply, 15000);
+      if (locked.busy) {
+        // 另一轮签到正在写同一条统计：稍等再抢一次
+        await new Promise((r) => setTimeout(r, 500));
+        locked = await withKvLock(kv(env), key, apply, 15000);
+      }
+      // 两轮都没抢到锁就放弃本次统计：统计是旁路，绝不能因此报错或拖慢签到
+      if (locked.busy) return;
+    } catch {
+      /* 统计是旁路，坏了不影响签到 */
+    }
+  }
+
+  /** 连续失败计数：失败 +1，成功清零，限流/待确认等中间状态不变；用来提醒"反复失败需要人工处理" */
+  async function trackFailStreak(env, acct, state, forcePersist = false) {
+    const was = Number(acct.failStreak) || 0;
+    const next = FAIL_STATES.has(state) ? was + 1 : OK_STATES.has(state) ? 0 : was;
+    acct.failStreak = next;
+    if (forcePersist || next !== was) await putAccount(env, acct);
+  }
+
+  /**
+   * 单账号自请求：Cloudflare 的子请求数按单次调用算，账号一多就会触顶。
+   * 每个账号发一次真正的 HTTP 自请求回本 Worker 的 /api/run-one，
+   * 就各自拿到独立的子请求配额；本次调用里每个账号只占 1 个子请求。
+   */
+  async function selfRunOne(origin, adminToken, id, force) {
+    if (!adminToken) throw new Error('未配置 INTERNAL_SECRET，改用本地执行');
+    // 自请求这一跳也要有上限，否则一个账号卡住会把整批拖到超时
+    const res = await fetchWithTimeout(
+      origin + selfPrefix + '/api/run-one',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
+        body: JSON.stringify({ id, force, stats: false }),
+      },
+      30000
+    );
+    let data = null;
+    try { data = await res.json(); } catch { console.error('selfRunOne JSON parse error'); }
+    if (!data) throw new Error('自请求失败 HTTP ' + res.status);
+    if (data.error) throw new Error(data.error);
+    return data;
+  }
+
+  /** 批量签到：每个账号一次自请求（独立配额），自请求不通就降级到本次调用里直接跑 */
+  async function handleRun(request, env, force) {
+    const list = await listAccounts(env);
+    const origin = new URL(request.url).origin;
+    const adminToken = internalSecret(env);
+    // 账号之间互不依赖，限并发 4 路：串行太慢，全开又容易打满子请求配额
+    const results = await runPool(list, 4, async (meta) => {
+      try {
+        return await selfRunOne(origin, adminToken, meta.id, force);
+      } catch (e) {
+        // 自请求不通（没有域名 / 子请求被拒 / 口令不匹配）时不能只记一笔 error：
+        // 就地跑一遍，签到结果照样拿到手，别让整批账号一个都不签
+        try {
+          const acct = await getAccount(env, meta.id);
+          if (!acct) throw e;
+          const r = await signin(env, acct, { force });
+          await trackFailStreak(env, acct, r.state);
+          r.failStreak = acct.failStreak || 0;
+          return r;
+        } catch (e2) {
+          return {
+            id: meta.id,
+            label: (meta.metadata && meta.metadata.label) || meta.id,
+            state: 'error',
+            msg: e.message + (e2 && e2.message && e2.message !== e.message ? '；降级也失败：' + e2.message : ''),
+          };
+        }
+      }
+    });
+    await recordStats(env, results);
+    return json({
+      at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
+      accounts: results.length,
+      count: results.length,
+      checked: results.filter((r) => r.state === 'checked').length,
+      already: results.filter((r) => r.state === 'already' || r.state === 'skipped').length,
+      failed: results.filter((r) => FAIL_STATES.has(String(r.state || ''))).length,
+      cooling: results.filter((r) => ['rate', 'cooldown', 'pending'].includes(r.state)).length,
+      results,
+    });
+  }
+
+  /** 单账号签到：控制台每一行的「签到 / 重签」按钮走这里 */
+  async function handleRunOne(request, env) {
+    const body = await readBody(request);
+    const id = String(body.id ?? '').trim();
+    const force = body.force === true || body.force === 1 || body.force === '1';
+    // 批量签到由外层 handleRun 统一记统计，自请求带 stats:false，别把同一次运行记两遍
+    const withStats = body.stats !== false;
+    if (!id) return json({ error: '缺少 id' }, 400);
+
+    let acct;
+    try {
+      acct = await getAccount(env, id);
+    } catch {
+      // 解密失败（记录损坏 / 换了 MASTER_KEY）不该让接口 500，给个能指导用户处理的提示
+      return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
+    }
+    if (!acct) return json({ error: '账号不存在' }, 404);
+
+    let r;
+    try {
+      r = await signin(env, acct, { force });
+      await trackFailStreak(env, acct, r.state);
+    } catch (e) {
+      acct.lastState = 'error';
+      acct.lastMsg = e.message || String(e);
+      acct.lastRun = Date.now();
+      await trackFailStreak(env, acct, 'error', true);
+      r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
+    }
+    r.failStreak = acct.failStreak || 0;
+    if (withStats) await recordStats(env, [r]);
+    return json(r);
+  }
+
+  async function handleList(request, env) {
+    const list = await listAccounts(env);
+    const now = Date.now();
+    const today = bjDay(now);
+
+    // 优先用 KV 里的 metadata：多数情况下整个列表一次解密都不用做。
+    // 只有没带 metadata 的老记录才真读一遍密文，且单条失败只标记出来，不让整个列表 500。
+    const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object');
+    const loaded = new Map();
+    const brokenIds = [];
+    if (need.length) {
+      const settled = await Promise.allSettled(need.map((m) => getAccount(env, m.id)));
+      settled.forEach((s, i) => {
+        if (s.status === 'fulfilled' && s.value) loaded.set(need[i].id, publicAccount(s.value, now, today));
+        else brokenIds.push(need[i].id);
+      });
+    }
+
+    const extra = listHooks && listHooks.extra ? await listHooks.extra(env, { now, today }) : null;
+    const accounts = [];
+    for (const m of list) {
+      const a = m.metadata && typeof m.metadata === 'object' ? m.metadata : loaded.get(m.id);
+      if (!a) {
+        if (!brokenIds.includes(m.id)) brokenIds.push(m.id);
+        continue;
+      }
+      // today / signedToday / ranToday 跨天会过期，按当前时间重新判定
+      const item = {
+        ...a,
+        today,
+        signedToday: a.lastOkDate === today,
+        ranToday: !!a.lastRun && String(a.lastRun).slice(0, 10) === today,
+        cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
+        // 令牌与私钥永不下发
+      };
+      if (listHooks && listHooks.patch) Object.assign(item, listHooks.patch(item, { now, today }, extra));
+      accounts.push(item);
+    }
+    return json({
+      count: accounts.length,
+      today,
+      accounts,
+      ...(extra || {}),
+      broken: brokenIds.length,
+      brokenIds: brokenIds.slice(0, 20),
+    });
+  }
+
+  async function handleRemove(request, env) {
+    const body = await readBody(request);
+    const id = String(body.id ?? '').trim();
+    if (!id) return json({ error: '缺少 id' }, 400);
+    await kv(env).delete(acctKey(id));
+    return json({ ok: true, removed: id });
+  }
+
+  /** 改备注：昵称取不到时就靠这个，改成什么由用户定 */
+  async function handleRename(request, env) {
+    const body = await readBody(request);
+    const id = String(body.id ?? '').trim();
+    const label = String(body.label ?? '').trim().slice(0, 40);
+    if (!id) return json({ error: '缺少 id' }, 400);
+    if (!label) return json({ error: '备注不能为空' }, 400);
+
+    let acct;
+    try {
+      acct = await getAccount(env, id);
+    } catch {
+      return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
+    }
+    if (!acct) return json({ error: '账号不存在' }, 404);
+    acct.label = label;
+    await putAccount(env, acct);
+    return json({ ok: true, id, label });
+  }
+
+  /** 原生 Cron Trigger 没有 request、拿不到自己的域名，域名由外壳缓存在 env.SELF_ORIGIN */
+  async function scheduledRun(env) {
+    const list = await listAccounts(env);
+    const results = [];
+    const origin = env.SELF_ORIGIN || '';
+    const adminToken = internalSecret(env);
+    for (const meta of list) {
+      if (origin) {
+        try {
+          results.push(await selfRunOne(origin, adminToken, meta.id, false));
+        } catch (e) {
+          results.push({ id: meta.id, label: (meta.metadata && meta.metadata.label) || meta.id, state: 'error', msg: e.message });
+        }
+        continue;
+      }
+      // 还没学到域名（刚部署、没人打开过控制台）就退回直接处理
+      const acct = await getAccount(env, meta.id).catch(() => null);
+      if (!acct) continue;
+      let r;
+      try {
+        r = await signin(env, acct, { force: false });
+        await trackFailStreak(env, acct, r.state);
+      } catch (e) {
+        acct.lastState = 'error';
+        acct.lastMsg = e.message || String(e);
+        acct.lastRun = Date.now();
+        await trackFailStreak(env, acct, 'error', true);
+        r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
+      }
+      r.failStreak = acct.failStreak || 0;
+      results.push(r);
+    }
+    await recordStats(env, results);
+    return results;
+  }
+
+  return {
+    acctKey,
+    ACCT_PREFIX,
+    sealRecord,
+    openRecord,
+    listAccounts,
+    getAccount,
+    putAccount,
+    publicAccount,
+    recordStats,
+    trackFailStreak,
+    selfRunOne,
+    handleRun,
+    handleRunOne,
+    handleList,
+    handleRemove,
+    handleRename,
+    scheduledRun,
+  };
+}
+
+/**
+ * 模块入口：统一处理路径归一、/cron 口令、/api/* 管理员鉴权与异常兜底，
+ * 各平台只交一张「方法 + 路径 → 处理函数」的路由表。
+ */
+function makeModuleFetch({ cron, routes }) {
+  return async function fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const method = request.method.toUpperCase();
+    try {
+      if (path === '/cron') {
+        const c = requireCron(request, env);
+        if (!c.ok) return c.res;
+        return cron(request, env);
+      }
+      if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
+      const a = requireAdmin(request, env);
+      if (!a.ok) return a.res;
+      const hit = routes[method + ' ' + path];
+      if (!hit) return json({ error: 'not found' }, 404);
+      return await hit(request, env, url);
+    } catch (e) {
+      return json({ error: e.message || String(e) }, 500);
+    }
+  };
+}
+
+
+/* ================================================================== */
 /* 模块一：Trae —— 设备身份 / 扫码授权 / 签到 */
 /* ================================================================== */
 
@@ -294,8 +692,6 @@ const dec = _dec;
 /* ------------------------------------------------------------------ */
 
 const TRAE_INFO = 'trae-signin/v1/account';
-async function sealRecord(env, obj, aad) { return _sealRecord(env.TRAE_MASTER_KEY, TRAE_INFO, obj, aad); }
-async function openRecord(env, text, aad) { return _openRecord(env.TRAE_MASTER_KEY, TRAE_INFO, text, aad); }
 
 /* ------------------------------------------------------------------ */
 /* ECDSA：P-256 / SHA-256，输出 base64(DER)，低 s 归一化               */
@@ -631,131 +1027,44 @@ async function creditsOf(token, acct) {
 /* KV 读写                                                             */
 /* ------------------------------------------------------------------ */
 
-const acctKey = (id) => `acct:${id}`;
-const ACCT_PREFIX = acctKey('');
+/* ------------------------------------------------------------------ */
+/* 账号存储 / 列表 / 批量执行 / 统计：全部委托共享管道                   */
+/* ------------------------------------------------------------------ */
 
-/* 以 KV.list 为准：索引键在并发写入下会丢账号，账号键本身不会 */
-async function listAccounts(env) {
-  const out = [];
-  let cursor;
-  do {
-    const r = await env.TRAE_KV.list({ prefix: ACCT_PREFIX, cursor });
-    for (const k of r.keys) {
-      const id = String(k.name || '').slice(ACCT_PREFIX.length);
-      // metadata 里存着这份记录的对外字段，列表页拿到就不用再逐条解密；老记录没有就是 null
-      if (id) out.push({ id, metadata: k.metadata || null });
-    }
-    cursor = r.list_complete ? null : r.cursor;
-  } while (cursor);
-  return out;
-}
-
-async function getAccount(env, id) {
-  const raw = await env.TRAE_KV.get(acctKey(id));
-  if (!raw) return null;
-  // 记录与所在的 KV key 绑定（AAD）：换个键名就解不开，防止密文在账号之间被挪用
-  return openRecord(env, raw, acctKey(id));
-}
-
-async function putAccount(env, acct) {
-  const key = acctKey(acct.id);
-  const text = await sealRecord(env, acct, key);
-  // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，超了就把 lastMsg 截短再写
-  let meta = publicAccount(acct, Date.now(), bjDay());
-  if (JSON.stringify(meta).length > 1000) {
-    meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
-  }
-  await env.TRAE_KV.put(key, text, { metadata: meta });
-}
-
-/** 对外字段：只放页面要展示的，令牌/私钥这类能直接冒用身份的字段一律不出去 */
-function publicAccount(a, now, today) {
-  return {
-    id: a.id,
-    label: a.label,
-    lastState: a.lastState,
-    lastMsg: a.lastMsg,
-    lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
-    lastOkDate: a.lastOkDate ?? null,
+const kit = makePlatformKit({
+  kv: (env) => env.TRAE_KV,
+  masterKey: (env) => env.TRAE_MASTER_KEY,
+  info: TRAE_INFO,
+  selfPrefix: '/trae',
+  signin: (env, acct, opts) => signinOne(env, acct, opts),
+  fields: (a) => ({
     lastCredit: a.lastCredit ?? null,
     credits: typeof a.credits === 'number' ? Math.round(a.credits * 100) / 100 : null,
     totalCredit: a.totalCredit ?? 0,
-    totalSigned: a.totalSigned ?? 0,
-    cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
     // 私钥只报"有没有配"这个布尔，内容永不出门
     hasKeys: !!(a.privateKeyPem && a.publicKeyPem),
     hasDevice: !!String(a.deviceId || '').trim(),
-    failStreak: Number(a.failStreak) || 0,
-    today,
-    signedToday: a.lastOkDate === today,
-    ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
-  };
-}
+  }),
+});
+
+const sealRecord = kit.sealRecord;
+const openRecord = kit.openRecord;
+const listAccounts = kit.listAccounts;
+const getAccount = kit.getAccount;
+const putAccount = kit.putAccount;
+const handleList = kit.handleList;
+const handleRemove = kit.handleRemove;
+const handleRename = kit.handleRename;
+const handleRun = kit.handleRun;
+const handleRunOne = kit.handleRunOne;
 
 /* ------------------------------------------------------------------ */
 /* 时间与账号状态辅助                                                   */
 /* ------------------------------------------------------------------ */
 
-const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
-
 /** 9074 限流后按账号冷却，等下轮再补 */
 function cooldownMinutes() {
   return COOLDOWN_MIN;
-}
-
-/* ------------------------------------------------------------------ */
-/* 每日统计埋点                                                        */
-/*                                                                     */
-/* 只记「结果」不记「令牌」：一条 stat:YYYY-MM 里按天、按账号存        */
-/*   [状态, 当日到账, 余额, 备注]                                       */
-/* 一个月一条键，读统计最多只翻 3~4 个键，不会把 KV 读配额打满。       */
-/* 写失败绝不影响签到主流程。                                           */
-/* ------------------------------------------------------------------ */
-
-const STAT_TTL = 300 * 86400;
-
-async function recordStats(env, results, day = bjDay()) {
-  const rows = (results || []).filter((r) => r && r.id);
-  if (!rows.length) return;
-  const key = 'stat:' + day.slice(0, 7);
-  // 并发签到会同时改同一条月统计（读整月 → 合并 → 写回），用 KV 锁串行化，避免互相覆盖丢数据
-  const apply = async () => {
-    let box = {};
-    const raw = await env.TRAE_KV.get(key);
-    if (raw) box = JSON.parse(raw) || {};
-    const bucket = box[day] || (box[day] = {});
-    for (const r of rows) {
-      const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
-      // 余额缺失（例如这一轮只是「已签跳过」）别当 0 记：Number(null) 会变成 0
-      const bal = r.credits == null ? NaN : Number(r.credits);
-      const label = String(r.label || '').slice(0, 40);
-      const prev = bucket[r.id];
-      const prevPt = prev ? Number(prev[1]) || 0 : 0;
-      const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
-      const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
-      // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
-      // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
-      bucket[r.id] = [
-        String(r.state || ''),
-        Math.max(prevPt, pt),
-        balNow == null ? prevBal : balNow,
-        label || (prev ? prev[3] || '' : ''),
-      ];
-    }
-    await env.TRAE_KV.put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
-  };
-  try {
-    let locked = await withKvLock(env.TRAE_KV, key, apply, 15000);
-    if (locked.busy) {
-      // 另一轮签到正在写同一条统计：稍等再抢一次
-      await new Promise((r) => setTimeout(r, 500));
-      locked = await withKvLock(env.TRAE_KV, key, apply, 15000);
-    }
-    // 两轮都没抢到锁就放弃本次统计：统计是旁路，绝不能因此报错或拖慢签到
-    if (locked.busy) return;
-  } catch {
-    /* 统计是旁路，坏了不影响签到 */
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -938,48 +1247,6 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 /* 页面与鉴权辅助                                                       */
 /* ------------------------------------------------------------------ */
 
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'X-Frame-Options': 'DENY',
-    },
-  });
-}
-
-function requireAdmin(request, env) {
-  const given =
-    request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
-  if (!timingSafeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
-  return { ok: true };
-}
-
-function requireCron(request, env) {
-  // 不再回退 ADMIN_TOKEN：Cron 口令必须与管理员密码分离，泄露一个不会连带另一个
-  const secret = String(env.CRON_SECRET || '');
-  const given =
-    request.headers.get('X-Cron-Secret') ||
-    new URL(request.url).searchParams.get('key') ||
-    '';
-  if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET（已不再回退 ADMIN_TOKEN）' }, 500) };
-  if (!timingSafeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
-  return { ok: true };
-}
-
-async function readBody(request) {
-  try {
-    return await request.json();
-  } catch {
-    return {};
-  }
-}
-
 /** 实时查询余额/签到状态：只读，不提交 claim，不影响当天签到判定 */
 async function handleInfo(request, env) {
   const url = new URL(request.url);
@@ -1014,197 +1281,6 @@ async function handleInfo(request, env) {
   }
 }
 
-async function handleRemove(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  if (!id) return json({ error: '缺少 id' }, 400);
-  await env.TRAE_KV.delete(acctKey(id));
-  return json({ ok: true, removed: id });
-}
-
-/** 改备注：昵称取不到时就靠这个，改成什么由用户定 */
-async function handleRename(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  const label = String(body.label ?? '').trim().slice(0, 40);
-  if (!id) return json({ error: '缺少 id' }, 400);
-  if (!label) return json({ error: '备注不能为空' }, 400);
-
-  let acct;
-  try {
-    acct = await getAccount(env, id);
-  } catch {
-    // 解密失败（记录损坏 / 换了 MASTER_KEY）不该让接口 500，给个能指导用户处理的提示
-    return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
-  }
-  if (!acct) return json({ error: '账号不存在' }, 404);
-  acct.label = label;
-  await putAccount(env, acct);
-
-  return json({ ok: true, id, label });
-}
-
-async function handleList(request, env) {
-  const list = await listAccounts(env);
-  const now = Date.now();
-  const today = bjDay(now);
-
-  // 优先用 KV 里的 metadata：多数情况下整个列表一次解密都不用做。
-  // 只有没带 metadata 的老记录才真读一遍密文，且单条失败只标记出来，不让整个列表 500。
-  const need = list.filter((m) => !m.metadata);
-  const loaded = new Map();
-  const brokenIds = [];
-  if (need.length) {
-    const settled = await Promise.allSettled(need.map((m) => getAccount(env, m.id)));
-    settled.forEach((s, i) => {
-      if (s.status === 'fulfilled' && s.value) loaded.set(need[i].id, publicAccount(s.value, now, today));
-      else brokenIds.push(need[i].id);
-    });
-  }
-
-  const accounts = [];
-  for (const m of list) {
-    const a = m.metadata || loaded.get(m.id);
-    if (!a) {
-      if (!brokenIds.includes(m.id)) brokenIds.push(m.id);
-      continue;
-    }
-    // today / signedToday / ranToday 跨天会过期，按当前时间重新判定
-    accounts.push({
-      ...a,
-      today,
-      signedToday: a.lastOkDate === today,
-      ranToday: !!a.lastRun && String(a.lastRun).slice(0, 10) === today,
-      cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
-      // 令牌与私钥永不下发
-    });
-  }
-  return json({
-    count: accounts.length,
-    today,
-    accounts,
-    broken: brokenIds.length,
-    brokenIds: brokenIds.slice(0, 20),
-  });
-}
-
-const FAIL_STATES_TRAE = new Set(['error', 'token_dead']);
-const OK_STATES_TRAE = new Set(['checked', 'already']);
-
-/** 连续失败计数：失败 +1，成功清零，限流/待确认等中间状态不变；用来提醒"反复失败需要人工处理" */
-async function trackFailStreak(env, acct, state, forcePersist = false) {
-  const was = Number(acct.failStreak) || 0;
-  const next = FAIL_STATES_TRAE.has(state) ? was + 1 : OK_STATES_TRAE.has(state) ? 0 : was;
-  acct.failStreak = next;
-  if (forcePersist || next !== was) await putAccount(env, acct);
-}
-
-const SELF_PREFIX_TRAE = '/trae';
-
-/**
- * Cloudflare 的"子请求数"是按单次 Worker 调用算的（免费版 50、付费版 1000）。账号一多，
- * 在同一次调用里挨个直接打 Trae 接口（含令牌刷新时最多 3 组组合 x 重试）很容易超限，
- * 报 "Too many subrequests by single Worker invocation"——这正是"手动重签单个账号没问题，
- * 批量签到账号一多就失败"的根本原因：手动重签走的是全新一次调用，配额是满的；批量签到
- * 把所有账号的请求都算进同一次调用，账号数一多就把配额用完了。
- * 这里改成逐账号发一次真正的 HTTP 自请求回本 Worker 的 /api/run-one，每个账号都在一次
- * 全新的调用里跑、拿到自己独立的子请求配额；本次调用自己每个账号只占 1 个子请求。
- */
-async function selfRunOne(origin, adminToken, id, force) {
-  if (!adminToken) throw new Error('未配置 INTERNAL_SECRET，改用本地执行');
-  // 自请求这一跳也要有上限，否则一个账号卡住会把整批拖到超时
-  const res = await fetchWithTimeout(
-    origin + SELF_PREFIX_TRAE + '/api/run-one',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-      body: JSON.stringify({ id, force, stats: false }),
-    },
-    30000
-  );
-  let data = null;
-  try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error'); }
-  if (!data) throw new Error('自请求失败 HTTP ' + res.status);
-  if (data.error) throw new Error(data.error);
-  return data;
-}
-
-async function handleRun(request, env, force) {
-  const list = await listAccounts(env);
-  const origin = new URL(request.url).origin;
-  const adminToken = internalSecret(env);
-  // 账号之间互不依赖，限并发 4 路跑：串行太慢，全开又容易打满子请求配额
-  const results = await runPool(list, 4, async (meta) => {
-    try {
-      return await selfRunOne(origin, adminToken, meta.id, force);
-    } catch (e) {
-      // 自请求不通（没有域名 / 子请求被拒 / 鉴权不匹配）时降级为本次调用里直接跑：
-      // 宁可多花一个子请求，也不要整批账号一个都不签。
-      try {
-        const acct = await getAccount(env, meta.id);
-        if (!acct) throw e;
-        const r = await signinOne(env, acct, { force });
-        await trackFailStreak(env, acct, r.state);
-        r.failStreak = acct.failStreak || 0;
-        return r;
-      } catch (e2) {
-        return {
-          id: meta.id,
-          label: meta.label || meta.id,
-          state: 'error',
-          msg: e.message + (e2 && e2.message && e2.message !== e.message ? '；降级也失败：' + e2.message : ''),
-        };
-      }
-    }
-  });
-  await recordStats(env, results);
-  return json({
-    at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
-    accounts: results.length,
-    checked: results.filter((r) => r.state === 'checked').length,
-    already: results.filter((r) => ['already', 'skipped'].includes(r.state)).length,
-    failed: results.filter((r) => ['error', 'token_dead'].includes(r.state)).length,
-    cooling: results.filter((r) => ['rate', 'cooldown', 'pending'].includes(r.state)).length,
-    results,
-  });
-}
-
-/**
- * 单账号签到：控制台每一行的「签到 / 重签」按钮走这里。
- * force=false 时已签、冷却中都会直接跳过；force=true 忽略本地记录再提交一次。
- */
-async function handleRunOne(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  const force = body.force === true || body.force === 1 || body.force === '1';
-  // 自请求驱动的批量签到由 handleRun 统一记统计，避免同一天被记两遍
-  const withStats = body.stats !== false;
-  if (!id) return json({ error: '缺少 id' }, 400);
-
-  let acct;
-  try {
-    acct = await getAccount(env, id);
-  } catch {
-    // 解密失败（记录损坏 / 换了 MASTER_KEY）不该让接口 500，给个能指导用户处理的提示
-    return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
-  }
-  if (!acct) return json({ error: '账号不存在' }, 404);
-
-  let r;
-  try {
-    r = await signinOne(env, acct, { force });
-    await trackFailStreak(env, acct, r.state);
-  } catch (e) {
-    acct.lastState = 'error';
-    acct.lastMsg = e.message || String(e);
-    acct.lastRun = Date.now();
-    await trackFailStreak(env, acct, 'error', true);
-    r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
-  }
-  r.failStreak = acct.failStreak || 0;
-  if (withStats) await recordStats(env, [r]);
-  return json(r);
-}
 
 /* ------------------------------------------------------------------ */
 /* 扫码登录（网页授权 → 换令牌）                                        */
@@ -1727,83 +1803,24 @@ async function handleLoginClaim(request, env) {
 /* ------------------------------------------------------------------ */
 
 const __mod = {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
-    const method = request.method.toUpperCase();
-
-    try {
-      // 定时任务入口：口令走 header/query，不需要登录密码
-      if (path === '/cron') {
-        const c = requireCron(request, env);
-        if (!c.ok) return c.res;
-        return handleRun(request, env, false);
-      }
-
-      if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
-
-      const a = requireAdmin(request, env);
-      if (!a.ok) return a.res;
-
-      if (path === '/api/login/start' && method === 'POST') return handleLoginStart(request, env);
-      if (path === '/api/login/poll' && method === 'GET') return handleLoginPoll(request, env);
-      if (path === '/api/login/claim' && method === 'POST') return handleLoginClaim(request, env);
-
-      if (path === '/api/list' && method === 'GET') return handleList(request, env);
-      if (path === '/api/accounts/remove' && method === 'POST') return handleRemove(request, env);
-      if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
-      if (path === '/api/info' && method === 'GET') return handleInfo(request, env);
-      if (path === '/api/run' && method === 'POST') {
-        const force = url.searchParams.get('force') === '1';
-        return handleRun(request, env, force);
-      }
-      if (path === '/api/run-one' && method === 'POST') return handleRunOne(request, env);
-
-      return json({ error: 'not found' }, 404);
-    } catch (e) {
-      return json({ error: e.message || String(e) }, 500);
-    }
-  },
+  fetch: makeModuleFetch({
+    cron: (request, env) => handleRun(request, env, false),
+    routes: {
+      'POST /api/login/start': handleLoginStart,
+      'GET /api/login/poll': handleLoginPoll,
+      'POST /api/login/claim': handleLoginClaim,
+      'GET /api/list': handleList,
+      'POST /api/accounts/remove': handleRemove,
+      'POST /api/rename': handleRename,
+      'GET /api/info': handleInfo,
+      'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
+      'POST /api/run-one': handleRunOne,
+    },
+  }),
 
   /** Cloudflare Cron Trigger 到点自动跑 */
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      (async () => {
-        const list = await listAccounts(env);
-        const results = [];
-        // 原生 Cloudflare Cron Trigger 没有 request，拿不到自己的域名；外壳在收到任意 HTTP
-        // 请求时会把 origin 顺手缓存进 KV（见 __self_origin__），这里读出来才能用自请求分流。
-        // 还没学到域名时（通常是刚部署、还没人打开过控制台）就退回老的直接处理方式。
-        const origin = env.SELF_ORIGIN || '';
-        const adminToken = internalSecret(env);
-        for (const meta of list) {
-          if (origin) {
-            try {
-              results.push(await selfRunOne(origin, adminToken, meta.id, false));
-            } catch (e) {
-              results.push({ id: meta.id, label: meta.label || meta.id, state: 'error', msg: e.message });
-            }
-            continue;
-          }
-          const acct = await getAccount(env, meta.id);
-          if (!acct) continue;
-          let r;
-          try {
-            r = await signinOne(env, acct, { force: false });
-            await trackFailStreak(env, acct, r.state);
-          } catch (e) {
-            acct.lastState = 'error';
-            acct.lastMsg = e.message || String(e);
-            acct.lastRun = Date.now();
-            await trackFailStreak(env, acct, 'error', true);
-            r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
-          }
-          r.failStreak = acct.failStreak || 0;
-          results.push(r);
-        }
-        await recordStats(env, results);
-      })()
-    );
+    ctx.waitUntil(kit.scheduledRun(env));
   },
 };
 
@@ -1840,7 +1857,6 @@ const regionOf = (key) => REGIONS[key] || REGIONS.cn;
 /* 编码工具（复用共享）                                                  */
 /* ------------------------------------------------------------------ */
 
-const enc = _enc;
 const dec = _dec;
 
 /* ------------------------------------------------------------------ */
@@ -1848,122 +1864,31 @@ const dec = _dec;
 /* ------------------------------------------------------------------ */
 
 const WB_INFO = 'wb-signin/v1/account';
-async function sealRecord(env, obj, aad) { return _sealRecord(env.WB_MASTER_KEY, WB_INFO, obj, aad); }
-async function openRecord(env, text, aad) { return _openRecord(env.WB_MASTER_KEY, WB_INFO, text, aad); }
 
 /* ------------------------------------------------------------------ */
-/* KV 读写                                                             */
+/* 账号存储 / 列表 / 批量执行 / 统计：全部委托共享管道                   */
 /* ------------------------------------------------------------------ */
 
-const acctKey = (id) => `acct:${id}`;
-// 账号清单直接以 KV 为准：以前靠 index:accounts 这个"索引键"维护，
-// 并发写（网页 + 定时 + 自请求）会互相覆盖，删掉的账号还会在列表里阴魂不散。
-const ACCT_PREFIX = acctKey('');
+const kit = makePlatformKit({
+  kv: (env) => env.WB_KV,
+  masterKey: (env) => env.WB_MASTER_KEY,
+  info: WB_INFO,
+  selfPrefix: '/wb',
+  signin: (env, acct, opts) => signinOne(env, acct, opts),
+  fields: (a) => {
+    const reg = regionOf(a.region);
+    return { region: reg.key, regionName: reg.name, streak: a.streak ?? null, total: a.total ?? null };
+  },
+});
 
-async function listAccounts(env) {
-  const out = [];
-  let cursor;
-  do {
-    const r = await env.WB_KV.list({ prefix: ACCT_PREFIX, cursor });
-    for (const k of r.keys) {
-      const id = String(k.name || '').slice(ACCT_PREFIX.length);
-      // metadata 里存着这份记录的对外字段，列表页拿到就不用再逐条解密；老记录没有就是 null
-      if (id) out.push({ id, metadata: k.metadata || null });
-    }
-    cursor = r.list_complete ? null : r.cursor;
-  } while (cursor);
-  return out;
-}
-
-async function getAccount(env, id) {
-  const raw = await env.WB_KV.get(acctKey(id));
-  if (!raw) return null;
-  // 记录与所在的 KV key 绑定（AAD），换个键名解不开，防止密文在账号之间被挪用
-  return openRecord(env, raw, acctKey(id));
-}
-
-async function putAccount(env, acct) {
-  const key = acctKey(acct.id);
-  const text = await sealRecord(env, acct, key);
-  // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，按 UTF-8 字节数判断，超了就把 lastMsg 截短再写
-  let meta = publicAccount(acct, Date.now(), bjDay());
-  if (enc.encode(JSON.stringify(meta)).length > 1000) {
-    meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
-  }
-  await env.WB_KV.put(key, text, { metadata: meta });
-}
-
-/** 对外字段：只放页面要展示的，令牌/uid 这类能直接冒用身份的字段一律不出去 */
-function publicAccount(a, now, today) {
-  const reg = regionOf(a.region);
-  return {
-    id: a.id,
-    label: a.label,
-    region: reg.key,
-    regionName: reg.name,
-    lastState: a.lastState,
-    lastMsg: a.lastMsg,
-    lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
-    lastOkDate: a.lastOkDate ?? null,
-    streak: a.streak ?? null,
-    total: a.total ?? null,
-    totalSigned: a.totalSigned ?? 0,
-    failStreak: Number(a.failStreak) || 0,
-    today,
-    signedToday: a.lastOkDate === today,
-    ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
-  };
-}
-
-/* ------------------------------------------------------------------ */
-/* 每日统计埋点（与 Trae 同构，只是 KV 前缀不同）                        */
-/* ------------------------------------------------------------------ */
-
-const STAT_TTL = 300 * 86400;
-const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
-
-async function recordStats(env, results, day = bjDay()) {
-  const rows = (results || []).filter((r) => r && r.id);
-  if (!rows.length) return;
-  const key = 'stat:' + day.slice(0, 7);
-  // 整月数据是「读整块 → 合并 → 写回」，多轮并发会互相覆盖，用 KV 锁串起来跑
-  const applyOnce = () => withKvLock(env.WB_KV, key, async () => {
-    let box = {};
-    const raw = await env.WB_KV.get(key);
-    if (raw) box = JSON.parse(raw) || {};
-    const bucket = box[day] || (box[day] = {});
-    for (const r of rows) {
-      const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
-      // 余额缺失（例如这一轮只是「已签跳过」）别当 0 记，留空由历史值兜底
-      const bal = r.credits == null ? NaN : Number(r.credits);
-      const label = String(r.label || '').slice(0, 40);
-      const prev = bucket[r.id];
-      const prevPt = prev ? Number(prev[1]) || 0 : 0;
-      const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
-      const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
-      // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
-      // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
-      bucket[r.id] = [
-        String(r.state || ''),
-        Math.max(prevPt, pt),
-        balNow == null ? prevBal : balNow,
-        label || (prev ? prev[3] || '' : ''),
-      ];
-    }
-    await env.WB_KV.put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
-  }, 15000);
-  try {
-    let r = await applyOnce();
-    if (r && r.busy) {
-      await new Promise((res) => setTimeout(res, 500));
-      r = await applyOnce();
-      // 还拿不到锁就放弃这一轮统计：统计是旁路，不能拖慢签到
-      if (r && r.busy) return;
-    }
-  } catch {
-    /* 统计是旁路，坏了不影响签到 */
-  }
-}
+const listAccounts = kit.listAccounts;
+const getAccount = kit.getAccount;
+const putAccount = kit.putAccount;
+const handleList = kit.handleList;
+const handleRemove = kit.handleRemove;
+const handleRename = kit.handleRename;
+const handleRun = kit.handleRun;
+const handleRunOne = kit.handleRunOne;
 
 /* ------------------------------------------------------------------ */
 /* 与 WorkBuddy 服务端交互                                              */
@@ -2322,49 +2247,6 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 /* 页面与鉴权辅助                                                       */
 /* ------------------------------------------------------------------ */
 
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'X-Frame-Options': 'DENY',
-    },
-  });
-}
-
-function requireAdmin(request, env) {
-  const given =
-    request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
-  if (!timingSafeEqual(given, env.ADMIN_TOKEN)) {
-    return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
-  }
-  return { ok: true };
-}
-
-function requireCron(request, env) {
-  // 定时任务口令只认独立的 CRON_SECRET，不再回退管理员密码（泄漏面太大）
-  const secret = String(env.CRON_SECRET || '');
-  const given =
-    request.headers.get('X-Cron-Secret') ||
-    new URL(request.url).searchParams.get('key') ||
-    '';
-  if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET' }, 500) };
-  if (!timingSafeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
-  return { ok: true };
-}
-
-async function readBody(request) {
-  try {
-    return await request.json();
-  } catch {
-    return {};
-  }
-}
 
 /* ------------------------------------------------------------------ */
 /* 路由                                                                */
@@ -2416,40 +2298,6 @@ async function handleLoginPoll(request, env) {
   return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key });
 }
 
-async function handleList(request, env) {
-  const list = await listAccounts(env);
-  const now = Date.now();
-  const today = bjDay(now);
-
-  // 优先用 KV 里的 metadata：多数情况下整个列表一次解密都不用做。
-  // 只有没带 metadata 的老记录才真读一遍，且单条失败只标记出来，不让整个列表 500。
-  const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object');
-  const loaded = await Promise.allSettled(need.map((m) => getAccount(env, m.id)));
-  const byId = new Map();
-  const brokenIds = [];
-  loaded.forEach((r, i) => {
-    if (r.status === 'fulfilled' && r.value) byId.set(need[i].id, publicAccount(r.value, now, today));
-    else brokenIds.push(need[i].id);
-  });
-
-  const out = [];
-  for (const meta of list) {
-    const a = meta.metadata && typeof meta.metadata === 'object' ? meta.metadata : byId.get(meta.id);
-    if (!a) {
-      if (!brokenIds.includes(meta.id)) brokenIds.push(meta.id);
-      continue;
-    }
-    // today/signedToday/ranToday 跨天会过期，按当前时间重新判定
-    out.push({
-      ...a,
-      today,
-      signedToday: a.lastOkDate === today,
-      ranToday: !!a.lastRun && String(a.lastRun).slice(0, 10) === today,
-      // 永远不返回令牌，连指纹都不给
-    });
-  }
-  return json({ count: out.length, today, accounts: out, broken: brokenIds.length, brokenIds });
-}
 
 /** 实时查询余额/签到状态：只读，不提交 daily-checkin，不影响当天签到判定 */
 async function handleInfo(request, env) {
@@ -2494,227 +2342,29 @@ async function handleInfo(request, env) {
   }
 }
 
-async function handleRemove(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  if (!id) return json({ error: '缺少 id' }, 400);
-  await env.WB_KV.delete(acctKey(id));
-  return json({ ok: true, removed: id });
-}
-
-/** 改备注：登录时取不到昵称的账号，允许手动命名 */
-async function handleRename(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  const label = String(body.label ?? '').trim().slice(0, 40);
-  if (!id) return json({ error: '缺少 id' }, 400);
-  if (!label) return json({ error: '备注不能为空' }, 400);
-
-  // 记录损坏（解密失败）时不要 500，明确提示删除重加
-  let acct;
-  try {
-    acct = await getAccount(env, id);
-  } catch {
-    return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
-  }
-  if (!acct) return json({ error: '账号不存在' }, 404);
-  acct.label = label;
-  await putAccount(env, acct);
-  return json({ ok: true, id, label });
-}
-
-const FAIL_STATES_WB = new Set(['error', 'token_dead']);
-const OK_STATES_WB = new Set(['checked', 'already']);
-
-/** 连续失败计数：失败 +1，成功清零，其它中间状态不变；用来提醒"反复失败需要人工处理" */
-async function trackFailStreak(env, acct, state, forcePersist = false) {
-  const was = Number(acct.failStreak) || 0;
-  const next = FAIL_STATES_WB.has(state) ? was + 1 : OK_STATES_WB.has(state) ? 0 : was;
-  acct.failStreak = next;
-  if (forcePersist || next !== was) await putAccount(env, acct);
-}
-
-const SELF_PREFIX_WB = '/wb';
-
-/**
- * Cloudflare 的"子请求数"按单次 Worker 调用算（免费版 50、付费版 1000）。账号一多，
- * 同一次调用里挨个直接打 WorkBuddy 接口很容易超限，报 "Too many subrequests by single
- * Worker invocation"——这正是"手动重签单个账号没问题，批量签到账号一多就失败"的根本原因。
- * 改成逐账号发一次真正的 HTTP 自请求回本 Worker 的 /api/run-one，每个账号在一次全新的
- * 调用里跑，拿到自己独立的子请求配额；本次调用自己每个账号只占 1 个子请求。
- */
-async function selfRunOne(origin, adminToken, id, force) {
-  if (!adminToken) throw new Error('未配置 INTERNAL_SECRET，改用本地执行');
-  // 自请求这一跳也要有上限，否则一个账号卡住会把整批拖到超时
-  const res = await fetchWithTimeout(
-    origin + SELF_PREFIX_WB + '/api/run-one',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-      body: JSON.stringify({ id, force, stats: false }),
-    },
-    30000
-  );
-  let data = null;
-  try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error'); }
-  if (!data) throw new Error('自请求失败 HTTP ' + res.status);
-  if (data.error) throw new Error(data.error);
-  return data;
-}
-
-async function handleRun(request, env, force) {
-  const list = await listAccounts(env);
-  const origin = new URL(request.url).origin;
-  const adminToken = internalSecret(env);
-  // 账号之间互不依赖，限并发 4 路跑：串行太慢，全开又容易打满子请求配额
-  const results = await runPool(list, 4, async (meta) => {
-    try {
-      return await selfRunOne(origin, adminToken, meta.id, force);
-    } catch (e) {
-      // 自请求走不通（比如子请求配额耗尽）就降级成本进程直接跑，别让整批都报错
-      try {
-        const acct = await getAccount(env, meta.id);
-        if (!acct) throw e;
-        const r = await signinOne(env, acct, { force });
-        await trackFailStreak(env, acct, r.state);
-        r.failStreak = acct.failStreak || 0;
-        return r;
-      } catch (e2) {
-        return {
-          id: meta.id,
-          label: meta.label || meta.id,
-          state: 'error',
-          msg: e.message + (e2 && e2.message && e2.message !== e.message ? '；降级也失败：' + e2.message : ''),
-        };
-      }
-    }
-  });
-  const summary = {
-    at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
-    accounts: results.length,
-    checked: results.filter((r) => r.state === 'checked').length,
-    already: results.filter((r) => r.state === 'already' || r.state === 'skipped').length,
-    failed: results.filter((r) => r.state === 'error' || r.state === 'token_dead').length,
-    results,
-  };
-  await recordStats(env, results);
-  return json(summary);
-}
-
-/** 单账号签到：控制台每一行的「签到 / 重签」按钮走这里 */
-async function handleRunOne(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  const force = body.force === true || body.force === 1 || body.force === '1';
-  // 批量签到靠自请求分流时由外层统一记统计，这里就别重复记一遍
-  const withStats = body.stats !== false;
-  if (!id) return json({ error: '缺少 id' }, 400);
-
-  // 记录损坏（解密失败）时不要 500，明确提示删除重加
-  let acct;
-  try {
-    acct = await getAccount(env, id);
-  } catch {
-    return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
-  }
-  if (!acct) return json({ error: '账号不存在' }, 404);
-
-  let r;
-  try {
-    r = await signinOne(env, acct, { force });
-    await trackFailStreak(env, acct, r.state);
-  } catch (e) {
-    acct.lastState = 'error';
-    acct.lastMsg = e.message || String(e);
-    acct.lastRun = Date.now();
-    await trackFailStreak(env, acct, 'error', true);
-    r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
-  }
-  r.failStreak = acct.failStreak || 0;
-  if (withStats) await recordStats(env, [r]);
-  return json(r);
-}
 
 /* ------------------------------------------------------------------ */
 /* 入口                                                                */
 /* ------------------------------------------------------------------ */
 
 const __mod = {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
-    const method = request.method.toUpperCase();
-
-    try {
-      // 定时任务入口：口令走 header/query，不需要登录密码
-      if (path === '/cron') {
-        const c = requireCron(request, env);
-        if (!c.ok) return c.res;
-        return handleRun(request, env, false);
-      }
-
-      if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
-
-      const a = requireAdmin(request, env);
-      if (!a.ok) return a.res;
-
-      if (path === '/api/list' && method === 'GET') return handleList(request, env);
-      if (path === '/api/login/start' && method === 'POST') return handleLoginStart(request, env);
-      if (path === '/api/login/poll' && method === 'GET') return handleLoginPoll(request, env);
-      if (path === '/api/remove' && method === 'POST') return handleRemove(request, env);
-      if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
-      if (path === '/api/info' && method === 'GET') return handleInfo(request, env);
-      if (path === '/api/run' && method === 'POST') {
-        const force = url.searchParams.get('force') === '1';
-        return handleRun(request, env, force);
-      }
-      if (path === '/api/run-one' && method === 'POST') return handleRunOne(request, env);
-
-      return json({ error: 'not found' }, 404);
-    } catch (e) {
-      return json({ error: e.message || String(e) }, 500);
-    }
-  },
+  fetch: makeModuleFetch({
+    cron: (request, env) => handleRun(request, env, false),
+    routes: {
+      'GET /api/list': handleList,
+      'POST /api/login/start': handleLoginStart,
+      'GET /api/login/poll': handleLoginPoll,
+      'POST /api/remove': handleRemove,
+      'POST /api/rename': handleRename,
+      'GET /api/info': handleInfo,
+      'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
+      'POST /api/run-one': handleRunOne,
+    },
+  }),
 
   /** Cloudflare Cron Trigger 到点自动跑 */
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      (async () => {
-        const list = await listAccounts(env);
-        const results = [];
-        // 原生 Cloudflare Cron Trigger 没有 request，拿不到自己的域名；外壳在收到任意 HTTP
-        // 请求时会把 origin 顺手缓存进 KV（见 __self_origin__），这里读出来才能用自请求分流。
-        // 还没学到域名时（通常是刚部署、还没人打开过控制台）就退回老的直接处理方式。
-        const origin = env.SELF_ORIGIN || '';
-        const adminToken = internalSecret(env);
-        for (const meta of list) {
-          if (origin) {
-            try {
-              results.push(await selfRunOne(origin, adminToken, meta.id, false));
-            } catch (e) {
-              results.push({ id: meta.id, label: meta.label || meta.id, state: 'error', msg: e.message });
-            }
-            continue;
-          }
-          const acct = await getAccount(env, meta.id);
-          if (!acct) continue;
-          let r;
-          try {
-            r = await signinOne(env, acct, { force: false });
-            await trackFailStreak(env, acct, r.state);
-          } catch (e) {
-            acct.lastState = 'error';
-            acct.lastMsg = e.message || String(e);
-            acct.lastRun = Date.now();
-            await trackFailStreak(env, acct, 'error', true);
-            r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
-          }
-          r.failStreak = acct.failStreak || 0;
-          results.push(r);
-        }
-        await recordStats(env, results);
-      })()
-    );
+    ctx.waitUntil(kit.scheduledRun(env));
   },
 };
 
@@ -2791,127 +2441,64 @@ function jwtClaims(tok) {
 /* ------------------------------------------------------------------ */
 
 const QODER_INFO = 'qoder-signin/v1/account';
-async function sealRecord(env, obj, aad) { return _sealRecord(env.QODER_MASTER_KEY, QODER_INFO, obj, aad); }
-async function openRecord(env, text, aad) { return _openRecord(env.QODER_MASTER_KEY, QODER_INFO, text, aad); }
 
 /* ------------------------------------------------------------------ */
-/* KV 读写                                                             */
+/* 账号存储 / 列表 / 批量执行 / 统计：全部委托共享管道                   */
 /* ------------------------------------------------------------------ */
 
-const acctKey = (id) => `acct:${id}`;
-const ACCT_PREFIX = acctKey('');
+const kit = makePlatformKit({
+  kv: (env) => env.QODER_KV,
+  masterKey: (env) => env.QODER_MASTER_KEY,
+  info: QODER_INFO,
+  selfPrefix: '/qoder',
+  signin: (env, acct, opts) => signinOne(env, acct, opts),
+  fields: (a) => {
+    const reg = regionOf(a.region);
+    // 账号自带的设备身份只报「有没有配」，不回传 token / type 的值
+    const own = !!(a?.machine && String(a.machine.token || '').trim() && String(a.machine.type || '').trim());
+    return {
+      region: reg.key,
+      regionName: reg.name,
+      machine: { own },
+      lastCredit: a.lastCredit ?? null,
+      totalCredit: a.totalCredit ?? 0,
+    };
+  },
+  listHooks: {
+    // 设备身份是地区级的：列表头要显示两个地区各自配没配
+    extra: async (env) => ({
+      machine: { cn: await machineStatus(env, REGIONS.cn), intl: await machineStatus(env, REGIONS.intl) },
+      envKeys: env.QODER_ENV_KEYS || [],
+    }),
+    patch: (a, ctx, extra) => {
+      const rg = regionOf(a.region).key;
+      return {
+        machine: machineView(!!(a.machine && a.machine.own), extra.machine[rg]),
+        // 记录里的 ranToday 是写入时的快照，跨天要按当前日期重算
+        ranToday: a.today === ctx.today && !!a.ranToday,
+      };
+    },
+  },
+});
+
+const sealRecord = kit.sealRecord;
+const openRecord = kit.openRecord;
+const listAccounts = kit.listAccounts;
+const getAccount = kit.getAccount;
+const putAccount = kit.putAccount;
+const handleList = kit.handleList;
+const handleRemove = kit.handleRemove;
+const handleRename = kit.handleRename;
+const handleRun = kit.handleRun;
+const handleRunOne = kit.handleRunOne;
+
+/* ------------------------------------------------------------------ */
+/* 登录会话与设备身份用的键                                             */
+/* ------------------------------------------------------------------ */
+
 const loginKey = (nonce) => `login:${nonce}`;
 const machineKey = (regionKey) => `machine:${regionKey}`;
 
-// 账号清单以 KV 实际存在的键为准：索引是一次多余的写入，并发添加/删除时还会互相覆盖，
-// 导致「记录存在但索引里没有」的账号永远跑不到。
-async function listAccounts(env) {
-  const out = [];
-  let cursor;
-  do {
-    const r = await env.QODER_KV.list({ prefix: ACCT_PREFIX, cursor });
-    for (const k of r.keys) {
-      const id = String(k.name || '').slice(ACCT_PREFIX.length);
-      // metadata 里存着这份记录的对外字段，列表页拿到就不用再逐条解密；老记录没有就是 null
-      if (id) out.push({ id, metadata: k.metadata || null });
-    }
-    cursor = r.list_complete ? null : r.cursor;
-  } while (cursor);
-  return out;
-}
-
-async function getAccount(env, id) {
-  const raw = await env.QODER_KV.get(acctKey(id));
-  if (!raw) return null;
-  // 记录与所在的 KV key 绑定（AAD）：换个键名解不开，防止密文在账号之间被挪用
-  return openRecord(env, raw, acctKey(id));
-}
-
-async function putAccount(env, acct) {
-  const key = acctKey(acct.id);
-  const text = await sealRecord(env, acct, key);
-  // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，按 UTF-8 字节数判断，超了就把 lastMsg 截短再写
-  let meta = publicAccount(acct, Date.now(), bjDay());
-  if (new TextEncoder().encode(JSON.stringify(meta)).length > 1000) {
-    meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
-  }
-  await env.QODER_KV.put(key, text, { metadata: meta });
-}
-
-/** 对外字段：只放页面要展示的；令牌 / 设备 token 这类能直接冒用身份的字段一律不出去 */
-function publicAccount(a, now, today) {
-  const reg = regionOf(a.region);
-  // 账号自带的设备身份只报「有没有配」，不回传 token / type 的值
-  const own = !!(a?.machine && String(a.machine.token || '').trim() && String(a.machine.type || '').trim());
-  return {
-    id: a.id,
-    label: a.label,
-    region: reg.key,
-    regionName: reg.name,
-    machine: { own },
-    lastState: a.lastState,
-    lastMsg: a.lastMsg,
-    lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
-    lastOkDate: a.lastOkDate ?? null,
-    lastCredit: a.lastCredit ?? null,
-    totalCredit: a.totalCredit ?? 0,
-    totalSigned: a.totalSigned ?? 0,
-    cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
-    failStreak: Number(a.failStreak) || 0,
-    today,
-    signedToday: a.lastOkDate === today,
-    ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
-  };
-}
-
-/* ------------------------------------------------------------------ */
-/* 每日统计埋点（与 Trae 同构，只是 KV 前缀不同）                        */
-/* ------------------------------------------------------------------ */
-
-const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
-const STAT_TTL = 300 * 86400;
-
-async function recordStats(env, results, day = bjDay()) {
-  const rows = (results || []).filter((r) => r && r.id);
-  if (!rows.length) return;
-  const key = 'stat:' + day.slice(0, 7);
-  // 整月统计是「读 → 合并 → 写回」：多账号并发跑时不用锁会互相覆盖，只有最后一轮的数据能留下
-  const merge = () => withKvLock(env.QODER_KV, key, async () => {
-    let box = {};
-    const raw = await env.QODER_KV.get(key);
-    if (raw) box = JSON.parse(raw) || {};
-    const bucket = box[day] || (box[day] = {});
-    for (const r of rows) {
-      const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
-      // 余额缺失（例如这一轮只是「已签跳过」）别当 0 记，留空由历史值兜底
-      const bal = r.credits == null ? NaN : Number(r.credits);
-      const label = String(r.label || '').slice(0, 40);
-      const prev = bucket[r.id];
-      const prevPt = prev ? Number(prev[1]) || 0 : 0;
-      const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
-      const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
-      // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
-      // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
-      bucket[r.id] = [
-        String(r.state || ''),
-        Math.max(prevPt, pt),
-        balNow == null ? prevBal : balNow,
-        label || (prev ? prev[3] || '' : ''),
-      ];
-    }
-    await env.QODER_KV.put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
-  }, 15000);
-  try {
-    const first = await merge();
-    // 撞上别人的锁就等一会儿再试一次，还忙就放弃：统计是旁路，不值得为它拖慢签到
-    if (first && first.busy) {
-      await new Promise((r) => setTimeout(r, 500));
-      await merge();
-    }
-  } catch {
-    /* 统计是旁路，坏了不影响签到 */
-  }
-}
 
 /* ------------------------------------------------------------------ */
 /* 与 Qoder 服务端交互                                                  */
@@ -3557,187 +3144,8 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 /* 路由处理                                                            */
 /* ------------------------------------------------------------------ */
 
-async function handleList(request, env) {
-  const list = await listAccounts(env);
-  const now = Date.now();
-  const today = bjDay(now);
 
-  // 优先用 KV 里的 metadata：多数情况下整个列表一次解密都不用做。
-  // 只有没带 metadata 的老记录才真读一遍，且单条失败只标记出来，不让整个列表 500。
-  const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object');
-  const loaded = await Promise.allSettled(need.map((m) => getAccount(env, m.id)));
-  const byId = new Map();
-  const brokenIds = [];
-  loaded.forEach((r, i) => {
-    if (r.status === 'fulfilled' && r.value) byId.set(need[i].id, publicAccount(r.value, now, today));
-    else brokenIds.push(need[i].id);
-  });
 
-  const machine = {
-    cn: await machineStatus(env, REGIONS.cn),
-    intl: await machineStatus(env, REGIONS.intl),
-  };
-
-  const out = [];
-  for (const meta of list) {
-    const a = meta.metadata && typeof meta.metadata === 'object' ? meta.metadata : byId.get(meta.id);
-    if (!a) {
-      if (!brokenIds.includes(meta.id)) brokenIds.push(meta.id);
-      continue;
-    }
-    const rg = regionOf(a.region).key;
-    out.push({
-      ...a,
-      // 跨天会过期的字段按当前时间重新判定，别把「昨天已签」显示成今天
-      today,
-      signedToday: a.lastOkDate === today,
-      ranToday: a.today === today && !!a.ranToday,
-      cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
-      machine: machineView(!!(a.machine && a.machine.own), machine[rg]),
-      // 令牌 / 设备 token 永不下发
-    });
-  }
-  return json({
-    count: out.length,
-    today,
-    accounts: out,
-    machine,
-    envKeys: env.QODER_ENV_KEYS || [],
-    broken: brokenIds.length,
-    brokenIds,
-  });
-}
-
-const FAIL_STATES_QODER = new Set(['error', 'token_dead']);
-const OK_STATES_QODER = new Set(['checked', 'already']);
-
-/** 连续失败计数：失败 +1，成功清零，限流/待确认/设备占用等中间状态不变 */
-async function trackFailStreak(env, acct, state, forcePersist = false) {
-  const was = Number(acct.failStreak) || 0;
-  const next = FAIL_STATES_QODER.has(state) ? was + 1 : OK_STATES_QODER.has(state) ? 0 : was;
-  acct.failStreak = next;
-  if (forcePersist || next !== was) await putAccount(env, acct);
-}
-
-const SELF_PREFIX_QODER = '/qoder';
-
-/**
- * Cloudflare 的"子请求数"按单次 Worker 调用算（免费版 50、付费版 1000）。账号一多，
- * 同一次调用里挨个直接打 Qoder 接口很容易超限，报 "Too many subrequests by single
- * Worker invocation"——这正是"手动重签单个账号没问题，批量签到账号一多就失败"的根本原因。
- * 改成逐账号发一次真正的 HTTP 自请求回本 Worker 的 /api/run-one，每个账号在一次全新的
- * 调用里跑，拿到自己独立的子请求配额；本次调用自己每个账号只占 1 个子请求。
- */
-async function selfRunOne(origin, adminToken, id, force) {
-  if (!adminToken) throw new Error('未配置 INTERNAL_SECRET，改用本地执行');
-  // 自请求这一跳也要有上限：单个账号卡住不能把整批拖死
-  const res = await fetchWithTimeout(origin + SELF_PREFIX_QODER + '/api/run-one', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-    body: JSON.stringify({ id, force, stats: false }),
-  }, 30000);
-  let data = null;
-  try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error'); }
-  if (!data) throw new Error('自请求失败 HTTP ' + res.status);
-  if (data.error) throw new Error(data.error);
-  return data;
-}
-
-async function handleRun(request, env, force) {
-  const list = await listAccounts(env);
-  const origin = new URL(request.url).origin;
-  const adminToken = internalSecret(env);
-  // 每个账号发一次自请求、各自占用独立配额；限 4 路并发，别一次把子请求和带宽打满
-  const results = await runPool(list, 4, async (meta) => {
-    try {
-      return await selfRunOne(origin, adminToken, meta.id, force);
-    } catch (e) {
-      // 自请求失败（拿不到域名 / 子请求被拦 / 口令不匹配）时不能只记一笔 error：
-      // 就地跑一遍，签到结果照样拿到手。
-      try {
-        const acct = await getAccount(env, meta.id);
-        if (!acct) throw e;
-        const r = await signinOne(env, acct, { force });
-        await trackFailStreak(env, acct, r.state);
-        r.failStreak = acct.failStreak || 0;
-        return r;
-      } catch (e2) {
-        return {
-          id: meta.id,
-          label: meta.label || meta.id,
-          state: 'error',
-          msg: e.message + (e2 && e2.message && e2.message !== e.message ? '；降级也失败：' + e2.message : ''),
-        };
-      }
-    }
-  });
-  await recordStats(env, results);
-  return json({
-    at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
-    count: results.length,
-    results,
-  });
-}
-
-/** 单账号签到：控制台每一行的「签到 / 重签」按钮走这里 */
-async function handleRunOne(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  const force = body.force === true || body.force === 1 || body.force === '1';
-  // 批量签到由外层 handleRun 统一记一次统计，自请求带 stats:false，别把同一次运行记两遍
-  const withStats = body.stats !== false;
-  if (!id) return json({ error: '缺少 id' }, 400);
-
-  let acct;
-  try {
-    acct = await getAccount(env, id);
-  } catch {
-    return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
-  }
-  if (!acct) return json({ error: '账号不存在' }, 404);
-
-  let r;
-  try {
-    r = await signinOne(env, acct, { force });
-    await trackFailStreak(env, acct, r.state);
-  } catch (e) {
-    acct.lastState = 'error';
-    acct.lastMsg = e.message || String(e);
-    acct.lastRun = Date.now();
-    await trackFailStreak(env, acct, 'error', true);
-    r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
-  }
-  r.failStreak = acct.failStreak || 0;
-  if (withStats) await recordStats(env, [r]);
-  return json(r);
-}
-
-async function handleRemove(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  if (!id) return json({ error: '缺少 id' }, 400);
-  await env.QODER_KV.delete(acctKey(id));
-  return json({ ok: true, removed: id });
-}
-
-async function handleRename(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  const label = String(body.label ?? '').trim().slice(0, 40);
-  if (!id) return json({ error: '缺少 id' }, 400);
-  if (!label) return json({ error: '备注不能为空' }, 400);
-
-  let acct;
-  try {
-    acct = await getAccount(env, id);
-  } catch {
-    return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
-  }
-  if (!acct) return json({ error: '账号不存在' }, 404);
-  acct.label = label;
-  await putAccount(env, acct);
-  return json({ ok: true, id, label });
-}
 
 /** 控制台保存设备身份：加密存 KV，优先于环境变量；带 accountId 时只给这一个账号用 */
 async function handleMachineSave(request, env) {
@@ -3898,125 +3306,27 @@ async function handleInspect(request, env) {
 /* ------------------------------------------------------------------ */
 /* 通用工具                                                            */
 /* ------------------------------------------------------------------ */
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'X-Frame-Options': 'DENY',
-    },
-  });
-}
-
-function requireAdmin(request, env) {
-  const given =
-    request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
-  if (!timingSafeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
-  return { ok: true };
-}
-
-function requireCron(request, env) {
-  // 不再回退 ADMIN_TOKEN：Cron 口令必须与管理员密码分离，泄露一个不会连带另一个
-  const secret = String(env.CRON_SECRET || '');
-  const given =
-    request.headers.get('X-Cron-Secret') ||
-    new URL(request.url).searchParams.get('key') ||
-    '';
-  if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET（已不再回退 ADMIN_TOKEN）' }, 500) };
-  if (!timingSafeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
-  return { ok: true };
-}
-
-async function readBody(request) {
-  try {
-    return await request.json();
-  } catch {
-    return {};
-  }
-}
 
 const __mod = {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
-    const method = request.method.toUpperCase();
-
-    try {
-      if (path === '/cron') {
-        const c = requireCron(request, env);
-        if (!c.ok) return c.res;
-        return handleRun(request, env, false);
-      }
-
-      if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
-
-      const a = requireAdmin(request, env);
-      if (!a.ok) return a.res;
-
-      if (path === '/api/list' && method === 'GET') return handleList(request, env);
-      if (path === '/api/login/start' && method === 'POST') return handleLoginStart(request, env);
-      if (path === '/api/login/poll' && method === 'GET') return handleLoginPoll(request, env);
-      if (path === '/api/remove' && method === 'POST') return handleRemove(request, env);
-      if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
-      if (path === '/api/machine' && method === 'POST') return handleMachineSave(request, env);
-      if (path === '/api/machine/clear' && method === 'POST') return handleMachineClear(request, env);
-      if (path === '/api/inspect' && method === 'GET') return handleInspect(request, env);
-      if (path === '/api/run' && method === 'POST') {
-        const force = url.searchParams.get('force') === '1';
-        return handleRun(request, env, force);
-      }
-      if (path === '/api/run-one' && method === 'POST') return handleRunOne(request, env);
-
-      return json({ error: 'not found' }, 404);
-    } catch (e) {
-      return json({ error: e.message || String(e) }, 500);
-    }
-  },
+  fetch: makeModuleFetch({
+    cron: (request, env) => handleRun(request, env, false),
+    routes: {
+      'GET /api/list': handleList,
+      'POST /api/login/start': handleLoginStart,
+      'GET /api/login/poll': handleLoginPoll,
+      'POST /api/remove': handleRemove,
+      'POST /api/rename': handleRename,
+      'POST /api/machine': handleMachineSave,
+      'POST /api/machine/clear': handleMachineClear,
+      'GET /api/inspect': handleInspect,
+      'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
+      'POST /api/run-one': handleRunOne,
+    },
+  }),
 
   /** Cloudflare Cron Trigger 到点自动跑 */
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      (async () => {
-        const list = await listAccounts(env);
-        const results = [];
-        // 原生 Cloudflare Cron Trigger 没有 request，拿不到自己的域名；外壳在收到任意 HTTP
-        // 请求时会把 origin 顺手缓存进 KV（见 __self_origin__），这里读出来才能用自请求分流。
-        // 还没学到域名时（通常是刚部署、还没人打开过控制台）就退回老的直接处理方式。
-        const origin = env.SELF_ORIGIN || '';
-        const adminToken = internalSecret(env);
-        for (const meta of list) {
-          if (origin) {
-            try {
-              results.push(await selfRunOne(origin, adminToken, meta.id, false));
-            } catch (e) {
-              results.push({ id: meta.id, label: meta.label || meta.id, state: 'error', msg: e.message });
-            }
-            continue;
-          }
-          const acct = await getAccount(env, meta.id);
-          if (!acct) continue;
-          let r;
-          try {
-            r = await signinOne(env, acct, { force: false });
-            await trackFailStreak(env, acct, r.state);
-          } catch (e) {
-            acct.lastState = 'error';
-            acct.lastMsg = e.message || String(e);
-            acct.lastRun = Date.now();
-            await trackFailStreak(env, acct, 'error', true);
-            r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
-          }
-          r.failStreak = acct.failStreak || 0;
-          results.push(r);
-        }
-        await recordStats(env, results);
-      })()
-    );
+    ctx.waitUntil(kit.scheduledRun(env));
   },
 };
 
@@ -4043,93 +3353,37 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const COOLDOWN_MIN = 30;
 const OFFICIAL_CODE = 710010702;   // 需要官方活动页 SDK；继续重试只会浪费当天机会
 
-const enc = _enc;
-
-/* ---------------- 加密：委托共享函数 ---------------- */
+/* ---------------- 加密 / 账号存储：委托共享管道 ---------------- */
 
 const DOUBAO_INFO = 'doubao-signin/v1/account';
-async function sealRecord(env, obj, aad) { return _sealRecord(env.DOUBAO_MASTER_KEY, DOUBAO_INFO, obj, aad); }
-async function openRecord(env, text, aad) { return _openRecord(env.DOUBAO_MASTER_KEY, DOUBAO_INFO, text, aad); }
 
-/* ---------------- KV ---------------- */
+/* ---------------- 账号存储 / 批量执行 / 统计：委托共享管道 --------------- */
 
-const acctKey = (id) => `acct:${id}`;
-const ACCT_PREFIX = acctKey('');
+const kit = makePlatformKit({
+  kv: (env) => env.DOUBAO_KV,
+  masterKey: (env) => env.DOUBAO_MASTER_KEY,
+  info: DOUBAO_INFO,
+  selfPrefix: '/doubao',
+  signin: (env, acct, opts) => signinOne(env, acct, opts),
+  fields: (a) => ({
+    kind: a.kind || 'doubao',
+    kindName: a.kind === 'work' ? '豆包工作' : '豆包',
+    autoClaim: !!a.autoClaim,
+    lastCredit: a.lastCredit ?? null,
+    lastStreak: a.lastStreak ?? null,
+    totalCredit: a.totalCredit ?? 0,
+  }),
+});
 
-async function listAccounts(env) {
-  const out = [];
-  let cursor;
-  do {
-    const r = await env.DOUBAO_KV.list({ prefix: ACCT_PREFIX, cursor });
-    for (const k of r.keys) {
-      const id = String(k.name || '').slice(ACCT_PREFIX.length);
-      if (id) out.push({ id, metadata: k.metadata || null });
-    }
-    cursor = r.list_complete ? null : r.cursor;
-  } while (cursor);
-  return out;
-}
-async function getAccount(env, id) {
-  const raw = await env.DOUBAO_KV.get(acctKey(id));
-  // 记录用 KV key 作 AAD 绑定，防止有人把密文在账号之间互换
-  return raw ? openRecord(env, raw, acctKey(id)) : null;
-}
-/** 列表摘要写进 KV metadata：列表页只看元数据，不用把每条密文都取回来解密 */
-function accountMeta(a, now, today) {
-  const meta = publicAccount(a, now, today);
-  // KV metadata 上限 1024 字节（按 UTF-8 算），超了先截断说明文字，再不行直接丢掉
-  const size = () => enc.encode(JSON.stringify(meta)).length;
-  if (size() > 1000) meta.lastMsg = String(meta.lastMsg || '').slice(0, 40);
-  if (size() > 1000) meta.lastMsg = '';
-  return meta;
-}
-async function putAccount(env, acct) {
-  const now = Date.now();
-  await env.DOUBAO_KV.put(acctKey(acct.id), await sealRecord(env, acct, acctKey(acct.id)), {
-    metadata: accountMeta(acct, now, bjDay(now)),
-  });
-}
-
-async function recordStats(env, results, day = bjDay()) {
-  const rows = (results || []).filter((r) => r && r.id);
-  if (!rows.length) return;
-  const key = 'stat:' + day.slice(0, 7);
-  const job = async () => {
-    try {
-      let box = {};
-      const raw = await env.DOUBAO_KV.get(key);
-      if (raw) box = JSON.parse(raw) || {};
-      const bucket = box[day] || (box[day] = {});
-      for (const r of rows) {
-        const pt = Number(r.points ?? 0) || 0;
-        // 豆包没有余额接口：r.credits 缺省时保持 null，绝不能 Number(null)=0 把余额抹成 0
-        const bal = r.credits == null ? NaN : Number(r.credits);
-        const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
-        const label = String(r.label || '').slice(0, 40);
-        const prev = bucket[r.id];
-        const prevPt = prev ? Number(prev[1]) || 0 : 0;
-        const prevBal = prev && prev[2] != null ? prev[2] : null;
-        // 同一天可能跑好几轮：积分取较大值（后面那轮多半是「已签跳过」的 0），
-        // 状态用本轮真实结果，不能保留旧的「已签」把后续失败藏起来。
-        bucket[r.id] = [
-          String(r.state || ''),
-          Math.max(prevPt, pt),
-          balNow != null ? balNow : prevBal,
-          (prev && prev[3]) || label,
-        ];
-      }
-      await env.DOUBAO_KV.put(key, JSON.stringify(box), { expirationTtl: 300 * 86400 });
-    } catch {
-      /* 统计是旁路 */
-    }
-  };
-  // 整月 JSON 是「读-改-写」：批量签到 + 单账号重签同时跑时会互相覆盖，
-  // 用 KV 锁串行化；拿不到锁就等一下再试一次，还忙就静默放弃（统计不能影响签到）。
-  const first = await withKvLock(env.DOUBAO_KV, key, job, 15000);
-  if (first && first.ok) return;
-  await new Promise((res) => setTimeout(res, 500));
-  await withKvLock(env.DOUBAO_KV, key, job, 15000);
-}
+const listAccounts = kit.listAccounts;
+const getAccount = kit.getAccount;
+const putAccount = kit.putAccount;
+const publicAccount = kit.publicAccount;
+const handleList = kit.handleList;
+const handleRemove = kit.handleRemove;
+const handleRename = kit.handleRename;
+const handleRun = kit.handleRun;
+const handleRunOne = kit.handleRunOne;
 
 /* ---------------- Cookie ---------------- */
 
@@ -4480,73 +3734,6 @@ async function signinOne(env, acct, { force = false } = {}) {
 
 /* ---------------- 对外字段 ---------------- */
 
-function publicAccount(a, now, today) {
-  return {
-    id: a.id,
-    label: a.label,
-    kind: a.kind || 'doubao',
-    kindName: a.kind === 'work' ? '豆包工作' : '豆包',
-    autoClaim: !!a.autoClaim,
-    lastState: a.lastState,
-    lastMsg: a.lastMsg,
-    lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
-    lastOkDate: a.lastOkDate ?? null,
-    lastCredit: a.lastCredit ?? null,
-    lastStreak: a.lastStreak ?? null,
-    totalCredit: a.totalCredit ?? 0,
-    totalSigned: a.totalSigned ?? 0,
-    cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
-    failStreak: Number(a.failStreak) || 0,
-    today,
-    signedToday: a.lastOkDate === today,
-    ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
-  };
-}
-
-/** metadata 是写入时的快照：列表里只把「今天」相关的字段按当前时间重算，其余原样用 */
-function metaToPublic(meta, now, today) {
-  const out = { ...meta };
-  out.today = today;
-  out.signedToday = out.lastOkDate === today;
-  out.ranToday = out.lastRun ? String(out.lastRun).slice(0, 10) === today : false;
-  out.cooldownUntil = Number(out.cooldownUntil || 0) > now ? out.cooldownUntil : 0;
-  return out;
-}
-
-/* ---------------- 路由处理 ---------------- */
-
-async function handleList(request, env) {
-  const list = await listAccounts(env);
-  const now = Date.now();
-  const today = bjDay(now);
-  // 有 metadata 的账号直接用摘要，只有老记录（没写 metadata）才回退去取密文
-  const missing = list.filter((m) => !m.metadata);
-  const brokenIds = [];
-  const loaded = new Map();
-  if (missing.length) {
-    // 单条读失败（KV 抖动 / 密文损坏）只跳过这一条，不要把整个列表打成 500
-    const settled = await Promise.allSettled(missing.map((m) => getAccount(env, m.id)));
-    settled.forEach((s, i) => {
-      if (s.status === 'fulfilled' && s.value) loaded.set(missing[i].id, s.value);
-      else brokenIds.push(missing[i].id);
-    });
-  }
-  const accounts = [];
-  for (const m of list) {
-    if (m.metadata) {
-      accounts.push(metaToPublic(m.metadata, now, today));
-      continue;
-    }
-    const a = loaded.get(m.id);
-    if (a) accounts.push(publicAccount(a, now, today));
-  }
-  const out = { count: accounts.length, today, accounts };
-  if (brokenIds.length) {
-    out.broken = brokenIds.length;
-    out.brokenIds = brokenIds;
-  }
-  return json(out);
-}
 
 async function handleAdd(request, env) {
   const body = await readBody(request);
@@ -4670,134 +3857,6 @@ async function handleMode(request, env) {
   return json({ ok: true, id, autoClaim: acct.autoClaim });
 }
 
-async function handleRemove(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id || '').trim();
-  if (!id) return json({ error: '缺少 id' }, 400);
-  await env.DOUBAO_KV.delete(acctKey(id));
-  return json({ ok: true, removed: id });
-}
-
-async function handleRename(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id || '').trim();
-  const label = String(body.label || '').trim().slice(0, 40);
-  if (!id) return json({ error: '缺少 id' }, 400);
-  if (!label) return json({ error: '备注不能为空' }, 400);
-  let acct;
-  try {
-    acct = await getAccount(env, id);
-  } catch {
-    return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
-  }
-  if (!acct) return json({ error: '账号不存在' }, 404);
-  acct.label = label;
-  await putAccount(env, acct);
-  return json({ ok: true, id, label });
-}
-
-const FAIL_STATES_DB = new Set(['error', 'token_dead']);
-const OK_STATES_DB = new Set(['checked', 'already']);
-
-/** 连续失败计数：失败 +1，成功清零，待确认/需客户端/可领取等中间状态不变 */
-async function trackFailStreak(env, acct, state, forcePersist = false) {
-  const was = Number(acct.failStreak) || 0;
-  const next = FAIL_STATES_DB.has(state) ? was + 1 : OK_STATES_DB.has(state) ? 0 : was;
-  acct.failStreak = next;
-  if (forcePersist || next !== was) await putAccount(env, acct);
-}
-
-const SELF_PREFIX_DB = '/doubao';
-
-/**
- * Cloudflare 的"子请求数"按单次 Worker 调用算（免费版 50、付费版 1000）。账号一多，
- * 同一次调用里挨个直接打豆包接口很容易超限，报 "Too many subrequests by single Worker
- * invocation"——这正是"手动重签单个账号没问题，批量签到账号一多就失败"的根本原因。
- * 改成逐账号发一次真正的 HTTP 自请求回本 Worker 的 /api/run-one，每个账号在一次全新的
- * 调用里跑，拿到自己独立的子请求配额；本次调用自己每个账号只占 1 个子请求。
- */
-async function selfRunOne(origin, adminToken, id, force) {
-  if (!adminToken) throw new Error('未配置 INTERNAL_SECRET，改用本地执行');
-  // 自请求这一跳也要有上限：一个账号卡住不能把整批拖死
-  const res = await fetchWithTimeout(
-    origin + SELF_PREFIX_DB + '/api/run-one',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-      body: JSON.stringify({ id, force, stats: false }),
-    },
-    30000
-  );
-  let data = null;
-  try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error'); }
-  if (!data) throw new Error('自请求失败 HTTP ' + res.status);
-  if (data.error) throw new Error(data.error);
-  return data;
-}
-
-async function handleRun(request, env, force) {
-  const list = await listAccounts(env);
-  const origin = new URL(request.url).origin;
-  const adminToken = internalSecret(env);
-  // 并发 4 路：每路都是一个独立的自请求（各自有独立子请求配额），比串行快得多，也不至于打爆对方
-  const results = (await runPool(list, 4, async (meta) => {
-    try {
-      return await selfRunOne(origin, adminToken, meta.id, force);
-    } catch (e) {
-      // 自请求失败（例如域名不可达）时退化为本地直接执行，至少保证单个账号还能签
-      try {
-        const acct = await getAccount(env, meta.id);
-        if (!acct) throw e;
-        const r = await signinOne(env, acct, { force });
-        await trackFailStreak(env, acct, r.state);
-        r.failStreak = acct.failStreak || 0;
-        return r;
-      } catch (e2) {
-        return {
-          id: meta.id,
-          label: (meta.metadata && meta.metadata.label) || meta.id,
-          state: 'error',
-          msg: e.message + (e2 && e2.message && e2.message !== e.message ? '；降级也失败：' + e2.message : ''),
-        };
-      }
-    }
-  })).filter(Boolean);
-  await recordStats(env, results);
-  return json({
-    at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
-    count: results.length,
-    results,
-  });
-}
-
-async function handleRunOne(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id || '').trim();
-  const force = body.force === true || body.force === 1 || body.force === '1';
-  const stats = body.stats !== false;
-  if (!id) return json({ error: '缺少 id' }, 400);
-  let acct;
-  try {
-    acct = await getAccount(env, id);
-  } catch {
-    return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
-  }
-  if (!acct) return json({ error: '账号不存在' }, 404);
-  let r;
-  try {
-    r = await signinOne(env, acct, { force });
-    await trackFailStreak(env, acct, r.state);
-  } catch (e) {
-    acct.lastState = 'error';
-    acct.lastMsg = e.message || String(e);
-    acct.lastRun = Date.now();
-    await trackFailStreak(env, acct, 'error', true);
-    r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
-  }
-  r.failStreak = acct.failStreak || 0;
-  if (stats) await recordStats(env, [r]);
-  return json(r);
-}
 
 /* ---------------- 只读诊断 ---------------- */
 
@@ -4854,128 +3913,24 @@ async function handleInspect(request, env) {
 
 /* ---------------- 模块入口 ---------------- */
 
-async function readBody(request) {
-  try {
-    return await request.json();
-  } catch {
-    return {};
-  }
-}
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'X-Frame-Options': 'DENY',
-    },
-  });
-}
-function timingSafeEqual(a, b) {
-  const x = enc.encode(String(a ?? ''));
-  const y = enc.encode(String(b ?? ''));
-  // 固定 1024 次循环，不随输入长度变化，避免通过响应时间推断令牌长度
-  const max = 1024;
-  let diff = (x.length ^ y.length) | (x.length > max ? 1 : 0) | (y.length > max ? 1 : 0);
-  for (let i = 0; i < max; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
-  return diff === 0;
-}
-function requireAdmin(request, env) {
-  const given =
-    request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  const token = String(env.ADMIN_TOKEN || '');
-  if (!token) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
-  if (!timingSafeEqual(given, token)) return { ok: false, res: json({ error: '口令不对' }, 401) };
-  return { ok: true };
-}
-function requireCron(request, env) {
-  const url = new URL(request.url);
-  const given =
-    request.headers.get('X-Cron-Secret') ||
-    (url.searchParams.get('key') || '') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  const secret = String(env.CRON_SECRET || '');
-  if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET' }, 500) };
-  if (!timingSafeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
-  return { ok: true };
-}
-
 const __mod = {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
-    const method = request.method.toUpperCase();
-
-    try {
-      if (path === '/cron') {
-        const c = requireCron(request, env);
-        if (!c.ok) return c.res;
-        return handleRun(request, env, false);
-      }
-      if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
-
-      const a = requireAdmin(request, env);
-      if (!a.ok) return a.res;
-
-      if (path === '/api/list' && method === 'GET') return handleList(request, env);
-      if (path === '/api/add' && method === 'POST') return handleAdd(request, env);
-      if (path === '/api/cookie' && method === 'POST') return handleCookie(request, env);
-      if (path === '/api/mode' && method === 'POST') return handleMode(request, env);
-      if (path === '/api/remove' && method === 'POST') return handleRemove(request, env);
-      if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
-      if (path === '/api/inspect' && method === 'GET') return handleInspect(request, env);
-      if (path === '/api/run' && method === 'POST') {
-        return handleRun(request, env, url.searchParams.get('force') === '1');
-      }
-      if (path === '/api/run-one' && method === 'POST') return handleRunOne(request, env);
-
-      return json({ error: 'not found' }, 404);
-    } catch (e) {
-      return json({ error: e.message || String(e) }, 500);
-    }
-  },
+  fetch: makeModuleFetch({
+    cron: (request, env) => handleRun(request, env, false),
+    routes: {
+      'GET /api/list': handleList,
+      'POST /api/add': handleAdd,
+      'POST /api/cookie': handleCookie,
+      'POST /api/mode': handleMode,
+      'POST /api/remove': handleRemove,
+      'POST /api/rename': handleRename,
+      'GET /api/inspect': handleInspect,
+      'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
+      'POST /api/run-one': handleRunOne,
+    },
+  }),
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      (async () => {
-        const list = await listAccounts(env);
-        const results = [];
-        // 原生 Cloudflare Cron Trigger 没有 request，拿不到自己的域名；外壳在收到任意 HTTP
-        // 请求时会把 origin 顺手缓存进 KV（见 __self_origin__），这里读出来才能用自请求分流。
-        // 还没学到域名时（通常是刚部署、还没人打开过控制台）就退回老的直接处理方式。
-        const origin = env.SELF_ORIGIN || '';
-        const adminToken = internalSecret(env);
-        for (const meta of list) {
-          if (origin) {
-            try {
-              results.push(await selfRunOne(origin, adminToken, meta.id, false));
-            } catch (e) {
-              results.push({ id: meta.id, label: meta.label || meta.id, state: 'error', msg: e.message });
-            }
-            continue;
-          }
-          const a = await getAccount(env, meta.id);
-          if (!a) continue;
-          let r;
-          try {
-            r = await signinOne(env, a, { force: false });
-            await trackFailStreak(env, a, r.state);
-          } catch (e) {
-            a.lastState = 'error';
-            a.lastMsg = e.message || String(e);
-            a.lastRun = Date.now();
-            await trackFailStreak(env, a, 'error', true);
-            r = { id: a.id, label: a.label, state: 'error', msg: a.lastMsg };
-          }
-          r.failStreak = a.failStreak || 0;
-          results.push(r);
-        }
-        await recordStats(env, results);
-      })()
-    );
+    ctx.waitUntil(kit.scheduledRun(env));
   },
 };
 
@@ -5123,6 +4078,14 @@ function json(data, status = 200, extraHeaders) {
       ...(extraHeaders || {}),
     },
   });
+}
+
+async function readBody(request) {
+  try {
+    return await request.json();
+  } catch {
+    return {};
+  }
 }
 
 /* 页面静态资源拆分：运行时把 PAGE 里的 style/script 抽成 /app.css、/app.js，
@@ -5369,6 +4332,16 @@ function requireCron(request, env) {
     '';
   if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET（已不再回退 ADMIN_TOKEN）' }, 500) };
   if (!safeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
+  return { ok: true };
+}
+
+/** 平台模块内部的自请求鉴权：只认 ADMIN_TOKEN（模块间用 INTERNAL_SECRET 在网关层换过） */
+function requireAdmin(request, env) {
+  const given =
+    request.headers.get('X-Admin-Token') ||
+    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+  if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
+  if (!safeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
   return { ok: true };
 }
 
@@ -6190,9 +5163,7 @@ const STAT_PLATFORMS = [
 const STAT_OK = new Set([...STATE_SUCCESS, ...STATE_DONE]);
 const STAT_FAIL = STATE_FAIL;
 
-const bjDayOf = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
-
-function dayRange(days, end = bjDayOf()) {
+function dayRange(days, end = bjDay()) {
   const out = [];
   const base = Date.parse(end + 'T00:00:00Z');
   for (let i = days - 1; i >= 0; i--) {
