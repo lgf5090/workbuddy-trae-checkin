@@ -4088,25 +4088,17 @@ async function readBody(request) {
   }
 }
 
-/* 页面静态资源拆分：运行时把 PAGE 里的 style/script 抽成 /app.css、/app.js，
-   HTML 只留骨架，静态资源可以长缓存；版本号用内容哈希，改代码自动失效 */
+/* 控制台静态资源：CSS / JS 在源码层面就是独立常量，部署仍然是单文件；
+   运行时只拼内容哈希版本号，不再用正则从 HTML 里抠 */
 let _pageAssets = null;
 function pageAssets() {
   if (_pageAssets) return _pageAssets;
-  let html = String(PAGE);
-  let css = '';
-  let js = '';
-  html = html.replace(/<style>([\s\S]*?)<\/style>/, (m, c) => {
-    css = c;
-    return '<link rel="stylesheet" href="/app.css">';
-  });
-  html = html.replace(/<script>([\s\S]*?)<\/script>/g, (m, c) => {
-    js += c + '\n';
-    return '';
-  });
-  html = html.replace('</body>', '<script src="/app.js" defer></script>\n</body>');
+  const css = PAGE_CSS;
+  const js = PAGE_JS;
   const ver = hashHex(css + '\n' + js);
-  html = html.replace('/app.css"', '/app.css?v=' + ver + '"').replace('/app.js"', '/app.js?v=' + ver + '"');
+  const html = PAGE_HTML
+    .replace('/app.css"', '/app.css?v=' + ver + '"')
+    .replace('/app.js"', '/app.js?v=' + ver + '"');
   _pageAssets = { html, css, js, ver };
   return _pageAssets;
 }
@@ -5408,18 +5400,7 @@ function appleIcon() {
   return ICON_180_BYTES;
 }
 
-const PAGE = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>签到控制台 · Trae + WorkBuddy + Qoder + 豆包</title>
-<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=${BUILD}">
-<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=${BUILD}">
-<meta name="theme-color" content="#0d8a61" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#070a0e" media="(prefers-color-scheme: dark)">
-<meta name="description" content="Trae / WorkBuddy / Qoder / 豆包每日签到控制台：多账号、自动续期、积分统计。">
-<style>
+const PAGE_CSS = `
   :root{
     --bg:#eef1f5;--glow-a:rgba(16,160,110,.11);--glow-b:rgba(56,110,220,.09);--grid:rgba(15,23,42,.035);
     --surface:#fff;--surface-2:#f6f8fa;--line:rgba(15,23,42,.09);--line-2:rgba(15,23,42,.16);
@@ -5811,216 +5792,10 @@ const PAGE = `<!DOCTYPE html>
   .ctx-label{padding:5px 14px 3px;font-size:11px;color:var(--dim);font-family:var(--mono);
     letter-spacing:.08em;text-transform:uppercase;pointer-events:none}
 
-</style>
-</head>
-<body>
-<div class="wrap">
+`;
 
-  <div id="loginView">
-    <div class="brand">
-      <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
-      <div>
-        <div class="eyebrow">Daily Check-in</div>
-        <h1>签到控制台</h1>
-      </div>
-    </div>
-
-    <div class="login-card">
-      <label class="lbl" for="pwd">登录密码</label>
-      <div class="field">
-        <input id="pwd" type="password" placeholder="输入登录密码" autocomplete="current-password">
-        <button id="loginbtn" class="pri">登录</button>
-      </div>
-      <div class="hint">密码即后台的 <code>ADMIN_TOKEN</code>。登录状态存在本机浏览器，公共电脑用完请点「退出登录」。</div>
-      <div class="err" id="loginErr"></div>
-    </div>
-  </div>
-
-  <div id="mainView" hidden>
-    <header class="topbar">
-      <div class="brand">
-        <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
-        <div>
-          <div class="eyebrow">Daily Check-in <span class="ver">${BUILD}</span></div>
-          <h1>签到控制台</h1>
-        </div>
-      </div>
-      <div class="row">
-        <span class="chip"><i class="dot"></i>今日已签 <b id="statAll">—</b></span>
-        <a class="gh" href="https://github.com/ggzhzc/workbuddy-trae-checkin" target="_blank" rel="noopener noreferrer" title="GitHub 仓库 · ggzhzc/workbuddy-trae-checkin" aria-label="GitHub 仓库">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.73.5.9 5.34.9 11.6c0 4.91 3.17 9.07 7.57 10.53.55.1.75-.24.75-.53 0-.26-.01-1.13-.02-2.05-3.08.67-3.73-1.31-3.73-1.31-.5-1.28-1.23-1.62-1.23-1.62-1-.69.08-.67.08-.67 1.11.08 1.7 1.14 1.7 1.14.98 1.69 2.58 1.2 3.21.92.1-.72.39-1.21.7-1.48-2.46-.28-5.05-1.23-5.05-5.48 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.5 10.5 0 0 1 5.56 0c2.11-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.6 5.19-5.07 5.47.4.34.75 1.01.75 2.04 0 1.48-.01 2.68-.01 3.04 0 .29.19.64.76.53 4.4-1.46 7.56-5.62 7.56-10.53C23.1 5.34 18.27.5 12 .5z"/></svg>
-          <span class="gh-t">GitHub</span>
-        </a>
-        <button id="runAll" class="pri" title="一键签到所有平台所有账号"><svg style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>全部签到</button>
-        <button id="notifyOpen" title="配置签到结果通知"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>通知</button>
-        <button id="logout" title="退出登录"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>退出</button>
-      </div>
-    </header>
-
-    <nav class="tabs">
-      <button class="tab on" data-tab="trae"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span>Trae <b id="cntTrae">0</b></button>
-      <button class="tab" data-tab="wb"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>WorkBuddy <b id="cntWb">0</b></button>
-      <button class="tab" data-tab="qoder"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>Qoder <b id="cntQoder">0</b></button>
-      <button class="tab" data-tab="doubao"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>豆包 <b id="cntDoubao">0</b></button>
-      <button class="tab" data-tab="stats"><svg style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;vertical-align:-2px;margin-right:3px" viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>统计 <b id="cntStats">—</b></button>
-    </nav>
-
-    <section class="panel" id="panel-trae">
-      <div class="grid">
-        <div class="col">
-          <div class="card actions">
-            <button class="pri" data-run="trae" title="已签的账号会自动跳过">立即签到</button>
-            <button data-run-force="trae" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
-            <button data-refresh="trae">刷新</button>
-            <div class="err" id="err-trae"></div>
-          </div>
-          <div class="card">
-            <div class="card-head"><h2>Trae 账号</h2><span class="meta" id="lastRun-trae">—</span></div>
-            <div class="list" id="list-trae"><div class="empty">加载中…</div></div>
-          </div>
-        </div>
-        <div class="col">
-          <div class="card">
-            <div class="card-head"><h2>扫码登录 · Trae</h2></div>
-            <div class="row">
-              <button class="pri" id="traeQr">添加账号</button>
-            </div>
-            <div class="hint" id="traeQrStatus">点按钮打开官方登录页，用抖音扫码。登录完成后浏览器会停在一个打不开的本地页面，把地址栏里的整段链接复制过来即可。</div>
-            <div id="traeQrFallback" style="margin-top:10px">
-              <input id="traeQrUrl" placeholder="粘贴登录后地址栏的整段链接（127.0.0.1:17388/…）">
-              <div class="row" style="margin-top:8px">
-                <button id="traeQrClaim">绑定账号</button>
-              </div>
-              <div class="err" id="traeQrErr"></div>
-            </div>
-            <div class="hint">扫码走官网抖音授权，设备密钥由本服务现场生成并加密保存。全程无需在本机安装或运行任何东西。</div>
-            <div class="hint">只支持国内版：Trae 国际版（trae.ai）目前没有每日签到领积分活动，接进来也没有可领的东西。</div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="panel" id="panel-wb" hidden>
-      <div class="grid">
-        <div class="col">
-          <div class="card actions">
-            <button class="pri" data-run="wb" title="已签的账号会自动跳过">立即签到</button>
-            <button data-run-force="wb" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
-            <button data-refresh="wb">刷新</button>
-            <div class="err" id="err-wb"></div>
-          </div>
-          <div class="card">
-            <div class="card-head"><h2>WorkBuddy 账号</h2><span class="meta" id="lastRun-wb">—</span></div>
-            <div class="list" id="list-wb"><div class="empty">加载中…</div></div>
-          </div>
-        </div>
-        <div class="col">
-          <div class="card">
-            <div class="card-head"><h2>扫码登录 · WorkBuddy</h2></div>
-            <div class="row">
-              <select class="sel" id="wbRegion" aria-label="WorkBuddy 版本">
-                <option value="cn">国内版</option>
-                <option value="intl">国际版</option>
-              </select>
-              <button class="pri" id="wbQr">添加账号</button>
-            </div>
-            <div class="hint" id="wbQrStatus">点按钮在新窗口打开官方登录页，扫码并确认，账号会自动保存。</div>
-            <div class="hint">两个版本接口同构、账号互不相通：国内版用微信扫码，国际版用对应账号登录。国际版有没有可领活动由服务端决定，接口不认会在下方提示。</div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="panel" id="panel-qoder" hidden>
-      <div class="grid">
-        <div class="col">
-          <div class="card actions">
-            <button class="pri" data-run="qoder" title="已签的账号会自动跳过">立即签到</button>
-            <button data-run-force="qoder" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
-            <button data-refresh="qoder">刷新</button>
-            <button id="qoderMachine" title="配置国际版设备身份（Cosy-MachineToken / Type）">设备身份</button>
-            <div class="err" id="err-qoder"></div>
-          </div>
-          <div class="card">
-            <div class="card-head"><h2>Qoder 账号</h2><span class="meta" id="lastRun-qoder">—</span></div>
-            <div class="list" id="list-qoder"><div class="empty">加载中…</div></div>
-          </div>
-        </div>
-        <div class="col">
-          <div class="card">
-            <div class="card-head"><h2>添加账号 · Qoder</h2></div>
-            <div class="row">
-              <button class="pri" id="qoderAddCn">添加账号（国内版）</button>
-              <button id="qoderAddIntl">添加账号（国际版）</button>
-            </div>
-            <div class="hint" id="qoderQrStatus">点按钮在新窗口打开官方授权页，用要签到的账号确认一次，账号会自动保存。</div>
-            <div class="hint">国内版（qoder.com.cn）与国际版（qoder.com）是两套独立账号，各自授权、各自签到。国际版为实验性支持，授权页打不开时请先用国内版。</div>
-
-          </div>
-
-        </div>
-      </div>
-    </section>
-
-    <section class="panel" id="panel-doubao" hidden>
-      <div class="grid">
-        <div class="col">
-          <div class="card actions">
-            <button class="pri" data-run="doubao" title="只查询；只有账号开启自动领取才会提交 claim">立即运行</button>
-            <button data-refresh="doubao">刷新</button>
-            <div class="err" id="err-doubao"></div>
-          </div>
-          <div class="card">
-            <div class="card-head"><h2>豆包账号</h2><span class="meta" id="lastRun-doubao">—</span></div>
-            <div class="list" id="list-doubao"><div class="empty">加载中…</div></div>
-          </div>
-        </div>
-        <div class="col">
-          <div class="card">
-            <div class="card-head"><h2>添加账号 · 豆包</h2></div>
-            <label class="db-lab" for="dbLabel">备注</label>
-            <input class="db-inp" id="dbLabel" maxlength="40" placeholder="留空自动生成">
-            <label class="db-lab" for="dbKind">类型</label>
-            <select class="sel" id="dbKind" style="width:100%">
-              <option value="doubao">豆包（个人号）</option>
-              <option value="work">豆包工作</option>
-            </select>
-            <label class="db-lab" for="dbCookie">Cookie</label>
-            <textarea class="db-cookie" id="dbCookie" placeholder="从 www.doubao.com/chat/ 的 Network 里复制完整 Cookie；必须包含 sessionid 或 sessionid_ss" spellcheck="false"></textarea>
-            <label class="db-lab" style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-size:12.5px">
-              <input type="checkbox" id="dbAuto"> 允许自动领取（有风险）
-            </label>
-            <div class="row" style="margin-top:10px">
-              <button class="pri" id="dbAdd">添加账号</button>
-            </div>
-            <div class="err" id="dbAddMsg"></div>
-            <div class="hint">默认只查询不领取。网页端领取可能返回 710010702，并可能作废当天额度；建议先在豆包电脑版里领取。豆包工作/企业号通常没有每日签到。</div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="panel" id="panel-stats" hidden>
-      <div class="card">
-        <div class="card-head">
-          <h2>积分统计</h2>
-          <div class="row">
-            <div class="seg" id="statRange">
-              <button type="button" data-days="7">7 天</button>
-              <button type="button" data-days="30" class="on">30 天</button>
-              <button type="button" data-days="90">90 天</button>
-            </div>
-            <button type="button" id="statExport">导出 CSV</button>
-          </div>
-        </div>
-        <div id="statBody"><div class="empty">加载中…</div></div>
-        <div class="hint">只统计本工具实际领到的积分：当天已签但没有新增到账记 0，余额取平台返回值，不是官网实时余额。数据存在你自己的 KV 里，不上传任何地方。</div>
-      </div>
-    </section>
-  </div>
-
-</div>
-<script>
+const PAGE_JS = [
+`
 const $ = function(s){ return document.querySelector(s); };
 const state = { tok:'', tab:'trae', data:{ trae:null, wb:null, qoder:null, doubao:null, stats:null } };
 
@@ -7727,199 +7502,8 @@ fetch('/api/session', { credentials: 'same-origin' }).then(function(res){
 }).catch(function(){});
 // 旧版本可能把 ADMIN_TOKEN 存在这里，升级后清掉
 try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
-</script>
-
-  <!-- 通知设置 -->
-  <div class="nv-mask" id="nvModal" hidden>
-    <div class="nv-card">
-      <div class="nv-head">
-        <h3>签到结果通知</h3>
-        <button type="button" class="nv-x" id="nvClose">×</button>
-      </div>
-      <div class="nv-body">
-        <section class="nv-sec">
-          <label class="nv-h"><input type="checkbox" id="tgOn"> Telegram</label>
-          <div class="nv-row"><span>Bot Token</span><input id="tgToken" type="password" placeholder="123456:ABC-DEF..." autocomplete="new-password"></div>
-          <div class="nv-row"><span>Chat ID</span><input id="tgChat" placeholder="123456789" autocomplete="off"></div>
-          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
-            <input type="checkbox" id="tgOnlyFail" style="flex:0 0 auto;width:auto"></label>
-          <p class="nv-tip">勾选后当天全部成功时不推送，只有出现失败才发 Telegram，避免每天刷屏。</p>
-          <p class="nv-tip">找 <b>@BotFather</b> 发 <code>/newbot</code> 拿 Token；先给 bot 发条消息，再访问 <code>api.telegram.org/bot&lt;token&gt;/getUpdates</code> 取 chat id。</p>
-        </section>
-
-        <section class="nv-sec">
-          <label class="nv-h"><input type="checkbox" id="qqOn"> QQ 机器人</label>
-          <div class="nv-row"><span>AppID</span><input id="qqAppId" placeholder="q.qq.com 创建机器人后获得" autocomplete="off"></div>
-          <div class="nv-row"><span>AppSecret</span><input id="qqSecret" type="password" placeholder="同一页面的 AppSecret" autocomplete="new-password"></div>
-          <div class="nv-row"><span>OpenID</span><input id="qqOpenid" placeholder="user_openid，不是 QQ 号" autocomplete="off"></div>
-          <label class="nv-row" style="cursor:pointer"><span>沙箱环境</span>
-            <input type="checkbox" id="qqSandbox" style="flex:0 0 auto;width:auto"></label>
-          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
-            <input type="checkbox" id="qqOnlyFail" style="flex:0 0 auto;width:auto"></label>
-          <p class="nv-tip"><b>怎么拿</b>：本机终端跑下面这条，然后给机器人发条私聊消息，它会直接打印 OpenID。</p>
-          <div class="nv-os" id="qqHelperOs">
-            <button type="button" data-os="win" class="on">Windows</button>
-            <button type="button" data-os="mac">macOS / Linux</button>
-          </div>
-          <div class="nv-cmd">
-            <code id="qqHelperCmd">curl.exe -O {origin}/qq/openid-helper.mjs</code>
-            <button type="button" class="nv-copy" data-copy="qqHelperCmd">复制</button>
-          </div>
-          <div class="nv-cmd">
-            <code id="qqHelperRun">node openid-helper.mjs &lt;AppID&gt;</code>
-            <button type="button" class="nv-copy" data-copy="qqHelperRun">复制</button>
-          </div>
-          <p class="nv-tip" id="qqHelperNote">两条<b>分开执行</b>（PowerShell 5 不认 &amp;&amp;）。第二条里的 AppID 换成上面填的值，运行后按提示输入 AppSecret（输入不回显），不要把 AppSecret 写在命令行；跑起来后 60 秒内给机器人发条私聊，终端会打印 <code>user_openid</code>。</p>
-
-          <p class="nv-tip nv-warn">官方对「主动消息」有频次限制，超了会返回错误码。QQ 用户需要在 QQ 客户端机器人设置里打开「允许主动发送消息」。</p>
-        </section>
-
-        <section class="nv-sec">
-          <label class="nv-h"><input type="checkbox" id="bkOn"> Bark（iOS 推送）</label>
-          <div class="nv-row"><span>状态</span><span class="hint" id="bkStatus" style="margin:0">未配置</span>
-            <button type="button" id="barkDetailBtn">详细设置 →</button></div>
-          <p class="nv-tip">服务器、Device Key、分组、铃声、「只在失败时发」都在详细设置里。</p>
-        </section>
-
-        <section class="nv-sec">
-          <label class="nv-h"><input type="checkbox" id="emailOn"> 邮箱推送（Cloudflare Email Service）</label>
-          <div class="nv-row"><span>状态</span><span class="hint" id="emailStatus" style="margin:0">未配置</span>
-            <button type="button" id="emailDetailBtn">详细设置 →</button></div>
-          <p class="nv-tip">账号 ID、API Token、收发地址、「只在失败时发」都在详细设置里。</p>
-        </section>
-
-      </div>
-      <div class="nv-foot">
-        <span class="nv-msg" id="nvMsg"></span>
-        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;color:var(--dim)">
-          <input type="checkbox" id="nvShowSecrets" style="width:auto"> 显示密钥
-        </label>
-        <button type="button" id="nvTest">发测试</button>
-        <button type="button" class="pri" id="nvSave">保存</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- 账户信息 -->
-  <div class="nv-mask" id="infoModal" hidden>
-    <div class="nv-card" style="width:min(420px,100%)">
-      <div class="nv-head">
-        <h3 id="infoTitle">账户信息</h3>
-        <button type="button" class="nv-x" id="infoClose">×</button>
-      </div>
-      <div class="nv-body" id="infoBody"></div>
-      <div class="nv-foot" id="infoFoot"></div>
-    </div>
-  </div>
-
-  <!-- 通用确认 / 长文本输入（替代原生 confirm/prompt） -->
-  <div class="nv-mask" id="uiModal" hidden>
-    <div class="nv-card" style="width:min(460px,100%)">
-      <div class="nv-head">
-        <h3 id="uiModalTitle">提示</h3>
-        <button type="button" class="nv-x" id="uiModalClose">×</button>
-      </div>
-      <div class="nv-body">
-        <p class="nv-tip" id="uiModalText" style="white-space:pre-wrap"></p>
-        <textarea id="uiModalInput" spellcheck="false" style="display:none;width:100%;min-height:120px;padding:10px;border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);color:var(--txt);font-family:var(--mono);font-size:12px;resize:vertical"></textarea>
-      </div>
-      <div class="nv-foot">
-        <span class="nv-msg" id="uiModalMsg"></span>
-        <button type="button" id="uiModalCancel">取消</button>
-        <button type="button" class="pri" id="uiModalOk">确定</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Bark 详细设置 -->
-  <div class="nv-mask" id="barkModal" hidden>
-    <div class="nv-card">
-      <div class="nv-head">
-        <h3>Bark 详细设置</h3>
-        <button type="button" class="nv-x" id="barkModalClose">×</button>
-      </div>
-      <div class="nv-body">
-        <section class="nv-sec">
-          <div class="nv-row"><span>服务器</span><input id="bkServer" placeholder="https://api.day.app（默认，可填自建地址）" autocomplete="off"></div>
-          <div class="nv-row"><span>Device Key</span><input id="bkKey" type="password" placeholder="打开 Bark App 首页复制" autocomplete="new-password"></div>
-          <div class="nv-row"><span>分组</span><input id="bkGroup" placeholder="签到（可选，用于通知分组）" autocomplete="off"></div>
-          <div class="nv-row"><span>铃声</span><input id="bkSound" placeholder="可选，留空用默认铃声" autocomplete="off"></div>
-          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
-            <input type="checkbox" id="bkOnlyFail" style="flex:0 0 auto;width:auto"></label>
-          <p class="nv-tip">默认勾选：当天所有账号都签到成功时不推送，只有出现失败（签到失败、令牌失效等）才会收到 Bark 通知，避免每天刷屏。取消勾选则每次运行都推送。</p>
-          <p class="nv-tip"><b>怎么拿 Key</b>：iOS 上安装 <b>Bark</b> App，首页会显示一长串 Key（形如 https://api.day.app/xxxxxxxx/），把 <code>xxxxxxxx</code> 那段填到 Device Key 即可；自建了 Bark 服务器的话把服务器地址填到「服务器」。</p>
-        </section>
-      </div>
-      <div class="nv-foot">
-        <span class="nv-msg" id="barkModalMsg"></span>
-        <button type="button" id="barkModalTest">发测试</button>
-        <button type="button" class="pri" id="barkModalSave">保存</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- 邮箱推送详细设置 -->
-  <div class="nv-mask" id="emailModal" hidden>
-    <div class="nv-card">
-      <div class="nv-head">
-        <h3>邮箱推送详细设置 · Cloudflare Email Service</h3>
-        <button type="button" class="nv-x" id="emailModalClose">×</button>
-      </div>
-      <div class="nv-body">
-        <section class="nv-sec">
-          <div class="nv-row"><span>Account ID</span><input id="emailAccountId" placeholder="Cloudflare 控制台右侧栏可以看到" autocomplete="off"></div>
-          <div class="nv-row"><span>API Token</span><input id="emailApiToken" type="password" placeholder="需要 Email Sending: Edit 权限" autocomplete="new-password"></div>
-          <div class="nv-row"><span>发件地址</span><input id="emailFrom" placeholder="welcome@你的域名（需先 Onboard Domain）" autocomplete="off"></div>
-          <div class="nv-row"><span>发件人名</span><input id="emailFromName" placeholder="签到控制台（可选）" autocomplete="off"></div>
-          <div class="nv-row"><span>收件地址</span><input id="emailTo" placeholder="你自己的邮箱" autocomplete="off"></div>
-          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
-            <input type="checkbox" id="emailOnlyFail" style="flex:0 0 auto;width:auto"></label>
-          <p class="nv-tip">默认勾选：全部签到成功时不发邮件，只有出现失败才会收到邮件，避免每天收邮件。取消勾选则每次运行都发。</p>
-          <p class="nv-tip"><b>一次性准备</b>（都在 Cloudflare 控制台做，不用改 Worker 的环境变量/绑定）：</p>
-          <p class="nv-tip">① <b>Compute → Email Service → Email Sending → Onboard Domain</b>，把发件域名接进来，等 DNS 生效（通常几分钟）；</p>
-          <p class="nv-tip">② 免费版只能发到「已验证的收件地址」：去 <b>Email Routing</b> 加一个收件地址并验证；升级到付费版可以发给任何地址，每月送 3000 封；</p>
-          <p class="nv-tip">③ <b>My Profile → API Tokens</b> 新建一个有 <b>Email Sending: Edit</b> 权限的 Token；Account ID 在控制台任意页面右侧栏可以复制。</p>
-        </section>
-      </div>
-      <div class="nv-foot">
-        <span class="nv-msg" id="emailModalMsg"></span>
-        <button type="button" id="emailModalTest">发测试</button>
-        <button type="button" class="pri" id="emailModalSave">保存</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- 设备身份 · Qoder -->
-  <div class="nv-mask" id="qdMachineModal" hidden>
-    <div class="nv-card">
-      <div class="nv-head">
-        <h3 id="qdMachineTitle">设备身份 · Qoder</h3>
-        <button type="button" class="nv-x" id="qdMachineClose">×</button>
-      </div>
-      <div class="nv-body">
-        <section class="nv-sec">
-          <div class="nv-row"><span>地区</span>
-            <select id="qdMachineRegion">
-              <option value="intl">国际版（桌面端环境号 3）</option>
-              <option value="cn">国内版（桌面端环境号 0）</option>
-            </select>
-          </div>
-          <div class="nv-row"><span>Token</span><input id="qdMachineToken" placeholder="machineToken" autocomplete="off" spellcheck="false"></div>
-          <div class="nv-row"><span>Type</span><input id="qdMachineType" placeholder="machineType" autocomplete="off" spellcheck="false"></div>
-          <div class="nv-row"><span>Code</span><input id="qdMachineCode" placeholder="machineCode（可选）" autocomplete="off" spellcheck="false"></div>
-          <div class="nv-row"><span>MID</span><input id="qdMachineId" placeholder="auth.machine-id（可选）" autocomplete="off" spellcheck="false"></div>
-          <p class="nv-tip">国际版桌面端：<code>runtime-info.exe 3 --account-stdin</code>；国内版把 <code>3</code> 换成 <code>0</code>，stdin 传 <code>{"account":"&lt;该账号 uid&gt;"}</code>。Token 与 Type 必须成对，保存后立即生效，不用改 Cloudflare 变量。</p>
-          <p class="nv-tip" id="qdMachineState">—</p>
-        </section>
-      </div>
-      <div class="nv-foot">
-        <span class="nv-msg" id="qdMachineMsg"></span>
-        <button type="button" id="qdMachineClear">清除</button>
-        <button type="button" class="pri" id="qdMachineSave">保存</button>
-      </div>
-    </div>
-  </div>
-<script>
+`,
+`
 /* 通知弹窗的绑定放这里：它必须等上面的弹窗 DOM 解析完 */
 (function(){
   let helperOs = (function(){
@@ -8125,21 +7709,8 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
     });
   };
 })();
-</script>
-
-<!-- 右键菜单 -->
-<div class="ctx-menu" id="ctxMenu" hidden>
-  <div class="ctx-label" id="ctxLabel"></div>
-  <button class="ctx-item" id="ctxSign"><svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>签到</button>
-  <button class="ctx-item" id="ctxResign"><svg viewBox="0 0 24 24"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>强制重签</button>
-  <button class="ctx-item" id="ctxInfo"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>账户信息</button>
-  <button class="ctx-item" id="ctxRename"><svg viewBox="0 0 24 24"><path d="M4 20h3.6L19 8.6a2.2 2.2 0 0 0-3.1-3.1L4.5 16.9V20z"/></svg>修改备注</button>
-  <div class="ctx-sep"></div>
-  <button class="ctx-item" id="ctxCopy"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>复制账号名</button>
-  <div class="ctx-sep"></div>
-  <button class="ctx-item danger" id="ctxDelete"><svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>删除账号</button>
-</div>
-<script>
+`,
+`
 (function(){
   const menu = document.getElementById('ctxMenu');
   let ctxTarget = null;
@@ -8240,8 +7811,438 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
     if(b) b.click();
   };
 })();
-</script>
+`,
+].join('\n');
 
+const PAGE_HTML = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>签到控制台 · Trae + WorkBuddy + Qoder + 豆包</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=${BUILD}">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=${BUILD}">
+<meta name="theme-color" content="#0d8a61" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#070a0e" media="(prefers-color-scheme: dark)">
+<meta name="description" content="Trae / WorkBuddy / Qoder / 豆包每日签到控制台：多账号、自动续期、积分统计。">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="wrap">
+
+  <div id="loginView">
+    <div class="brand">
+      <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
+      <div>
+        <div class="eyebrow">Daily Check-in</div>
+        <h1>签到控制台</h1>
+      </div>
+    </div>
+
+    <div class="login-card">
+      <label class="lbl" for="pwd">登录密码</label>
+      <div class="field">
+        <input id="pwd" type="password" placeholder="输入登录密码" autocomplete="current-password">
+        <button id="loginbtn" class="pri">登录</button>
+      </div>
+      <div class="hint">密码即后台的 <code>ADMIN_TOKEN</code>。登录状态存在本机浏览器，公共电脑用完请点「退出登录」。</div>
+      <div class="err" id="loginErr"></div>
+    </div>
+  </div>
+
+  <div id="mainView" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
+        <div>
+          <div class="eyebrow">Daily Check-in <span class="ver">${BUILD}</span></div>
+          <h1>签到控制台</h1>
+        </div>
+      </div>
+      <div class="row">
+        <span class="chip"><i class="dot"></i>今日已签 <b id="statAll">—</b></span>
+        <a class="gh" href="https://github.com/ggzhzc/workbuddy-trae-checkin" target="_blank" rel="noopener noreferrer" title="GitHub 仓库 · ggzhzc/workbuddy-trae-checkin" aria-label="GitHub 仓库">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.73.5.9 5.34.9 11.6c0 4.91 3.17 9.07 7.57 10.53.55.1.75-.24.75-.53 0-.26-.01-1.13-.02-2.05-3.08.67-3.73-1.31-3.73-1.31-.5-1.28-1.23-1.62-1.23-1.62-1-.69.08-.67.08-.67 1.11.08 1.7 1.14 1.7 1.14.98 1.69 2.58 1.2 3.21.92.1-.72.39-1.21.7-1.48-2.46-.28-5.05-1.23-5.05-5.48 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.5 10.5 0 0 1 5.56 0c2.11-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.6 5.19-5.07 5.47.4.34.75 1.01.75 2.04 0 1.48-.01 2.68-.01 3.04 0 .29.19.64.76.53 4.4-1.46 7.56-5.62 7.56-10.53C23.1 5.34 18.27.5 12 .5z"/></svg>
+          <span class="gh-t">GitHub</span>
+        </a>
+        <button id="runAll" class="pri" title="一键签到所有平台所有账号"><svg style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>全部签到</button>
+        <button id="notifyOpen" title="配置签到结果通知"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>通知</button>
+        <button id="logout" title="退出登录"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>退出</button>
+      </div>
+    </header>
+
+    <nav class="tabs">
+      <button class="tab on" data-tab="trae"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span>Trae <b id="cntTrae">0</b></button>
+      <button class="tab" data-tab="wb"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>WorkBuddy <b id="cntWb">0</b></button>
+      <button class="tab" data-tab="qoder"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>Qoder <b id="cntQoder">0</b></button>
+      <button class="tab" data-tab="doubao"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>豆包 <b id="cntDoubao">0</b></button>
+      <button class="tab" data-tab="stats"><svg style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;vertical-align:-2px;margin-right:3px" viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>统计 <b id="cntStats">—</b></button>
+    </nav>
+
+    <section class="panel" id="panel-trae">
+      <div class="grid">
+        <div class="col">
+          <div class="card actions">
+            <button class="pri" data-run="trae" title="已签的账号会自动跳过">立即签到</button>
+            <button data-run-force="trae" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
+            <button data-refresh="trae">刷新</button>
+            <div class="err" id="err-trae"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Trae 账号</h2><span class="meta" id="lastRun-trae">—</span></div>
+            <div class="list" id="list-trae"><div class="empty">加载中…</div></div>
+          </div>
+        </div>
+        <div class="col">
+          <div class="card">
+            <div class="card-head"><h2>扫码登录 · Trae</h2></div>
+            <div class="row">
+              <button class="pri" id="traeQr">添加账号</button>
+            </div>
+            <div class="hint" id="traeQrStatus">点按钮打开官方登录页，用抖音扫码。登录完成后浏览器会停在一个打不开的本地页面，把地址栏里的整段链接复制过来即可。</div>
+            <div id="traeQrFallback" style="margin-top:10px">
+              <input id="traeQrUrl" placeholder="粘贴登录后地址栏的整段链接（127.0.0.1:17388/…）">
+              <div class="row" style="margin-top:8px">
+                <button id="traeQrClaim">绑定账号</button>
+              </div>
+              <div class="err" id="traeQrErr"></div>
+            </div>
+            <div class="hint">扫码走官网抖音授权，设备密钥由本服务现场生成并加密保存。全程无需在本机安装或运行任何东西。</div>
+            <div class="hint">只支持国内版：Trae 国际版（trae.ai）目前没有每日签到领积分活动，接进来也没有可领的东西。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-wb" hidden>
+      <div class="grid">
+        <div class="col">
+          <div class="card actions">
+            <button class="pri" data-run="wb" title="已签的账号会自动跳过">立即签到</button>
+            <button data-run-force="wb" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
+            <button data-refresh="wb">刷新</button>
+            <div class="err" id="err-wb"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>WorkBuddy 账号</h2><span class="meta" id="lastRun-wb">—</span></div>
+            <div class="list" id="list-wb"><div class="empty">加载中…</div></div>
+          </div>
+        </div>
+        <div class="col">
+          <div class="card">
+            <div class="card-head"><h2>扫码登录 · WorkBuddy</h2></div>
+            <div class="row">
+              <select class="sel" id="wbRegion" aria-label="WorkBuddy 版本">
+                <option value="cn">国内版</option>
+                <option value="intl">国际版</option>
+              </select>
+              <button class="pri" id="wbQr">添加账号</button>
+            </div>
+            <div class="hint" id="wbQrStatus">点按钮在新窗口打开官方登录页，扫码并确认，账号会自动保存。</div>
+            <div class="hint">两个版本接口同构、账号互不相通：国内版用微信扫码，国际版用对应账号登录。国际版有没有可领活动由服务端决定，接口不认会在下方提示。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-qoder" hidden>
+      <div class="grid">
+        <div class="col">
+          <div class="card actions">
+            <button class="pri" data-run="qoder" title="已签的账号会自动跳过">立即签到</button>
+            <button data-run-force="qoder" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
+            <button data-refresh="qoder">刷新</button>
+            <button id="qoderMachine" title="配置国际版设备身份（Cosy-MachineToken / Type）">设备身份</button>
+            <div class="err" id="err-qoder"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Qoder 账号</h2><span class="meta" id="lastRun-qoder">—</span></div>
+            <div class="list" id="list-qoder"><div class="empty">加载中…</div></div>
+          </div>
+        </div>
+        <div class="col">
+          <div class="card">
+            <div class="card-head"><h2>添加账号 · Qoder</h2></div>
+            <div class="row">
+              <button class="pri" id="qoderAddCn">添加账号（国内版）</button>
+              <button id="qoderAddIntl">添加账号（国际版）</button>
+            </div>
+            <div class="hint" id="qoderQrStatus">点按钮在新窗口打开官方授权页，用要签到的账号确认一次，账号会自动保存。</div>
+            <div class="hint">国内版（qoder.com.cn）与国际版（qoder.com）是两套独立账号，各自授权、各自签到。国际版为实验性支持，授权页打不开时请先用国内版。</div>
+
+          </div>
+
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-doubao" hidden>
+      <div class="grid">
+        <div class="col">
+          <div class="card actions">
+            <button class="pri" data-run="doubao" title="只查询；只有账号开启自动领取才会提交 claim">立即运行</button>
+            <button data-refresh="doubao">刷新</button>
+            <div class="err" id="err-doubao"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>豆包账号</h2><span class="meta" id="lastRun-doubao">—</span></div>
+            <div class="list" id="list-doubao"><div class="empty">加载中…</div></div>
+          </div>
+        </div>
+        <div class="col">
+          <div class="card">
+            <div class="card-head"><h2>添加账号 · 豆包</h2></div>
+            <label class="db-lab" for="dbLabel">备注</label>
+            <input class="db-inp" id="dbLabel" maxlength="40" placeholder="留空自动生成">
+            <label class="db-lab" for="dbKind">类型</label>
+            <select class="sel" id="dbKind" style="width:100%">
+              <option value="doubao">豆包（个人号）</option>
+              <option value="work">豆包工作</option>
+            </select>
+            <label class="db-lab" for="dbCookie">Cookie</label>
+            <textarea class="db-cookie" id="dbCookie" placeholder="从 www.doubao.com/chat/ 的 Network 里复制完整 Cookie；必须包含 sessionid 或 sessionid_ss" spellcheck="false"></textarea>
+            <label class="db-lab" style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-size:12.5px">
+              <input type="checkbox" id="dbAuto"> 允许自动领取（有风险）
+            </label>
+            <div class="row" style="margin-top:10px">
+              <button class="pri" id="dbAdd">添加账号</button>
+            </div>
+            <div class="err" id="dbAddMsg"></div>
+            <div class="hint">默认只查询不领取。网页端领取可能返回 710010702，并可能作废当天额度；建议先在豆包电脑版里领取。豆包工作/企业号通常没有每日签到。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-stats" hidden>
+      <div class="card">
+        <div class="card-head">
+          <h2>积分统计</h2>
+          <div class="row">
+            <div class="seg" id="statRange">
+              <button type="button" data-days="7">7 天</button>
+              <button type="button" data-days="30" class="on">30 天</button>
+              <button type="button" data-days="90">90 天</button>
+            </div>
+            <button type="button" id="statExport">导出 CSV</button>
+          </div>
+        </div>
+        <div id="statBody"><div class="empty">加载中…</div></div>
+        <div class="hint">只统计本工具实际领到的积分：当天已签但没有新增到账记 0，余额取平台返回值，不是官网实时余额。数据存在你自己的 KV 里，不上传任何地方。</div>
+      </div>
+    </section>
+  </div>
+
+</div>
+
+
+  <!-- 通知设置 -->
+  <div class="nv-mask" id="nvModal" hidden>
+    <div class="nv-card">
+      <div class="nv-head">
+        <h3>签到结果通知</h3>
+        <button type="button" class="nv-x" id="nvClose">×</button>
+      </div>
+      <div class="nv-body">
+        <section class="nv-sec">
+          <label class="nv-h"><input type="checkbox" id="tgOn"> Telegram</label>
+          <div class="nv-row"><span>Bot Token</span><input id="tgToken" type="password" placeholder="123456:ABC-DEF..." autocomplete="new-password"></div>
+          <div class="nv-row"><span>Chat ID</span><input id="tgChat" placeholder="123456789" autocomplete="off"></div>
+          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
+            <input type="checkbox" id="tgOnlyFail" style="flex:0 0 auto;width:auto"></label>
+          <p class="nv-tip">勾选后当天全部成功时不推送，只有出现失败才发 Telegram，避免每天刷屏。</p>
+          <p class="nv-tip">找 <b>@BotFather</b> 发 <code>/newbot</code> 拿 Token；先给 bot 发条消息，再访问 <code>api.telegram.org/bot&lt;token&gt;/getUpdates</code> 取 chat id。</p>
+        </section>
+
+        <section class="nv-sec">
+          <label class="nv-h"><input type="checkbox" id="qqOn"> QQ 机器人</label>
+          <div class="nv-row"><span>AppID</span><input id="qqAppId" placeholder="q.qq.com 创建机器人后获得" autocomplete="off"></div>
+          <div class="nv-row"><span>AppSecret</span><input id="qqSecret" type="password" placeholder="同一页面的 AppSecret" autocomplete="new-password"></div>
+          <div class="nv-row"><span>OpenID</span><input id="qqOpenid" placeholder="user_openid，不是 QQ 号" autocomplete="off"></div>
+          <label class="nv-row" style="cursor:pointer"><span>沙箱环境</span>
+            <input type="checkbox" id="qqSandbox" style="flex:0 0 auto;width:auto"></label>
+          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
+            <input type="checkbox" id="qqOnlyFail" style="flex:0 0 auto;width:auto"></label>
+          <p class="nv-tip"><b>怎么拿</b>：本机终端跑下面这条，然后给机器人发条私聊消息，它会直接打印 OpenID。</p>
+          <div class="nv-os" id="qqHelperOs">
+            <button type="button" data-os="win" class="on">Windows</button>
+            <button type="button" data-os="mac">macOS / Linux</button>
+          </div>
+          <div class="nv-cmd">
+            <code id="qqHelperCmd">curl.exe -O {origin}/qq/openid-helper.mjs</code>
+            <button type="button" class="nv-copy" data-copy="qqHelperCmd">复制</button>
+          </div>
+          <div class="nv-cmd">
+            <code id="qqHelperRun">node openid-helper.mjs &lt;AppID&gt;</code>
+            <button type="button" class="nv-copy" data-copy="qqHelperRun">复制</button>
+          </div>
+          <p class="nv-tip" id="qqHelperNote">两条<b>分开执行</b>（PowerShell 5 不认 &amp;&amp;）。第二条里的 AppID 换成上面填的值，运行后按提示输入 AppSecret（输入不回显），不要把 AppSecret 写在命令行；跑起来后 60 秒内给机器人发条私聊，终端会打印 <code>user_openid</code>。</p>
+
+          <p class="nv-tip nv-warn">官方对「主动消息」有频次限制，超了会返回错误码。QQ 用户需要在 QQ 客户端机器人设置里打开「允许主动发送消息」。</p>
+        </section>
+
+        <section class="nv-sec">
+          <label class="nv-h"><input type="checkbox" id="bkOn"> Bark（iOS 推送）</label>
+          <div class="nv-row"><span>状态</span><span class="hint" id="bkStatus" style="margin:0">未配置</span>
+            <button type="button" id="barkDetailBtn">详细设置 →</button></div>
+          <p class="nv-tip">服务器、Device Key、分组、铃声、「只在失败时发」都在详细设置里。</p>
+        </section>
+
+        <section class="nv-sec">
+          <label class="nv-h"><input type="checkbox" id="emailOn"> 邮箱推送（Cloudflare Email Service）</label>
+          <div class="nv-row"><span>状态</span><span class="hint" id="emailStatus" style="margin:0">未配置</span>
+            <button type="button" id="emailDetailBtn">详细设置 →</button></div>
+          <p class="nv-tip">账号 ID、API Token、收发地址、「只在失败时发」都在详细设置里。</p>
+        </section>
+
+      </div>
+      <div class="nv-foot">
+        <span class="nv-msg" id="nvMsg"></span>
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;color:var(--dim)">
+          <input type="checkbox" id="nvShowSecrets" style="width:auto"> 显示密钥
+        </label>
+        <button type="button" id="nvTest">发测试</button>
+        <button type="button" class="pri" id="nvSave">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 账户信息 -->
+  <div class="nv-mask" id="infoModal" hidden>
+    <div class="nv-card" style="width:min(420px,100%)">
+      <div class="nv-head">
+        <h3 id="infoTitle">账户信息</h3>
+        <button type="button" class="nv-x" id="infoClose">×</button>
+      </div>
+      <div class="nv-body" id="infoBody"></div>
+      <div class="nv-foot" id="infoFoot"></div>
+    </div>
+  </div>
+
+  <!-- 通用确认 / 长文本输入（替代原生 confirm/prompt） -->
+  <div class="nv-mask" id="uiModal" hidden>
+    <div class="nv-card" style="width:min(460px,100%)">
+      <div class="nv-head">
+        <h3 id="uiModalTitle">提示</h3>
+        <button type="button" class="nv-x" id="uiModalClose">×</button>
+      </div>
+      <div class="nv-body">
+        <p class="nv-tip" id="uiModalText" style="white-space:pre-wrap"></p>
+        <textarea id="uiModalInput" spellcheck="false" style="display:none;width:100%;min-height:120px;padding:10px;border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);color:var(--txt);font-family:var(--mono);font-size:12px;resize:vertical"></textarea>
+      </div>
+      <div class="nv-foot">
+        <span class="nv-msg" id="uiModalMsg"></span>
+        <button type="button" id="uiModalCancel">取消</button>
+        <button type="button" class="pri" id="uiModalOk">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bark 详细设置 -->
+  <div class="nv-mask" id="barkModal" hidden>
+    <div class="nv-card">
+      <div class="nv-head">
+        <h3>Bark 详细设置</h3>
+        <button type="button" class="nv-x" id="barkModalClose">×</button>
+      </div>
+      <div class="nv-body">
+        <section class="nv-sec">
+          <div class="nv-row"><span>服务器</span><input id="bkServer" placeholder="https://api.day.app（默认，可填自建地址）" autocomplete="off"></div>
+          <div class="nv-row"><span>Device Key</span><input id="bkKey" type="password" placeholder="打开 Bark App 首页复制" autocomplete="new-password"></div>
+          <div class="nv-row"><span>分组</span><input id="bkGroup" placeholder="签到（可选，用于通知分组）" autocomplete="off"></div>
+          <div class="nv-row"><span>铃声</span><input id="bkSound" placeholder="可选，留空用默认铃声" autocomplete="off"></div>
+          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
+            <input type="checkbox" id="bkOnlyFail" style="flex:0 0 auto;width:auto"></label>
+          <p class="nv-tip">默认勾选：当天所有账号都签到成功时不推送，只有出现失败（签到失败、令牌失效等）才会收到 Bark 通知，避免每天刷屏。取消勾选则每次运行都推送。</p>
+          <p class="nv-tip"><b>怎么拿 Key</b>：iOS 上安装 <b>Bark</b> App，首页会显示一长串 Key（形如 https://api.day.app/xxxxxxxx/），把 <code>xxxxxxxx</code> 那段填到 Device Key 即可；自建了 Bark 服务器的话把服务器地址填到「服务器」。</p>
+        </section>
+      </div>
+      <div class="nv-foot">
+        <span class="nv-msg" id="barkModalMsg"></span>
+        <button type="button" id="barkModalTest">发测试</button>
+        <button type="button" class="pri" id="barkModalSave">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 邮箱推送详细设置 -->
+  <div class="nv-mask" id="emailModal" hidden>
+    <div class="nv-card">
+      <div class="nv-head">
+        <h3>邮箱推送详细设置 · Cloudflare Email Service</h3>
+        <button type="button" class="nv-x" id="emailModalClose">×</button>
+      </div>
+      <div class="nv-body">
+        <section class="nv-sec">
+          <div class="nv-row"><span>Account ID</span><input id="emailAccountId" placeholder="Cloudflare 控制台右侧栏可以看到" autocomplete="off"></div>
+          <div class="nv-row"><span>API Token</span><input id="emailApiToken" type="password" placeholder="需要 Email Sending: Edit 权限" autocomplete="new-password"></div>
+          <div class="nv-row"><span>发件地址</span><input id="emailFrom" placeholder="welcome@你的域名（需先 Onboard Domain）" autocomplete="off"></div>
+          <div class="nv-row"><span>发件人名</span><input id="emailFromName" placeholder="签到控制台（可选）" autocomplete="off"></div>
+          <div class="nv-row"><span>收件地址</span><input id="emailTo" placeholder="你自己的邮箱" autocomplete="off"></div>
+          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
+            <input type="checkbox" id="emailOnlyFail" style="flex:0 0 auto;width:auto"></label>
+          <p class="nv-tip">默认勾选：全部签到成功时不发邮件，只有出现失败才会收到邮件，避免每天收邮件。取消勾选则每次运行都发。</p>
+          <p class="nv-tip"><b>一次性准备</b>（都在 Cloudflare 控制台做，不用改 Worker 的环境变量/绑定）：</p>
+          <p class="nv-tip">① <b>Compute → Email Service → Email Sending → Onboard Domain</b>，把发件域名接进来，等 DNS 生效（通常几分钟）；</p>
+          <p class="nv-tip">② 免费版只能发到「已验证的收件地址」：去 <b>Email Routing</b> 加一个收件地址并验证；升级到付费版可以发给任何地址，每月送 3000 封；</p>
+          <p class="nv-tip">③ <b>My Profile → API Tokens</b> 新建一个有 <b>Email Sending: Edit</b> 权限的 Token；Account ID 在控制台任意页面右侧栏可以复制。</p>
+        </section>
+      </div>
+      <div class="nv-foot">
+        <span class="nv-msg" id="emailModalMsg"></span>
+        <button type="button" id="emailModalTest">发测试</button>
+        <button type="button" class="pri" id="emailModalSave">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设备身份 · Qoder -->
+  <div class="nv-mask" id="qdMachineModal" hidden>
+    <div class="nv-card">
+      <div class="nv-head">
+        <h3 id="qdMachineTitle">设备身份 · Qoder</h3>
+        <button type="button" class="nv-x" id="qdMachineClose">×</button>
+      </div>
+      <div class="nv-body">
+        <section class="nv-sec">
+          <div class="nv-row"><span>地区</span>
+            <select id="qdMachineRegion">
+              <option value="intl">国际版（桌面端环境号 3）</option>
+              <option value="cn">国内版（桌面端环境号 0）</option>
+            </select>
+          </div>
+          <div class="nv-row"><span>Token</span><input id="qdMachineToken" placeholder="machineToken" autocomplete="off" spellcheck="false"></div>
+          <div class="nv-row"><span>Type</span><input id="qdMachineType" placeholder="machineType" autocomplete="off" spellcheck="false"></div>
+          <div class="nv-row"><span>Code</span><input id="qdMachineCode" placeholder="machineCode（可选）" autocomplete="off" spellcheck="false"></div>
+          <div class="nv-row"><span>MID</span><input id="qdMachineId" placeholder="auth.machine-id（可选）" autocomplete="off" spellcheck="false"></div>
+          <p class="nv-tip">国际版桌面端：<code>runtime-info.exe 3 --account-stdin</code>；国内版把 <code>3</code> 换成 <code>0</code>，stdin 传 <code>{"account":"&lt;该账号 uid&gt;"}</code>。Token 与 Type 必须成对，保存后立即生效，不用改 Cloudflare 变量。</p>
+          <p class="nv-tip" id="qdMachineState">—</p>
+        </section>
+      </div>
+      <div class="nv-foot">
+        <span class="nv-msg" id="qdMachineMsg"></span>
+        <button type="button" id="qdMachineClear">清除</button>
+        <button type="button" class="pri" id="qdMachineSave">保存</button>
+      </div>
+    </div>
+  </div>
+
+
+<!-- 右键菜单 -->
+<div class="ctx-menu" id="ctxMenu" hidden>
+  <div class="ctx-label" id="ctxLabel"></div>
+  <button class="ctx-item" id="ctxSign"><svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>签到</button>
+  <button class="ctx-item" id="ctxResign"><svg viewBox="0 0 24 24"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>强制重签</button>
+  <button class="ctx-item" id="ctxInfo"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>账户信息</button>
+  <button class="ctx-item" id="ctxRename"><svg viewBox="0 0 24 24"><path d="M4 20h3.6L19 8.6a2.2 2.2 0 0 0-3.1-3.1L4.5 16.9V20z"/></svg>修改备注</button>
+  <div class="ctx-sep"></div>
+  <button class="ctx-item" id="ctxCopy"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>复制账号名</button>
+  <div class="ctx-sep"></div>
+  <button class="ctx-item danger" id="ctxDelete"><svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>删除账号</button>
+</div>
+
+
+<script src="/app.js" defer></script>
 </body>
 </html>`;
 
