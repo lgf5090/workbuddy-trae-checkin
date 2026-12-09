@@ -7062,7 +7062,7 @@ function runAll(){
   api('/api/run-all', { method:'POST', body:'{}' })
     .then(function(d){
       const lines = [];
-      const ok = 0, skip = 0, avail = 0;
+      let ok = 0, skip = 0, avail = 0;
       ['trae','wb','qoder','doubao'].forEach(function(k){
         const r = d[k] || {};
         if(r.error){ lines.push(API_URL.name[k] + ': ' + r.error); return; }
@@ -7209,7 +7209,7 @@ $('#wbQr').onclick = function(){
   api('/wb/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
     .then(function(d){
       wbState = d.state;
-      const opened = false;
+      let opened = false;
       if(win && !win.closed){
         try { win.location.href = d.authUrl; opened = true; } catch(e) { opened = false; }
       }
@@ -7222,7 +7222,7 @@ $('#wbQr').onclick = function(){
       btn.textContent = '添加账号';
       btn.disabled = false;
 
-      const n = 0;
+      let n = 0;
       wbTimer = setInterval(function(){
         if(n++ > 150){
           stopWbQr();
@@ -7271,7 +7271,7 @@ function bindQoderAdd(sel, region, regionName){
     api('/qoder/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
       .then(function(d){
         qoderNonce = d.nonce;
-        const opened = false;
+        let opened = false;
         if(win && !win.closed){
           try { win.location.href = d.authUrl; opened = true; } catch(e) { opened = false; }
         }
@@ -7284,7 +7284,7 @@ function bindQoderAdd(sel, region, regionName){
         btn.textContent = old;
         btn.disabled = false;
 
-        const n = 0;
+        let n = 0;
         qoderTimer = setInterval(function(){
           if(n++ > 150){
             stopQoderQr();
