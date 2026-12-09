@@ -24,7 +24,9 @@
  *   Secret     ADMIN_TOKEN     控制台登录密码
  *   Secret     CRON_SECRET     /cron 专用口令（必填，不再回退 ADMIN_TOKEN）
  *   Secret     INTERNAL_SECRET （可选）模块间自请求的独立口令；配置后网络上不再传 ADMIN_TOKEN
+ *   Secret     SESSION_SECRET  （可选）会话令牌签名密钥；不配时用 ADMIN_TOKEN，换密码即失效
  *   Variable   WORKER_URL      （可选，推荐）部署后的完整地址，cron 自请求用它，避免从 KV 学 origin
+ *   Variable   QQ_DAILY_LIMIT  （可选）QQ 主动消息每日上限，默认 3
  *   Variable   TG_* / QQ_* / BARK_* / CF_EMAIL_*   通知渠道默认值（也可以只在页面里配）
  *   Variable   QODER_MACHINE_* Qoder 设备身份（国际版需要，见 qoderEnv）
  *
@@ -32,8 +34,9 @@
  *
  * 路由：
  *   /                     控制台（Trae / WorkBuddy / Qoder / 豆包 / 统计 五个标签页）
+ *   /app.css /app.js      控制台静态资源（长缓存，内容哈希版本）
  *   /cron                 定时入口，四个平台依次签到（X-Cron-Secret 或 ?key=）
- *   /api/ping             密码校验（按 IP 限流）
+ *   /api/ping             密码校验；成功返回 12 小时会话令牌（按 IP 限流）
  *   /api/run-all          四个平台一起签
  *   /api/stats?days=30    积分统计（只读 KV，不触发平台请求）
  *   /trae/api/*           Trae 的管理接口（含 run-one 单账号签到）
@@ -106,13 +109,80 @@ const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice
 /** 从 JWT 里取过期时间（秒）。兼容自定义声明 TokenExpireAt（秒/毫秒都可能） */
 function jwtExp(token) {
   try {
-    const json = JSON.parse(dec.decode(b64urlDecode(String(token).split('.')[1])));
+    const json = JSON.parse(_dec.decode(b64urlDecode(String(token).split('.')[1])));
     let v = Number(json.exp || json.TokenExpireAt || 0) || 0;
     if (v > 1e12) v = Math.floor(v / 1000); // 毫秒归一化
     return v;
   } catch {
     return 0;
   }
+}
+
+/** 并发池：限制同时在跑的 Promise 数，避免一次打满子请求配额 */
+async function runPool(items, limit, worker) {
+  const list = Array.isArray(items) ? items : [];
+  const out = new Array(list.length);
+  let next = 0;
+  const n = Math.max(1, Math.min(Number(limit) || 1, list.length));
+  const runners = Array.from({ length: n }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= list.length) return;
+      out[i] = await worker(list[i], i);
+    }
+  });
+  await Promise.all(runners);
+  return out;
+}
+
+/** 带超时的 fetch：自请求这一跳也要有上限，否则一个账号卡住会拖死整批 */
+async function fetchWithTimeout(url, init = {}, timeoutMs = 30000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** KV 账号锁：best-effort（KV 最终一致，不能当强一致锁），用来降低并发轮换令牌的概率 */
+async function withKvLock(kv, name, fn, ttlMs = 45000) {
+  if (!kv) return { ok: true, value: await fn() };
+  const key = 'lock:' + name;
+  const token = randomHex(8);
+  const now = Date.now();
+  try {
+    const raw = await kv.get(key);
+    if (raw) {
+      const cur = JSON.parse(raw);
+      if (Number(cur.exp || 0) > now) return { ok: false, busy: true };
+    }
+  } catch { /* 读不到就当没锁 */ }
+  try {
+    await kv.put(key, JSON.stringify({ token, exp: now + ttlMs }), {
+      expirationTtl: Math.max(60, Math.ceil(ttlMs / 1000) + 30),
+    });
+  } catch { /* 锁写失败就继续，别阻塞签到 */ }
+  try {
+    return { ok: true, value: await fn() };
+  } finally {
+    try {
+      const raw = await kv.get(key);
+      if (raw && JSON.parse(raw).token === token) await kv.delete(key);
+    } catch { /* 释放失败等 TTL 过期 */ }
+  }
+}
+
+/** 稳定的短哈希：页面/静态资源 ETag 用 */
+function hashHex(str) {
+  let h = 2166136261;
+  const s = String(str);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
 }
 
 /* MASTER_KEY 的 importKey 结果按 key 字符串缓存：每个 isolate 只导入一次，避免每条记录都重复做 */
@@ -145,19 +215,25 @@ async function _deriveKey(masterKeyB64, infoStr, salt) {
   );
 }
 
-async function _sealRecord(masterKeyB64, infoStr, obj) {
+async function _sealRecord(masterKeyB64, infoStr, obj, aad) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await _deriveKey(masterKeyB64, infoStr, salt);
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, _enc.encode(JSON.stringify(obj)));
-  return JSON.stringify({ v: 1, s: b64encode(salt), i: b64encode(iv), d: b64encode(ct) });
+  const algo = { name: 'AES-GCM', iv };
+  // v2：把记录所在的 KV key 作为 AAD 绑进密文，防止有 KV 写权限的人在账号之间互换密文
+  if (aad) algo.additionalData = _enc.encode(String(aad));
+  const ct = await crypto.subtle.encrypt(algo, key, _enc.encode(JSON.stringify(obj)));
+  return JSON.stringify({ v: aad ? 2 : 1, s: b64encode(salt), i: b64encode(iv), d: b64encode(ct) });
 }
 
-async function _openRecord(masterKeyB64, infoStr, text) {
+async function _openRecord(masterKeyB64, infoStr, text, aad) {
   const box = JSON.parse(text);
-  if (box.v !== 1) throw new Error('不认识的记录版本');
+  if (box.v !== 1 && box.v !== 2) throw new Error('不认识的记录版本');
+  if (box.v === 2 && !aad) throw new Error('这条记录需要 AAD 才能解密');
+  const algo = { name: 'AES-GCM', iv: b64decode(box.i) };
+  if (box.v === 2) algo.additionalData = _enc.encode(String(aad));
   const key = await _deriveKey(masterKeyB64, infoStr, b64decode(box.s));
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(box.i) }, key, b64decode(box.d));
+  const pt = await crypto.subtle.decrypt(algo, key, b64decode(box.d));
   return JSON.parse(_dec.decode(pt));
 }
 
@@ -217,9 +293,8 @@ const dec = _dec;
 /* ------------------------------------------------------------------ */
 
 const TRAE_INFO = 'trae-signin/v1/account';
-async function deriveKey(env, salt) { return _deriveKey(env.TRAE_MASTER_KEY, TRAE_INFO, salt); }
-async function sealRecord(env, obj) { return _sealRecord(env.TRAE_MASTER_KEY, TRAE_INFO, obj); }
-async function openRecord(env, text) { return _openRecord(env.TRAE_MASTER_KEY, TRAE_INFO, text); }
+async function sealRecord(env, obj, aad) { return _sealRecord(env.TRAE_MASTER_KEY, TRAE_INFO, obj, aad); }
+async function openRecord(env, text, aad) { return _openRecord(env.TRAE_MASTER_KEY, TRAE_INFO, text, aad); }
 
 /* ------------------------------------------------------------------ */
 /* ECDSA：P-256 / SHA-256，输出 base64(DER)，低 s 归一化               */
@@ -566,7 +641,8 @@ async function listAccounts(env) {
     const r = await env.TRAE_KV.list({ prefix: ACCT_PREFIX, cursor });
     for (const k of r.keys) {
       const id = String(k.name || '').slice(ACCT_PREFIX.length);
-      if (id) out.push({ id });
+      // metadata 里存着这份记录的对外字段，列表页拿到就不用再逐条解密；老记录没有就是 null
+      if (id) out.push({ id, metadata: k.metadata || null });
     }
     cursor = r.list_complete ? null : r.cursor;
   } while (cursor);
@@ -576,11 +652,43 @@ async function listAccounts(env) {
 async function getAccount(env, id) {
   const raw = await env.TRAE_KV.get(acctKey(id));
   if (!raw) return null;
-  return openRecord(env, raw);
+  // 记录与所在的 KV key 绑定（AAD）：换个键名就解不开，防止密文在账号之间被挪用
+  return openRecord(env, raw, acctKey(id));
 }
 
 async function putAccount(env, acct) {
-  await env.TRAE_KV.put(acctKey(acct.id), await sealRecord(env, acct));
+  const key = acctKey(acct.id);
+  const text = await sealRecord(env, acct, key);
+  // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，超了就把 lastMsg 截短再写
+  let meta = publicAccount(acct, Date.now(), bjDay());
+  if (JSON.stringify(meta).length > 1000) {
+    meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
+  }
+  await env.TRAE_KV.put(key, text, { metadata: meta });
+}
+
+/** 对外字段：只放页面要展示的，令牌/私钥这类能直接冒用身份的字段一律不出去 */
+function publicAccount(a, now, today) {
+  return {
+    id: a.id,
+    label: a.label,
+    lastState: a.lastState,
+    lastMsg: a.lastMsg,
+    lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
+    lastOkDate: a.lastOkDate ?? null,
+    lastCredit: a.lastCredit ?? null,
+    credits: typeof a.credits === 'number' ? Math.round(a.credits * 100) / 100 : null,
+    totalCredit: a.totalCredit ?? 0,
+    totalSigned: a.totalSigned ?? 0,
+    cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
+    // 私钥只报"有没有配"这个布尔，内容永不出门
+    hasKeys: !!(a.privateKeyPem && a.publicKeyPem),
+    hasDevice: !!String(a.deviceId || '').trim(),
+    failStreak: Number(a.failStreak) || 0,
+    today,
+    signedToday: a.lastOkDate === today,
+    ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -616,18 +724,21 @@ async function recordStats(env, results, day = bjDay()) {
     const bucket = box[day] || (box[day] = {});
     for (const r of rows) {
       const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
-      const bal = Number(r.credits);
+      // 余额缺失（例如这一轮只是「已签跳过」）别当 0 记：Number(null) 会变成 0
+      const bal = r.credits == null ? NaN : Number(r.credits);
       const label = String(r.label || '').slice(0, 40);
       const prev = bucket[r.id];
       const prevPt = prev ? Number(prev[1]) || 0 : 0;
+      const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
       const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
-      // 同一天可能跑好几轮：后面那轮多半是「已签跳过」，
-      // 不能把前面已经记下的到账覆盖成 0，否则趋势图会凭空少一天。
-      if (prev && prevPt > pt) {
-        bucket[r.id] = [prev[0], prevPt, prev[2] ?? balNow, prev[3] || label];
-      } else {
-        bucket[r.id] = [String(r.state || ''), pt, balNow, label];
-      }
+      // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
+      // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
+      bucket[r.id] = [
+        String(r.state || ''),
+        Math.max(prevPt, pt),
+        balNow == null ? prevBal : balNow,
+        label || (prev ? prev[3] || '' : ''),
+      ];
     }
     await env.TRAE_KV.put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
   } catch {
@@ -926,30 +1037,43 @@ async function handleList(request, env) {
   const now = Date.now();
   const today = bjDay(now);
 
-  // 账户之间互不依赖，并发读 KV 比逐个 await 快很多（账户数越多差距越明显）
-  const accts = await Promise.all(list.map((meta) => getAccount(env, meta.id)));
-  const out = accts.filter(Boolean).map((a) => ({
-      id: a.id,
-      label: a.label,
-      lastState: a.lastState,
-      lastMsg: a.lastMsg,
-      lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
-      lastOkDate: a.lastOkDate ?? null,
-      lastCredit: a.lastCredit ?? null,
-      credits: typeof a.credits === 'number' ? Math.round(a.credits * 100) / 100 : null,
-      totalCredit: a.totalCredit ?? 0,
-      totalSigned: a.totalSigned ?? 0,
-      cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
-      hasKeys: !!(a.privateKeyPem && a.publicKeyPem),
-      hasDevice: !!String(a.deviceId || '').trim(),
-      failStreak: Number(a.failStreak) || 0,
-      // 服务端当场判定，避免前端拿历史状态跨天残留
+  // 优先用 KV 里的 metadata：多数情况下整个列表一次解密都不用做。
+  // 只有没带 metadata 的老记录才真读一遍密文，且单条失败只标记出来，不让整个列表 500。
+  const need = list.filter((m) => !m.metadata);
+  const loaded = new Map();
+  const brokenIds = [];
+  if (need.length) {
+    const settled = await Promise.allSettled(need.map((m) => getAccount(env, m.id)));
+    settled.forEach((s, i) => {
+      if (s.status === 'fulfilled' && s.value) loaded.set(need[i].id, publicAccount(s.value, now, today));
+      else brokenIds.push(need[i].id);
+    });
+  }
+
+  const accounts = [];
+  for (const m of list) {
+    const a = m.metadata || loaded.get(m.id);
+    if (!a) {
+      if (!brokenIds.includes(m.id)) brokenIds.push(m.id);
+      continue;
+    }
+    // today / signedToday / ranToday 跨天会过期，按当前时间重新判定
+    accounts.push({
+      ...a,
       today,
       signedToday: a.lastOkDate === today,
-      ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
+      ranToday: !!a.lastRun && String(a.lastRun).slice(0, 10) === today,
+      cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
       // 令牌与私钥永不下发
-    }));
-  return json({ count: out.length, today, accounts: out });
+    });
+  }
+  return json({
+    count: accounts.length,
+    today,
+    accounts,
+    broken: brokenIds.length,
+    brokenIds: brokenIds.slice(0, 20),
+  });
 }
 
 const FAIL_STATES_TRAE = new Set(['error', 'token_dead']);
@@ -975,11 +1099,16 @@ const SELF_PREFIX_TRAE = '/trae';
  * 全新的调用里跑、拿到自己独立的子请求配额；本次调用自己每个账号只占 1 个子请求。
  */
 async function selfRunOne(origin, adminToken, id, force) {
-  const res = await fetch(origin + SELF_PREFIX_TRAE + '/api/run-one', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-    body: JSON.stringify({ id, force, stats: false }),
-  });
+  // 自请求这一跳也要有上限，否则一个账号卡住会把整批拖到超时
+  const res = await fetchWithTimeout(
+    origin + SELF_PREFIX_TRAE + '/api/run-one',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
+      body: JSON.stringify({ id, force, stats: false }),
+    },
+    30000
+  );
   let data = null;
   try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error:', e.message); }
   if (!data) throw new Error('自请求失败 HTTP ' + res.status);
@@ -991,10 +1120,10 @@ async function handleRun(request, env, force) {
   const list = await listAccounts(env);
   const origin = new URL(request.url).origin;
   const adminToken = internalSecret(env);
-  const results = [];
-  for (const meta of list) {
+  // 账号之间互不依赖，限并发 4 路跑：串行太慢，全开又容易打满子请求配额
+  const results = await runPool(list, 4, async (meta) => {
     try {
-      results.push(await selfRunOne(origin, adminToken, meta.id, force));
+      return await selfRunOne(origin, adminToken, meta.id, force);
     } catch (e) {
       // 自请求不通（没有域名 / 子请求被拒 / 鉴权不匹配）时降级为本次调用里直接跑：
       // 宁可多花一个子请求，也不要整批账号一个都不签。
@@ -1004,17 +1133,17 @@ async function handleRun(request, env, force) {
         const r = await signinOne(env, acct, { force });
         await trackFailStreak(env, acct, r.state);
         r.failStreak = acct.failStreak || 0;
-        results.push(r);
+        return r;
       } catch (e2) {
-        results.push({
+        return {
           id: meta.id,
           label: meta.label || meta.id,
           state: 'error',
           msg: e.message + (e2 && e2.message && e2.message !== e.message ? '；降级也失败：' + e2.message : ''),
-        });
+        };
       }
     }
-  }
+  });
   await recordStats(env, results);
   return json({
     at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
@@ -1700,8 +1829,8 @@ const dec = _dec;
 
 const WB_INFO = 'wb-signin/v1/account';
 async function deriveKey(env, salt) { return _deriveKey(env.WB_MASTER_KEY, WB_INFO, salt); }
-async function sealRecord(env, obj) { return _sealRecord(env.WB_MASTER_KEY, WB_INFO, obj); }
-async function openRecord(env, text) { return _openRecord(env.WB_MASTER_KEY, WB_INFO, text); }
+async function sealRecord(env, obj, aad) { return _sealRecord(env.WB_MASTER_KEY, WB_INFO, obj, aad); }
+async function openRecord(env, text, aad) { return _openRecord(env.WB_MASTER_KEY, WB_INFO, text, aad); }
 
 /* ------------------------------------------------------------------ */
 /* KV 读写                                                             */
@@ -1719,7 +1848,8 @@ async function listAccounts(env) {
     const r = await env.WB_KV.list({ prefix: ACCT_PREFIX, cursor });
     for (const k of r.keys) {
       const id = String(k.name || '').slice(ACCT_PREFIX.length);
-      if (id) out.push({ id });
+      // metadata 里存着这份记录的对外字段，列表页拿到就不用再逐条解密；老记录没有就是 null
+      if (id) out.push({ id, metadata: k.metadata || null });
     }
     cursor = r.list_complete ? null : r.cursor;
   } while (cursor);
@@ -1729,11 +1859,41 @@ async function listAccounts(env) {
 async function getAccount(env, id) {
   const raw = await env.WB_KV.get(acctKey(id));
   if (!raw) return null;
-  return openRecord(env, raw);
+  // 记录与所在的 KV key 绑定（AAD），换个键名解不开，防止密文在账号之间被挪用
+  return openRecord(env, raw, acctKey(id));
 }
 
 async function putAccount(env, acct) {
-  await env.WB_KV.put(acctKey(acct.id), await sealRecord(env, acct));
+  const key = acctKey(acct.id);
+  const text = await sealRecord(env, acct, key);
+  // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，按 UTF-8 字节数判断，超了就把 lastMsg 截短再写
+  let meta = publicAccount(acct, Date.now(), bjDay());
+  if (enc.encode(JSON.stringify(meta)).length > 1000) {
+    meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
+  }
+  await env.WB_KV.put(key, text, { metadata: meta });
+}
+
+/** 对外字段：只放页面要展示的，令牌/uid 这类能直接冒用身份的字段一律不出去 */
+function publicAccount(a, now, today) {
+  const reg = regionOf(a.region);
+  return {
+    id: a.id,
+    label: a.label,
+    region: reg.key,
+    regionName: reg.name,
+    lastState: a.lastState,
+    lastMsg: a.lastMsg,
+    lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
+    lastOkDate: a.lastOkDate ?? null,
+    streak: a.streak ?? null,
+    total: a.total ?? null,
+    totalSigned: a.totalSigned ?? 0,
+    failStreak: Number(a.failStreak) || 0,
+    today,
+    signedToday: a.lastOkDate === today,
+    ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1754,18 +1914,21 @@ async function recordStats(env, results, day = bjDay()) {
     const bucket = box[day] || (box[day] = {});
     for (const r of rows) {
       const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
-      const bal = Number(r.credits);
+      // 余额缺失（例如这一轮只是「已签跳过」）别当 0 记，留空由历史值兜底
+      const bal = r.credits == null ? NaN : Number(r.credits);
       const label = String(r.label || '').slice(0, 40);
       const prev = bucket[r.id];
       const prevPt = prev ? Number(prev[1]) || 0 : 0;
+      const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
       const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
-      // 同一天可能跑好几轮：后面那轮多半是「已签跳过」，
-      // 不能把前面已经记下的到账覆盖成 0，否则趋势图会凭空少一天。
-      if (prev && prevPt > pt) {
-        bucket[r.id] = [prev[0], prevPt, prev[2] ?? balNow, prev[3] || label];
-      } else {
-        bucket[r.id] = [String(r.state || ''), pt, balNow, label];
-      }
+      // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
+      // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
+      bucket[r.id] = [
+        String(r.state || ''),
+        Math.max(prevPt, pt),
+        balNow == null ? prevBal : balNow,
+        label || (prev ? prev[3] || '' : ''),
+      ];
     }
     await env.WB_KV.put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
   } catch {
@@ -2231,27 +2394,37 @@ async function handleLoginPoll(request, env) {
 
 async function handleList(request, env) {
   const list = await listAccounts(env);
-  // 账户之间互不依赖，并发读 KV 比逐个 await 快很多
-  const accts = await Promise.all(list.map((meta) => getAccount(env, meta.id)));
-  const out = accts.filter(Boolean).map((a) => {
-    const reg = regionOf(a.region);
-    return {
-      id: a.id,
-      label: a.label,
-      region: reg.key,
-      regionName: reg.name,
-      lastState: a.lastState,
-      lastMsg: a.lastMsg,
-      lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
-      lastOkDate: a.lastOkDate ?? null,
-      streak: a.streak ?? null,
-      total: a.total ?? null,
-      totalSigned: a.totalSigned ?? 0,
-      failStreak: Number(a.failStreak) || 0,
-      // 永远不返回令牌，连指纹都不给
-    };
+  const now = Date.now();
+  const today = bjDay(now);
+
+  // 优先用 KV 里的 metadata：多数情况下整个列表一次解密都不用做。
+  // 只有没带 metadata 的老记录才真读一遍，且单条失败只标记出来，不让整个列表 500。
+  const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object');
+  const loaded = await Promise.allSettled(need.map((m) => getAccount(env, m.id)));
+  const byId = new Map();
+  const brokenIds = [];
+  loaded.forEach((r, i) => {
+    if (r.status === 'fulfilled' && r.value) byId.set(need[i].id, publicAccount(r.value, now, today));
+    else brokenIds.push(need[i].id);
   });
-  return json({ count: out.length, accounts: out });
+
+  const out = [];
+  for (const meta of list) {
+    const a = meta.metadata && typeof meta.metadata === 'object' ? meta.metadata : byId.get(meta.id);
+    if (!a) {
+      if (!brokenIds.includes(meta.id)) brokenIds.push(meta.id);
+      continue;
+    }
+    // today/signedToday/ranToday 跨天会过期，按当前时间重新判定
+    out.push({
+      ...a,
+      today,
+      signedToday: a.lastOkDate === today,
+      ranToday: !!a.lastRun && String(a.lastRun).slice(0, 10) === today,
+      // 永远不返回令牌，连指纹都不给
+    });
+  }
+  return json({ count: out.length, today, accounts: out, broken: brokenIds.length, brokenIds });
 }
 
 /** 实时查询余额/签到状态：只读，不提交 daily-checkin，不影响当天签到判定 */
@@ -2342,11 +2515,16 @@ const SELF_PREFIX_WB = '/wb';
  * 调用里跑，拿到自己独立的子请求配额；本次调用自己每个账号只占 1 个子请求。
  */
 async function selfRunOne(origin, adminToken, id, force) {
-  const res = await fetch(origin + SELF_PREFIX_WB + '/api/run-one', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-    body: JSON.stringify({ id, force, stats: false }),
-  });
+  // 自请求这一跳也要有上限，否则一个账号卡住会把整批拖到超时
+  const res = await fetchWithTimeout(
+    origin + SELF_PREFIX_WB + '/api/run-one',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
+      body: JSON.stringify({ id, force, stats: false }),
+    },
+    30000
+  );
   let data = null;
   try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error:', e.message); }
   if (!data) throw new Error('自请求失败 HTTP ' + res.status);
@@ -2358,10 +2536,10 @@ async function handleRun(request, env, force) {
   const list = await listAccounts(env);
   const origin = new URL(request.url).origin;
   const adminToken = internalSecret(env);
-  const results = [];
-  for (const meta of list) {
+  // 账号之间互不依赖，限并发 4 路跑：串行太慢，全开又容易打满子请求配额
+  const results = await runPool(list, 4, async (meta) => {
     try {
-      results.push(await selfRunOne(origin, adminToken, meta.id, force));
+      return await selfRunOne(origin, adminToken, meta.id, force);
     } catch (e) {
       // 自请求走不通（比如子请求配额耗尽）就降级成本进程直接跑，别让整批都报错
       try {
@@ -2370,17 +2548,17 @@ async function handleRun(request, env, force) {
         const r = await signinOne(env, acct, { force });
         await trackFailStreak(env, acct, r.state);
         r.failStreak = acct.failStreak || 0;
-        results.push(r);
+        return r;
       } catch (e2) {
-        results.push({
+        return {
           id: meta.id,
           label: meta.label || meta.id,
           state: 'error',
           msg: e.message + (e2 && e2.message && e2.message !== e.message ? '；降级也失败：' + e2.message : ''),
-        });
+        };
       }
     }
-  }
+  });
   const summary = {
     at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     accounts: results.length,
@@ -2515,7 +2693,9 @@ return { fetch: __mod.fetch, scheduled: __mod.scheduled };
 
 const Qoder = (() => {
 /* 国内版与国际版是两套独立站点：授权页、接口域名、语言都不同，
-   但设备授权（PKCE）和活动领取的接口形状完全一致。 */
+   但设备授权（PKCE）和活动领取的接口形状完全一致。
+   clientId / redirectUri 默认留空：设备授权不强制要求，留空就不带；
+   要带的话按地区配环境变量（见 handleLoginStart），这里只作为兜底常量。 */
 const REGIONS = {
   cn: {
     key: 'cn',
@@ -2576,8 +2756,8 @@ function jwtClaims(tok) {
 
 const QODER_INFO = 'qoder-signin/v1/account';
 async function deriveKey(env, salt) { return _deriveKey(env.QODER_MASTER_KEY, QODER_INFO, salt); }
-async function sealRecord(env, obj) { return _sealRecord(env.QODER_MASTER_KEY, QODER_INFO, obj); }
-async function openRecord(env, text) { return _openRecord(env.QODER_MASTER_KEY, QODER_INFO, text); }
+async function sealRecord(env, obj, aad) { return _sealRecord(env.QODER_MASTER_KEY, QODER_INFO, obj, aad); }
+async function openRecord(env, text, aad) { return _openRecord(env.QODER_MASTER_KEY, QODER_INFO, text, aad); }
 
 /* ------------------------------------------------------------------ */
 /* KV 读写                                                             */
@@ -2596,7 +2776,8 @@ async function listAccounts(env) {
     const r = await env.QODER_KV.list({ prefix: ACCT_PREFIX, cursor });
     for (const k of r.keys) {
       const id = String(k.name || '').slice(ACCT_PREFIX.length);
-      if (id) out.push({ id });
+      // metadata 里存着这份记录的对外字段，列表页拿到就不用再逐条解密；老记录没有就是 null
+      if (id) out.push({ id, metadata: k.metadata || null });
     }
     cursor = r.list_complete ? null : r.cursor;
   } while (cursor);
@@ -2606,11 +2787,46 @@ async function listAccounts(env) {
 async function getAccount(env, id) {
   const raw = await env.QODER_KV.get(acctKey(id));
   if (!raw) return null;
-  return openRecord(env, raw);
+  // 记录与所在的 KV key 绑定（AAD）：换个键名解不开，防止密文在账号之间被挪用
+  return openRecord(env, raw, acctKey(id));
 }
 
 async function putAccount(env, acct) {
-  await env.QODER_KV.put(acctKey(acct.id), await sealRecord(env, acct));
+  const key = acctKey(acct.id);
+  const text = await sealRecord(env, acct, key);
+  // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，按 UTF-8 字节数判断，超了就把 lastMsg 截短再写
+  let meta = publicAccount(acct, Date.now(), bjDay());
+  if (new TextEncoder().encode(JSON.stringify(meta)).length > 1000) {
+    meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
+  }
+  await env.QODER_KV.put(key, text, { metadata: meta });
+}
+
+/** 对外字段：只放页面要展示的；令牌 / 设备 token 这类能直接冒用身份的字段一律不出去 */
+function publicAccount(a, now, today) {
+  const reg = regionOf(a.region);
+  // 账号自带的设备身份只报「有没有配」，不回传 token / type 的值
+  const own = !!(a?.machine && String(a.machine.token || '').trim() && String(a.machine.type || '').trim());
+  return {
+    id: a.id,
+    label: a.label,
+    region: reg.key,
+    regionName: reg.name,
+    machine: { own },
+    lastState: a.lastState,
+    lastMsg: a.lastMsg,
+    lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
+    lastOkDate: a.lastOkDate ?? null,
+    lastCredit: a.lastCredit ?? null,
+    totalCredit: a.totalCredit ?? 0,
+    totalSigned: a.totalSigned ?? 0,
+    cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
+    failStreak: Number(a.failStreak) || 0,
+    today,
+    signedToday: a.lastOkDate === today,
+    ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
+    via: a.via || '',
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -2631,18 +2847,21 @@ async function recordStats(env, results, day = bjDay()) {
     const bucket = box[day] || (box[day] = {});
     for (const r of rows) {
       const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
-      const bal = Number(r.credits);
+      // 余额缺失（例如这一轮只是「已签跳过」）别当 0 记，留空由历史值兜底
+      const bal = r.credits == null ? NaN : Number(r.credits);
       const label = String(r.label || '').slice(0, 40);
       const prev = bucket[r.id];
       const prevPt = prev ? Number(prev[1]) || 0 : 0;
+      const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
       const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
-      // 同一天可能跑好几轮：后面那轮多半是「已签跳过」，
-      // 不能把前面已经记下的到账覆盖成 0，否则趋势图会凭空少一天。
-      if (prev && prevPt > pt) {
-        bucket[r.id] = [prev[0], prevPt, prev[2] ?? balNow, prev[3] || label];
-      } else {
-        bucket[r.id] = [String(r.state || ''), pt, balNow, label];
-      }
+      // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
+      // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
+      bucket[r.id] = [
+        String(r.state || ''),
+        Math.max(prevPt, pt),
+        balNow == null ? prevBal : balNow,
+        label || (prev ? prev[3] || '' : ''),
+      ];
     }
     await env.QODER_KV.put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
   } catch {
@@ -2789,11 +3008,10 @@ async function hasMachinePair(acct, env) {
 }
 
 /** 列表里给每个账号标的身份来源：账号自带 > 地区控制台 > 环境变量 */
-function accountMachineStatus(acct, regionStatus) {
-  const own = !!(acct?.machine && String(acct.machine.token || '').trim() && String(acct.machine.type || '').trim());
+function machineView(own, regionStatus) {
   return {
-    own,
-    configured: own || !!(regionStatus && regionStatus.configured),
+    own: !!own,
+    configured: !!own || !!(regionStatus && regionStatus.configured),
     source: own ? 'account' : (regionStatus ? regionStatus.source : 'none'),
   };
 }
@@ -2855,14 +3073,22 @@ async function handleLoginStart(request, env) {
   const nonce = randomHex(16);
   const machineId = crypto.randomUUID();
 
-  // 参数顺序照抄官网：client_id 在前、redirect_uri 在后，少一个服务端会拒绝
+  // 设备授权只要求 challenge/challenge_method/machine_id/nonce，client_id 与 redirect_uri
+  // 都是可选的（官网本身允许不带），这里只是留着按地区覆盖的能力：
+  // 想要就配 QODER_CLIENT_ID_CN / QODER_REDIRECT_URI_CN（国际版把 _CN 换成 _INTL）。
+  const sfx = region.key === 'intl' ? '_INTL' : '_CN';
+  const pick = (name) => String((env && (env[name + sfx] || env[name])) || '').trim();
+  const clientId = pick('QODER_CLIENT_ID') || String(region.clientId || '').trim();
+  const redirectUri = pick('QODER_REDIRECT_URI') || String(region.redirectUri || '').trim();
+
+  // 参数顺序照抄官网：client_id 在前、redirect_uri 在后
   const pairs = [
     ['challenge', challenge],
     ['challenge_method', 'S256'],
   ];
-  if (region.clientId) pairs.push(['client_id', region.clientId]);
+  if (clientId) pairs.push(['client_id', clientId]);
   pairs.push(['machine_id', machineId], ['nonce', nonce]);
-  if (region.redirectUri) pairs.push(['redirect_uri', region.redirectUri]);
+  if (redirectUri) pairs.push(['redirect_uri', redirectUri]);
 
   const authUrl = region.web + EP.devicePage + '?' + pairs
     .map(([k, v]) => k + '=' + encodeURIComponent(v))
@@ -3110,10 +3336,15 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   let at = String(acct.accessToken || '');
   let list;
   try {
-    if (!at) at = await refreshAccount(acct);
+    if (!at) {
+      at = await refreshAccount(acct);
+      // refreshToken 是一次性的：换到的新令牌必须立刻落盘，否则后面任何一步失败就把它烧掉了
+      await putAccount(env, acct);
+    }
     list = await fetchCampaigns(at, acct, env);
     if ((list.status === 401 || list.status === 403) && acct.refreshToken) {
       at = await refreshAccount(acct);
+      await putAccount(env, acct);
       list = await fetchCampaigns(at, acct, env);
     }
   } catch (e) {
@@ -3286,39 +3517,49 @@ async function handleList(request, env) {
   const now = Date.now();
   const today = bjDay(now);
 
-  // 账户之间互不依赖，并发读 KV 比逐个 await 快很多
-  const accts = await Promise.all(list.map((meta) => getAccount(env, meta.id)));
+  // 优先用 KV 里的 metadata：多数情况下整个列表一次解密都不用做。
+  // 只有没带 metadata 的老记录才真读一遍，且单条失败只标记出来，不让整个列表 500。
+  const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object');
+  const loaded = await Promise.allSettled(need.map((m) => getAccount(env, m.id)));
+  const byId = new Map();
+  const brokenIds = [];
+  loaded.forEach((r, i) => {
+    if (r.status === 'fulfilled' && r.value) byId.set(need[i].id, publicAccount(r.value, now, today));
+    else brokenIds.push(need[i].id);
+  });
+
   const machine = {
     cn: await machineStatus(env, REGIONS.cn),
     intl: await machineStatus(env, REGIONS.intl),
   };
-  const out = accts.filter(Boolean).map((a) => ({
-      id: a.id,
-      label: a.label,
-      region: regionOf(a.region).key,
-      regionName: regionOf(a.region).name,
-      machine: accountMachineStatus(a, machine[regionOf(a.region).key]),
-      lastState: a.lastState,
-      lastMsg: a.lastMsg,
-      lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
-      lastOkDate: a.lastOkDate ?? null,
-      lastCredit: a.lastCredit ?? null,
-      totalCredit: a.totalCredit ?? 0,
-      totalSigned: a.totalSigned ?? 0,
-      cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
-      failStreak: Number(a.failStreak) || 0,
+
+  const out = [];
+  for (const meta of list) {
+    const a = meta.metadata && typeof meta.metadata === 'object' ? meta.metadata : byId.get(meta.id);
+    if (!a) {
+      if (!brokenIds.includes(meta.id)) brokenIds.push(meta.id);
+      continue;
+    }
+    const rg = regionOf(a.region).key;
+    out.push({
+      ...a,
+      // 跨天会过期的字段按当前时间重新判定，别把「昨天已签」显示成今天
       today,
       signedToday: a.lastOkDate === today,
-      ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
-      via: a.via || '',
-      // 令牌永不下发
-    }));
+      ranToday: a.today === today && !!a.ranToday,
+      cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
+      machine: machineView(!!(a.machine && a.machine.own), machine[rg]),
+      // 令牌 / 设备 token 永不下发
+    });
+  }
   return json({
     count: out.length,
     today,
     accounts: out,
     machine,
     envKeys: env.QODER_ENV_KEYS || [],
+    broken: brokenIds.length,
+    brokenIds,
   });
 }
 
@@ -3343,11 +3584,12 @@ const SELF_PREFIX_QODER = '/qoder';
  * 调用里跑，拿到自己独立的子请求配额；本次调用自己每个账号只占 1 个子请求。
  */
 async function selfRunOne(origin, adminToken, id, force) {
-  const res = await fetch(origin + SELF_PREFIX_QODER + '/api/run-one', {
+  // 自请求这一跳也要有上限：单个账号卡住不能把整批拖死
+  const res = await fetchWithTimeout(origin + SELF_PREFIX_QODER + '/api/run-one', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
     body: JSON.stringify({ id, force, stats: false }),
-  });
+  }, 30000);
   let data = null;
   try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error:', e.message); }
   if (!data) throw new Error('自请求失败 HTTP ' + res.status);
@@ -3359,10 +3601,10 @@ async function handleRun(request, env, force) {
   const list = await listAccounts(env);
   const origin = new URL(request.url).origin;
   const adminToken = internalSecret(env);
-  const results = [];
-  for (const meta of list) {
+  // 每个账号发一次自请求、各自占用独立配额；限 4 路并发，别一次把子请求和带宽打满
+  const results = await runPool(list, 4, async (meta) => {
     try {
-      results.push(await selfRunOne(origin, adminToken, meta.id, force));
+      return await selfRunOne(origin, adminToken, meta.id, force);
     } catch (e) {
       // 自请求失败（拿不到域名 / 子请求被拦 / 口令不匹配）时不能只记一笔 error：
       // 就地跑一遍，签到结果照样拿到手。
@@ -3372,17 +3614,17 @@ async function handleRun(request, env, force) {
         const r = await signinOne(env, acct, { force });
         await trackFailStreak(env, acct, r.state);
         r.failStreak = acct.failStreak || 0;
-        results.push(r);
+        return r;
       } catch (e2) {
-        results.push({
+        return {
           id: meta.id,
           label: meta.label || meta.id,
           state: 'error',
           msg: e.message + (e2 && e2.message && e2.message !== e.message ? '；降级也失败：' + e2.message : ''),
-        });
+        };
       }
     }
-  }
+  });
   await recordStats(env, results);
   return json({
     at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
@@ -3502,7 +3744,11 @@ async function handleInspect(request, env) {
   let at = String(acct.accessToken || '');
   let r;
   try {
-    if (!at) at = await refreshAccount(acct);
+    if (!at) {
+      at = await refreshAccount(acct);
+      // 续期会轮换令牌：刷新成功就先落盘，后面抓活动失败也不会把 refreshToken 烧掉
+      await putAccount(env, acct);
+    }
     r = await fetchCampaigns(at, acct, env);
     if ((r.status === 401 || r.status === 403) && acct.refreshToken) {
       at = await refreshAccount(acct);
@@ -3748,8 +3994,8 @@ const dec = _dec;
 
 const DOUBAO_INFO = 'doubao-signin/v1/account';
 async function deriveKey(env, salt) { return _deriveKey(env.DOUBAO_MASTER_KEY, DOUBAO_INFO, salt); }
-async function sealRecord(env, obj) { return _sealRecord(env.DOUBAO_MASTER_KEY, DOUBAO_INFO, obj); }
-async function openRecord(env, text) { return _openRecord(env.DOUBAO_MASTER_KEY, DOUBAO_INFO, text); }
+async function sealRecord(env, obj, aad) { return _sealRecord(env.DOUBAO_MASTER_KEY, DOUBAO_INFO, obj, aad); }
+async function openRecord(env, text, aad) { return _openRecord(env.DOUBAO_MASTER_KEY, DOUBAO_INFO, text, aad); }
 
 /* ---------------- KV ---------------- */
 
@@ -3764,7 +4010,7 @@ async function listAccounts(env) {
     const r = await env.DOUBAO_KV.list({ prefix: ACCT_PREFIX, cursor });
     for (const k of r.keys) {
       const id = String(k.name || '').slice(ACCT_PREFIX.length);
-      if (id) out.push({ id });
+      if (id) out.push({ id, metadata: k.metadata || null });
     }
     cursor = r.list_complete ? null : r.cursor;
   } while (cursor);
@@ -3772,10 +4018,23 @@ async function listAccounts(env) {
 }
 async function getAccount(env, id) {
   const raw = await env.DOUBAO_KV.get(acctKey(id));
-  return raw ? openRecord(env, raw) : null;
+  // 记录用 KV key 作 AAD 绑定，防止有人把密文在账号之间互换
+  return raw ? openRecord(env, raw, acctKey(id)) : null;
+}
+/** 列表摘要写进 KV metadata：列表页只看元数据，不用把每条密文都取回来解密 */
+function accountMeta(a, now, today) {
+  const meta = publicAccount(a, now, today);
+  // KV metadata 上限 1024 字节（按 UTF-8 算），超了先截断说明文字，再不行直接丢掉
+  const size = () => enc.encode(JSON.stringify(meta)).length;
+  if (size() > 1000) meta.lastMsg = String(meta.lastMsg || '').slice(0, 40);
+  if (size() > 1000) meta.lastMsg = '';
+  return meta;
 }
 async function putAccount(env, acct) {
-  await env.DOUBAO_KV.put(acctKey(acct.id), await sealRecord(env, acct));
+  const now = Date.now();
+  await env.DOUBAO_KV.put(acctKey(acct.id), await sealRecord(env, acct, acctKey(acct.id)), {
+    metadata: accountMeta(acct, now, bjDay(now)),
+  });
 }
 
 async function recordStats(env, results, day = bjDay()) {
@@ -3789,11 +4048,21 @@ async function recordStats(env, results, day = bjDay()) {
     const bucket = box[day] || (box[day] = {});
     for (const r of rows) {
       const pt = Number(r.points ?? 0) || 0;
+      // 豆包没有余额接口：r.credits 缺省时保持 null，绝不能 Number(null)=0 把余额抹成 0
+      const bal = r.credits == null ? NaN : Number(r.credits);
+      const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
       const label = String(r.label || '').slice(0, 40);
       const prev = bucket[r.id];
       const prevPt = prev ? Number(prev[1]) || 0 : 0;
-      if (prev && prevPt > pt) bucket[r.id] = [prev[0], prevPt, prev[2] ?? null, prev[3] || label];
-      else bucket[r.id] = [String(r.state || ''), pt, null, label];
+      const prevBal = prev && prev[2] != null ? prev[2] : null;
+      // 同一天可能跑好几轮：积分取较大值（后面那轮多半是「已签跳过」的 0），
+      // 状态用本轮真实结果，不能保留旧的「已签」把后续失败藏起来。
+      bucket[r.id] = [
+        String(r.state || ''),
+        Math.max(prevPt, pt),
+        balNow != null ? balNow : prevBal,
+        (prev && prev[3]) || label,
+      ];
     }
     await env.DOUBAO_KV.put(key, JSON.stringify(box), { expirationTtl: 300 * 86400 });
   } catch {
@@ -4174,16 +4443,49 @@ function publicAccount(a, now, today) {
   };
 }
 
+/** metadata 是写入时的快照：列表里只把「今天」相关的字段按当前时间重算，其余原样用 */
+function metaToPublic(meta, now, today) {
+  const out = { ...meta };
+  out.today = today;
+  out.signedToday = out.lastOkDate === today;
+  out.ranToday = out.lastRun ? String(out.lastRun).slice(0, 10) === today : false;
+  out.cooldownUntil = Number(out.cooldownUntil || 0) > now ? out.cooldownUntil : 0;
+  return out;
+}
+
 /* ---------------- 路由处理 ---------------- */
 
 async function handleList(request, env) {
   const list = await listAccounts(env);
   const now = Date.now();
   const today = bjDay(now);
-  // 账户之间互不依赖，并发读 KV 比逐个 await 快很多
-  const accts = await Promise.all(list.map((meta) => getAccount(env, meta.id)));
-  const out = accts.filter(Boolean).map((a) => publicAccount(a, now, today));
-  return json({ count: out.length, today, accounts: out });
+  // 有 metadata 的账号直接用摘要，只有老记录（没写 metadata）才回退去取密文
+  const missing = list.filter((m) => !m.metadata);
+  const brokenIds = [];
+  const loaded = new Map();
+  if (missing.length) {
+    // 单条读失败（KV 抖动 / 密文损坏）只跳过这一条，不要把整个列表打成 500
+    const settled = await Promise.allSettled(missing.map((m) => getAccount(env, m.id)));
+    settled.forEach((s, i) => {
+      if (s.status === 'fulfilled' && s.value) loaded.set(missing[i].id, s.value);
+      else brokenIds.push(missing[i].id);
+    });
+  }
+  const accounts = [];
+  for (const m of list) {
+    if (m.metadata) {
+      accounts.push(metaToPublic(m.metadata, now, today));
+      continue;
+    }
+    const a = loaded.get(m.id);
+    if (a) accounts.push(publicAccount(a, now, today));
+  }
+  const out = { count: accounts.length, today, accounts };
+  if (brokenIds.length) {
+    out.broken = brokenIds.length;
+    out.brokenIds = brokenIds;
+  }
+  return json(out);
 }
 
 async function handleAdd(request, env) {
@@ -4351,11 +4653,16 @@ const SELF_PREFIX_DB = '/doubao';
  * 调用里跑，拿到自己独立的子请求配额；本次调用自己每个账号只占 1 个子请求。
  */
 async function selfRunOne(origin, adminToken, id, force) {
-  const res = await fetch(origin + SELF_PREFIX_DB + '/api/run-one', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-    body: JSON.stringify({ id, force, stats: false }),
-  });
+  // 自请求这一跳也要有上限：一个账号卡住不能把整批拖死
+  const res = await fetchWithTimeout(
+    origin + SELF_PREFIX_DB + '/api/run-one',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
+      body: JSON.stringify({ id, force, stats: false }),
+    },
+    30000
+  );
   let data = null;
   try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error:', e.message); }
   if (!data) throw new Error('自请求失败 HTTP ' + res.status);
@@ -4367,10 +4674,10 @@ async function handleRun(request, env, force) {
   const list = await listAccounts(env);
   const origin = new URL(request.url).origin;
   const adminToken = internalSecret(env);
-  const results = [];
-  for (const meta of list) {
+  // 并发 4 路：每路都是一个独立的自请求（各自有独立子请求配额），比串行快得多，也不至于打爆对方
+  const results = (await runPool(list, 4, async (meta) => {
     try {
-      results.push(await selfRunOne(origin, adminToken, meta.id, force));
+      return await selfRunOne(origin, adminToken, meta.id, force);
     } catch (e) {
       // 自请求失败（例如域名不可达）时退化为本地直接执行，至少保证单个账号还能签
       try {
@@ -4379,17 +4686,17 @@ async function handleRun(request, env, force) {
         const r = await signinOne(env, acct, { force });
         await trackFailStreak(env, acct, r.state);
         r.failStreak = acct.failStreak || 0;
-        results.push(r);
+        return r;
       } catch (e2) {
-        results.push({
+        return {
           id: meta.id,
-          label: meta.label || meta.id,
+          label: (meta.metadata && meta.metadata.label) || meta.id,
           state: 'error',
           msg: e.message + (e2 && e2.message && e2.message !== e.message ? '；降级也失败：' + e2.message : ''),
-        });
+        };
       }
     }
-  }
+  })).filter(Boolean);
   await recordStats(env, results);
   return json({
     at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
@@ -4422,6 +4729,19 @@ async function handleRunOne(request, env) {
   return json(r);
 }
 
+/* ---------------- 只读诊断 ---------------- */
+
+/** 豆包活动接口没有统一的余额字段：只有数据里真的带了这个值才返回，否则保持「没查到」 */
+function liveCredits(json) {
+  const d = json && typeof json === 'object' && json.data && typeof json.data === 'object' ? json.data : json;
+  if (!d || typeof d !== 'object') return null;
+  for (const key of ['credits', 'total_credits', 'credit_balance', 'remain_credits', 'balance']) {
+    const v = d[key];
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+  }
+  return null;
+}
+
 async function handleInspect(request, env) {
   const url = new URL(request.url);
   const id = String(url.searchParams.get('id') || '').trim();
@@ -4439,16 +4759,24 @@ async function handleInspect(request, env) {
       detail = await fetchDetail(acct, launch.group);
       tasks = collectTasks(detail.json?.data || detail.json, launch.group);
     }
-    return json({
+    const daily = tasks.filter((t) => t.daily);
+    const out = {
       label: acct.label,
       kind: acct.kind,
       autoClaim: !!acct.autoClaim,
       group: launch.group,
-      dailyTasks: tasks.filter((t) => t.daily),
+      dailyTasks: daily,
       tasks: tasks.slice(0, 12),
       launch: launch.raw,
       detail: detail ? detail.json : null,
-    });
+      fetchedAt: bjDay(),
+    };
+    // 「实时查询」要给出这一次查到的结果，前端就不会继续显示存档里的旧值；
+    // 查不到的（豆包没有余额接口）就不返回，让前端自己回退
+    if (daily.length) out.checkedToday = daily.some((t) => t.checked);
+    const bal = liveCredits(detail ? detail.json : launch.raw);
+    if (bal != null) out.credits = bal;
+    return json(out);
   } catch (e) {
     return json({ label: acct.label, kind: acct.kind, error: e.message, state: e.state || 'error' }, 502);
   }
@@ -4725,42 +5053,65 @@ function json(data, status = 200) {
   });
 }
 
+/* 页面静态资源拆分：运行时把 PAGE 里的 style/script 抽成 /app.css、/app.js，
+   HTML 只留骨架，静态资源可以长缓存；版本号用内容哈希，改代码自动失效 */
+let _pageAssets = null;
+function pageAssets() {
+  if (_pageAssets) return _pageAssets;
+  let html = String(PAGE);
+  let css = '';
+  let js = '';
+  html = html.replace(/<style>([\s\S]*?)<\/style>/, (m, c) => {
+    css = c;
+    return '<link rel="stylesheet" href="/app.css">';
+  });
+  html = html.replace(/<script>([\s\S]*?)<\/script>/g, (m, c) => {
+    js += c + '\n';
+    return '';
+  });
+  html = html.replace('</body>', '<script src="/app.js" defer></script>\n</body>');
+  const ver = hashHex(css + '\n' + js);
+  html = html.replace('/app.css"', '/app.css?v=' + ver + '"').replace('/app.js"', '/app.js?v=' + ver + '"');
+  _pageAssets = { html, css, js, ver };
+  return _pageAssets;
+}
+
 /* 页面 ETag 用内容哈希：改完前端自动失效，不用手工记着改版本号 */
 let _pageEtag = '';
 function pageEtag() {
   if (_pageEtag) return _pageEtag;
-  const s = String(PAGE);
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  _pageEtag = BUILD + '-' + (h >>> 0).toString(16);
+  _pageEtag = BUILD + '-' + hashHex(pageAssets().html);
   return _pageEtag;
 }
 
-function htmlResponse(body, status = 200, nonce = '') {
-  let html = String(body);
+function assetResponse(body, type) {
+  return new Response(body, {
+    headers: {
+      'Content-Type': type,
+      // 文件名带内容哈希，可以放心长缓存
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      'ETag': '"' + hashHex(body) + '"',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+function htmlResponse(body, status = 200) {
   const headers = {
     'Content-Type': 'text/html; charset=utf-8',
-    // 内容哈希做 ETag，命中 If-None-Match 时返回 304，避免每次都整页重下
     'Cache-Control': 'no-cache',
     'ETag': '"' + pageEtag() + '"',
+    'Content-Security-Policy':
+      "default-src 'self' blob:; script-src 'self'; " +
+      "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
+      "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'X-Frame-Options': 'DENY',
     'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   };
-  if (nonce) {
-    html = html
-      .replace(/<script>/g, '<script nonce="' + nonce + '">')
-      .replace(/<style>/g, '<style nonce="' + nonce + '">');
-    headers['Content-Security-Policy'] =
-      "default-src 'self' blob:; script-src 'self' 'nonce-" + nonce + "'; " +
-      "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
-      "frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
-  }
-  return new Response(html, { status, headers });
+  return new Response(String(body), { status, headers });
 }
 
 function safeEqual(a, b) {
@@ -4775,6 +5126,61 @@ function safeEqual(a, b) {
 /** 内部自请求用的口令：优先独立密钥，没配才回退管理员密码（兼容旧部署） */
 function internalSecret(env) {
   return String(env?.INTERNAL_SECRET || env?.ADMIN_TOKEN || '');
+}
+
+/* ---------------- 短期会话令牌 ---------------- */
+const SESSION_TTL = 12 * 3600; // 12 小时
+const _sessionKeyCache = new Map();
+
+function authToken(request) {
+  return (
+    request.headers.get('X-Admin-Token') ||
+    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
+    ''
+  );
+}
+
+async function _sessionKey(env) {
+  // 换 ADMIN_TOKEN 即可让所有旧会话失效；SESSION_SECRET 可单独轮换
+  const raw = String(env.SESSION_SECRET || env.ADMIN_TOKEN || env.MASTER_KEY || '');
+  const cached = _sessionKeyCache.get(raw);
+  if (cached) return cached;
+  const digest = await crypto.subtle.digest('SHA-256', _enc.encode(raw));
+  const key = await crypto.subtle.importKey('raw', digest, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  if (_sessionKeyCache.size > 8) _sessionKeyCache.clear();
+  _sessionKeyCache.set(raw, key);
+  return key;
+}
+
+async function signSession(env, ttlSec = SESSION_TTL) {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const payload = b64urlEncode(_enc.encode(JSON.stringify({ v: 1, exp })));
+  const key = await _sessionKey(env);
+  const sig = await crypto.subtle.sign('HMAC', key, _enc.encode(payload));
+  return { token: payload + '.' + b64urlEncode(sig), exp };
+}
+
+async function verifySession(env, token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return false;
+  try {
+    const key = await _sessionKey(env);
+    const ok = await crypto.subtle.verify('HMAC', key, b64urlDecode(parts[1]), _enc.encode(parts[0]));
+    if (!ok) return false;
+    const data = JSON.parse(_dec.decode(b64urlDecode(parts[0])));
+    return Number(data.exp || 0) > Math.floor(Date.now() / 1000);
+  } catch {
+    return false;
+  }
+}
+
+/** 校验管理员身份：密码 / 内部密钥 / 短期会话令牌都接受 */
+async function checkAdmin(request, env) {
+  const given = authToken(request);
+  if (env.ADMIN_TOKEN && safeEqual(given, env.ADMIN_TOKEN)) return { ok: true, via: 'password' };
+  if (env.INTERNAL_SECRET && safeEqual(given, env.INTERNAL_SECRET)) return { ok: true, via: 'internal' };
+  if (given && (await verifySession(env, given))) return { ok: true, via: 'session' };
+  return { ok: false };
 }
 
 const LOGIN_MAX_ATTEMPTS = 5;
@@ -4849,12 +5255,12 @@ async function guardAdmin(request, env) {
   if (rl.blocked) {
     return { ok: false, res: json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429) };
   }
-  const a = requireAdmin(request, env);
+  const a = await checkAdmin(request, env);
   if (!a.ok) {
     await recordLoginFailure(env, ip);
-    return a;
+    return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
   }
-  return { ok: true };
+  return a;
 }
 
 /** 子模块只认 request.url 上的 path，这里按前缀改写后转发 */
@@ -5385,6 +5791,12 @@ async function qqAccessToken(env, cfg) {
 
 async function sendQQ(env, cfg, text) {
   // QQ 官方机器人：HTTP 主动消息（WebSocket 只用于接收事件，发消息用不上）
+  // 官方对主动消息有严格频次限制：默认每天最多 3 条，可用 QQ_DAILY_LIMIT 调整
+  const capKey = 'notify:qq_sent:' + bjDay();
+  const cap = Math.max(1, Number(env?.QQ_DAILY_LIMIT) || 3);
+  let sent = 0;
+  try { sent = Number(await env?.KV?.get(capKey)) || 0; } catch { /* 读不到就按 0 算 */ }
+  if (sent >= cap) throw new Error(`QQ 今日已发送 ${sent} 条，达到上限 ${cap}，已跳过`);
   const token = await qqAccessToken(env, cfg);
   const base = cfg.sandbox ? 'https://sandbox.api.sgroup.qq.com' : 'https://api.sgroup.qq.com';
   const r = await notifyFetch(base + '/v2/users/' + encodeURIComponent(cfg.openid) + '/messages', {
@@ -5394,6 +5806,7 @@ async function sendQQ(env, cfg, text) {
   if (r.status >= 400) {
     throw new Error('QQ 发送失败 HTTP ' + r.status + '：' + (r.json.message || r.text.slice(0, 140)));
   }
+  try { await env.KV.put(capKey, String(sent + 1), { expirationTtl: 172800 }); } catch { /* 计数失败不影响发送 */ }
 }
 
 /* ---- Bark（iOS 推送）：POST JSON 到 /push，server 默认官方 api.day.app，支持自建服务器 ---- */
@@ -5440,7 +5853,9 @@ async function sendBark(cfg, title, body) {
 async function sendCloudflareEmail(cfg, subject, text) {
   const html = '<pre style="font-family:ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;font-size:14px;line-height:1.6">'
     + String(text).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])) + '</pre>';
-  const fromAddr = cfg.fromName ? `${cfg.fromName} <${cfg.from}>` : cfg.from;
+  // fromName 是管理员手填的：去掉换行，避免被拼进邮件头造成注入
+  const fromName = String(cfg.fromName || '').replace(/[\r\n]+/g, ' ').trim();
+  const fromAddr = fromName ? `${fromName} <${cfg.from}>` : cfg.from;
   const r = await notifyFetch(
     `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfg.accountId)}/email/sending/send`,
     {
@@ -6585,6 +7000,10 @@ function tagDoubao(a, now){
     return '<span class="tag t-warn">限流 ' + Math.ceil((a.cooldownUntil-now)/60000) + ' 分钟</span>';
   }
   if(a.lastState==='token_dead') return '<span class="tag t-bad">Cookie 失效</span>';
+  // 今天还没跑过：不要把昨天的「需客户端 / 待确认 / 可领取」当成今天的状态
+  if(!a.ranToday && ['official','confirming','available'].indexOf(a.lastState) >= 0){
+    return '<span class="tag t-idle">今日未签</span>';
+  }
   if(a.lastState==='official') return '<span class="tag t-warn">需客户端</span>';
   if(a.lastState==='confirming') return '<span class="tag t-warn">待确认</span>';
   if(a.lastState==='available') return '<span class="tag t-warn">可领取</span>';
@@ -6595,6 +7014,7 @@ function tagDoubao(a, now){
 }
 function msgDoubao(a){
   if(a.signedToday) return a.lastMsg || '';
+  if(!a.ranToday && ['official','confirming','available'].indexOf(a.lastState) >= 0) return '';
   if(['token_dead','official','confirming','available','inactive','wait','error'].indexOf(a.lastState) >= 0){
     return a.lastMsg || '';
   }
@@ -6608,7 +7028,8 @@ function opsHtmlDoubao(a){
     + '<button data-mode="' + id + '" data-on="' + (a.autoClaim ? '1' : '0') + '" title="切换自动领取">'
       + ICON_TOGGLE + (a.autoClaim ? '自动：开' : '自动：关') + '</button>'
     + '<button data-info="doubao|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
-    + '<button data-del="doubao|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>';
+    + '<button data-del="doubao|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>'
+    + '<button data-more="doubao|' + id + '" title="更多操作（触屏/键盘可用）">⋯</button>';
 }
 
 function api(path, opts){
@@ -6645,8 +7066,11 @@ function login(password){
     .then(function(res){
       return res.json().catch(function(){ return { error:'响应无法解析' }; }).then(function(d){
         if(!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
-        state.tok = v;
-        sessionStorage.setItem(PWD_KEY, v);
+        // 优先用服务端签发的短期会话令牌，不再把 ADMIN_TOKEN 长期放在 sessionStorage
+        const tok = d.session || v;
+        state.tok = tok;
+        sessionStorage.setItem(PWD_KEY, tok);
+        $('#pwd').value = '';
         setLoginErr('');
         $('#loginView').hidden = true;
         $('#mainView').hidden = false;
@@ -6657,7 +7081,10 @@ function login(password){
     .then(function(){ btn.disabled = false; btn.textContent = '登录'; });
 }
 
+let traeWatch = null;
+
 function logout(msg){
+  if(traeWatch){ clearInterval(traeWatch); traeWatch = null; }
   stopWbQr(); stopQoderQr();
   state.tok = '';
   state.data = { trae:null, wb:null, qoder:null, doubao:null, stats:null };
@@ -6709,7 +7136,8 @@ function opsHtml(p, a){
     + '<button class="re" data-one="' + p + '|' + id + '|1" title="忽略今日已签，重新提交一次">' + ICON_REFRESH + '重签</button>'
     + machine
     + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
-    + '<button data-del="' + p + '|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>';
+    + '<button data-del="' + p + '|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>'
+    + '<button data-more="' + p + '|' + id + '" title="更多操作（触屏/键盘可用）">⋯</button>';
 }
 
 /* 统计分母：永远不会签到的账号（如豆包工作号 inactive）不计入 */
@@ -6739,7 +7167,7 @@ function renderTrae(d){
     + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         const m = msgTrae(a);
-        const gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
+        const gain = (a.signedToday && a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
         return '<tr data-id="' + esc(a.id) + '">'
           + '<td class="labcell" data-label="备注">' + labCellHtml('trae', a.id, a.label) + '</td>'
           + '<td class="st" data-label="状态">' + tagTrae(a, now)
@@ -6822,7 +7250,7 @@ function renderQoder(d){
     + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         const m = msgQoder(a);
-        const gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
+        const gain = (a.signedToday && a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
         const rgn = '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 qoder.com' : '国内版 qoder.com.cn') + '">'
           + (a.region === 'intl' ? '国际版' : '国内版') + '</span>';
         const mi = a.machine || {};
@@ -6911,6 +7339,13 @@ function bindDel(){
     };
   });
 
+  document.querySelectorAll('[data-more]').forEach(function(b){
+    b.onclick = function(ev){
+      ev.stopPropagation();
+      if(window.openRowMenu) window.openRowMenu(b);
+    };
+  });
+
   document.querySelectorAll('[data-one]').forEach(function(b){
     b.onclick = function(){
       const parts = b.dataset.one.split('|');
@@ -6977,11 +7412,15 @@ function bindSort(box, accounts, platform){
     state.sort[platform] = sortDir === 0 ? null : { key: sortKey, dir: sortDir };
     ths.forEach(function(th){
       th.classList.remove('sort-asc', 'sort-desc');
+      th.setAttribute('aria-sort', 'none');
     });
     if(sortDir === 0){ sortKey = null; }
     else {
       const activeTh = Array.from(ths).find(function(th){ return th.dataset.sort === key; });
-      if(activeTh) activeTh.classList.add(sortDir === 1 ? 'sort-asc' : 'sort-desc');
+      if(activeTh){
+        activeTh.classList.add(sortDir === 1 ? 'sort-asc' : 'sort-desc');
+        activeTh.setAttribute('aria-sort', sortDir === 1 ? 'ascending' : 'descending');
+      }
     }
     const rows = Array.from(tbody.querySelectorAll('tr'));
     if(sortDir === 0){
@@ -7005,7 +7444,13 @@ function bindSort(box, accounts, platform){
   if(saved && saved.key && saved.dir) doSort(saved.key, saved.dir);
 
   ths.forEach(function(th){
+    th.setAttribute('tabindex', '0');
+    th.setAttribute('role', 'button');
+    th.setAttribute('aria-sort', 'none');
     th.addEventListener('click', function(){ doSort(th.dataset.sort); });
+    th.addEventListener('keydown', function(ev){
+      if(ev.key === 'Enter' || ev.key === ' '){ ev.preventDefault(); doSort(th.dataset.sort); }
+    });
   });
 }
 
@@ -7069,11 +7514,21 @@ function refreshAccountInfo(p, id){
     .then(function(d){
       const list = (state.data[p] && state.data[p].accounts) || [];
       const a = list.find(function(x){ return x.id === id; }) || { id:id, label:'(未知)' };
+      const raw = d.raw && typeof d.raw === 'object' ? d.raw : {};
+      const credits = d.credits != null ? d.credits
+        : (d.total_credits ?? d.totalCredits ?? raw.total_credits ?? raw.totalCredits ?? raw.credits);
+      const checked = d.checkedToday != null ? d.checkedToday
+        : (raw.checked_in_today != null ? raw.checked_in_today : a.signedToday);
       const merged = Object.assign({}, a, {
-        credits: d.credits != null ? d.credits : a.credits,
-        signedToday: d.checkedToday != null ? d.checkedToday : a.signedToday,
+        credits: credits != null ? credits : a.credits,
+        signedToday: checked,
       });
-      renderAccountInfoRows(p, merged, '已刷新 · ' + (d.fetchedAt || bjToday()));
+      const hasLive = d.credits != null || d.checkedToday != null
+        || raw.total_credits != null || raw.totalCredits != null
+        || raw.checked_in_today != null || raw.credits != null;
+      renderAccountInfoRows(p, merged, hasLive
+        ? '已刷新 · ' + (d.fetchedAt || bjToday())
+        : '已刷新 · 该平台未返回余额/签到字段');
     })
     .catch(function(e){ if (msg) msg.textContent = '查询失败：' + (e.message || e); });
 }
@@ -7141,7 +7596,7 @@ function renderDoubao(d){
     + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         const m = msgDoubao(a);
-        const gain = a.lastState==='checked' && a.lastCredit!=null
+        const gain = a.signedToday && a.lastState==='checked' && a.lastCredit!=null
           ? '+' + a.lastCredit
           : (a.lastState==='available' && a.lastCredit ? '+' + a.lastCredit + ' 待领' : '—');
         const kind = '<span class="rgn" title="' + (a.kind==='work' ? '豆包工作' : '豆包个人号') + '">'
@@ -7187,7 +7642,13 @@ function round2(n){ return Math.round((Number(n) || 0) * 100) / 100; }
 
 function toast(msg){
   let el = document.getElementById('toast');
-  if(!el){ el = document.createElement('div'); el.id = 'toast'; document.body.appendChild(el); }
+  if(!el){
+    el = document.createElement('div');
+    el.id = 'toast';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    document.body.appendChild(el);
+  }
   el.textContent = String(msg || '');
   el.classList.add('show');
   clearTimeout(el._t);
@@ -7615,12 +8076,57 @@ document.querySelectorAll('.tab').forEach(function(t){
   });
 })();
 
-/* 统计页：时间范围切换 + 导出 */
+/* 焦点陷阱：弹窗打开时焦点移入，Tab 在弹窗内循环，关闭后回到触发元素 */
+(function modalA11y(){
+  const sel = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+  function openModals(){
+    return Array.prototype.filter.call(document.querySelectorAll('.nv-mask'), function(m){ return !m.hidden; });
+  }
+  let lastFocus = null, wasOpen = false;
+  function sync(){
+    const open = openModals();
+    if(open.length && !wasOpen){
+      lastFocus = document.activeElement;
+      const first = open[open.length - 1].querySelector(sel);
+      if(first) first.focus();
+    }
+    if(!open.length && wasOpen && lastFocus && lastFocus.focus){
+      lastFocus.focus();
+      lastFocus = null;
+    }
+    wasOpen = open.length > 0;
+  }
+  const mo = new MutationObserver(sync);
+  document.querySelectorAll('.nv-mask').forEach(function(m){
+    mo.observe(m, { attributes: true, attributeFilter: ['hidden'] });
+  });
+  document.addEventListener('keydown', function(e){
+    if(e.key !== 'Tab') return;
+    const open = openModals();
+    if(!open.length) return;
+    const modal = open[open.length - 1];
+    const list = Array.prototype.filter.call(modal.querySelectorAll(sel), function(el){ return el.offsetParent !== null; });
+    if(!list.length) return;
+    const first = list[0], last = list[list.length - 1];
+    if(e.shiftKey && document.activeElement === first){ e.preventDefault(); last.focus(); }
+    else if(!e.shiftKey && document.activeElement === last){ e.preventDefault(); first.focus(); }
+  });
+  document.querySelectorAll('.err').forEach(function(el){ el.setAttribute('aria-live', 'polite'); });
+})();
 document.querySelectorAll('#statRange button').forEach(function(b){
   b.onclick = function(){
     document.querySelectorAll('#statRange button').forEach(function(x){ x.classList.toggle('on', x === b); });
     loadStats(Number(b.dataset.days));
   };
+});
+
+/* 窗口尺寸变化时重排统计图（窄屏/横屏切换） */
+let _chartResize = null;
+window.addEventListener('resize', function(){
+  clearTimeout(_chartResize);
+  _chartResize = setTimeout(function(){
+    if(state.tab === 'stats' && state.data.stats) renderStats(state.data.stats);
+  }, 200);
 });
 
 $('#statExport').onclick = function(){
@@ -7646,6 +8152,7 @@ $('#statExport').onclick = function(){
 /* ---------------- Trae 扫码登录 ---------------- */
 
 function startTraeQr(){
+  if(traeWatch){ clearInterval(traeWatch); traeWatch = null; }
   const btn = $('#traeQr');
   const old = btn.textContent;
   btn.disabled = true; btn.textContent = '准备中…';
@@ -7658,8 +8165,12 @@ function startTraeQr(){
       }else{
         $('#traeQrStatus').textContent = '已打开登录页：扫码登录，页面跳到一个打不开的 127.0.0.1 地址后，复制地址栏的整段链接粘到下面。';
         /* 登录完成后弹窗就会被关掉，这时把光标送到输入框 */
-        const watch = setInterval(function(){
-          if(!w || w.closed){ clearInterval(watch); $('#traeQrUrl').focus(); }
+        traeWatch = setInterval(function(){
+          if(!w || w.closed){
+            clearInterval(traeWatch);
+            traeWatch = null;
+            $('#traeQrUrl').focus();
+          }
         }, 1200);
       }
     })
@@ -7743,7 +8254,7 @@ $('#wbQr').onclick = function(){
 
       let n = 0;
       wbTimer = setInterval(function(){
-        if(n++ > 150){
+        if(n++ > 340){
           stopWbQr();
           $('#wbQrStatus').textContent = '二维码已过期，请点「添加账号」重试';
           return;
@@ -7805,7 +8316,7 @@ function bindQoderAdd(sel, region, regionName){
 
         let n = 0;
         qoderTimer = setInterval(function(){
-          if(n++ > 150){
+          if(n++ > 340){
             stopQoderQr();
             $('#qoderQrStatus').textContent = '授权超时，请重新点「添加账号（' + regionName + '）」';
             return;
@@ -7938,6 +8449,7 @@ function nvOpen(){
     $('#qqOn').checked = qq.enabled !== false;
     $('#qqAppId').value = qq.appId || '';
     $('#qqOpenid').value = qq.openid || '';
+    $('#qqSandbox').checked = !!qq.sandbox;
     $('#qqOnlyFail').checked = qq.onlyOnFailure === true;
     if(window.renderHelperCmds) window.renderHelperCmds();
     $('#qqSecret').value = '';
@@ -7981,6 +8493,7 @@ function nvPayload(){
       appId: $('#qqAppId').value.trim(),
       secret: $('#qqSecret').value.trim(),
       openid: $('#qqOpenid').value.trim(),
+      sandbox: $('#qqSandbox').checked,
       onlyOnFailure: $('#qqOnlyFail').checked,
     },
     bark: {
@@ -8006,6 +8519,15 @@ function nvPayload(){
 function nvSave(){
   return api('/api/notify', { method:'POST', body: JSON.stringify(nvPayload()) });
 }
+
+/* 密钥输入框默认 password，勾选「显示密钥」时临时切回 text */
+const nvShowSecrets = $('#nvShowSecrets');
+if(nvShowSecrets) nvShowSecrets.onchange = function(){
+  ['tgToken','qqSecret','bkKey','emailApiToken'].forEach(function(id){
+    const el = $('#' + id);
+    if(el) el.type = nvShowSecrets.checked ? 'text' : 'password';
+  });
+};
 
 /* 打开详细设置时顺手把对应渠道的开关打开（填了东西没打开开关是最容易踩的坑） */
 function openDetailModal(id, onCheckboxId){
@@ -8090,7 +8612,7 @@ if(saved) login(saved);
       <div class="nv-body">
         <section class="nv-sec">
           <label class="nv-h"><input type="checkbox" id="tgOn"> Telegram</label>
-          <div class="nv-row"><span>Bot Token</span><input id="tgToken" placeholder="123456:ABC-DEF..." autocomplete="off"></div>
+          <div class="nv-row"><span>Bot Token</span><input id="tgToken" type="password" placeholder="123456:ABC-DEF..." autocomplete="new-password"></div>
           <div class="nv-row"><span>Chat ID</span><input id="tgChat" placeholder="123456789" autocomplete="off"></div>
           <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
             <input type="checkbox" id="tgOnlyFail" style="flex:0 0 auto;width:auto"></label>
@@ -8101,8 +8623,10 @@ if(saved) login(saved);
         <section class="nv-sec">
           <label class="nv-h"><input type="checkbox" id="qqOn"> QQ 机器人</label>
           <div class="nv-row"><span>AppID</span><input id="qqAppId" placeholder="q.qq.com 创建机器人后获得" autocomplete="off"></div>
-          <div class="nv-row"><span>AppSecret</span><input id="qqSecret" type="text" placeholder="同一页面的 AppSecret" autocomplete="off"></div>
+          <div class="nv-row"><span>AppSecret</span><input id="qqSecret" type="password" placeholder="同一页面的 AppSecret" autocomplete="new-password"></div>
           <div class="nv-row"><span>OpenID</span><input id="qqOpenid" placeholder="user_openid，不是 QQ 号" autocomplete="off"></div>
+          <label class="nv-row" style="cursor:pointer"><span>沙箱环境</span>
+            <input type="checkbox" id="qqSandbox" style="flex:0 0 auto;width:auto"></label>
           <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
             <input type="checkbox" id="qqOnlyFail" style="flex:0 0 auto;width:auto"></label>
           <p class="nv-tip"><b>怎么拿</b>：本机终端跑下面这条，然后给机器人发条私聊消息，它会直接打印 OpenID。</p>
@@ -8140,6 +8664,9 @@ if(saved) login(saved);
       </div>
       <div class="nv-foot">
         <span class="nv-msg" id="nvMsg"></span>
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;color:var(--dim)">
+          <input type="checkbox" id="nvShowSecrets" style="width:auto"> 显示密钥
+        </label>
         <button type="button" id="nvTest">发测试</button>
         <button type="button" class="pri" id="nvSave">保存</button>
       </div>
@@ -8187,7 +8714,7 @@ if(saved) login(saved);
       <div class="nv-body">
         <section class="nv-sec">
           <div class="nv-row"><span>服务器</span><input id="bkServer" placeholder="https://api.day.app（默认，可填自建地址）" autocomplete="off"></div>
-          <div class="nv-row"><span>Device Key</span><input id="bkKey" placeholder="打开 Bark App 首页复制" autocomplete="off"></div>
+          <div class="nv-row"><span>Device Key</span><input id="bkKey" type="password" placeholder="打开 Bark App 首页复制" autocomplete="new-password"></div>
           <div class="nv-row"><span>分组</span><input id="bkGroup" placeholder="签到（可选，用于通知分组）" autocomplete="off"></div>
           <div class="nv-row"><span>铃声</span><input id="bkSound" placeholder="可选，留空用默认铃声" autocomplete="off"></div>
           <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
@@ -8214,7 +8741,7 @@ if(saved) login(saved);
       <div class="nv-body">
         <section class="nv-sec">
           <div class="nv-row"><span>Account ID</span><input id="emailAccountId" placeholder="Cloudflare 控制台右侧栏可以看到" autocomplete="off"></div>
-          <div class="nv-row"><span>API Token</span><input id="emailApiToken" type="text" placeholder="需要 Email Sending: Edit 权限" autocomplete="off"></div>
+          <div class="nv-row"><span>API Token</span><input id="emailApiToken" type="password" placeholder="需要 Email Sending: Edit 权限" autocomplete="new-password"></div>
           <div class="nv-row"><span>发件地址</span><input id="emailFrom" placeholder="welcome@你的域名（需先 Onboard Domain）" autocomplete="off"></div>
           <div class="nv-row"><span>发件人名</span><input id="emailFromName" placeholder="签到控制台（可选）" autocomplete="off"></div>
           <div class="nv-row"><span>收件地址</span><input id="emailTo" placeholder="你自己的邮箱" autocomplete="off"></div>
@@ -8492,16 +9019,13 @@ if(saved) login(saved);
 
   function hideCtx(){ menu.classList.remove('show'); setTimeout(function(){ menu.hidden = true; }, 130); }
 
-  document.addEventListener('contextmenu', function(e){
-    const tr = e.target.closest('.list tbody tr');
-    if(!tr) return;
+  function openMenu(tr, x, y){
     const opsBtn = tr.querySelector('[data-one]');
     const delBtn = tr.querySelector('[data-del]');
     const infoBtn = tr.querySelector('[data-info]');
     const renameBtn = tr.querySelector('[data-rename]');
     if(!opsBtn && !delBtn) return;
 
-    e.preventDefault();
     ctxTarget = {
       platform: null, id: null, label: null,
       oneParts: opsBtn ? opsBtn.dataset.one.split('|') : null,
@@ -8518,13 +9042,27 @@ if(saved) login(saved);
     menu.hidden = false;
     const mw = menu.offsetWidth, mh = menu.offsetHeight;
     const ww = window.innerWidth, wh = window.innerHeight;
-    let x = e.clientX, y = e.clientY;
     if(x + mw > ww - 8) x = ww - mw - 8;
     if(y + mh > wh - 8) y = wh - mh - 8;
-    menu.style.left = x + 'px';
-    menu.style.top = y + 'px';
+    menu.style.left = Math.max(8, x) + 'px';
+    menu.style.top = Math.max(8, y) + 'px';
     requestAnimationFrame(function(){ menu.classList.add('show'); });
+  }
+
+  document.addEventListener('contextmenu', function(e){
+    const tr = e.target.closest('.list tbody tr');
+    if(!tr) return;
+    e.preventDefault();
+    openMenu(tr, e.clientX, e.clientY);
   });
+
+  // 触屏/键盘入口：每行的「⋯」按钮打开同一个菜单
+  window.openRowMenu = function(btn){
+    const tr = btn.closest('tr');
+    if(!tr) return;
+    const r = btn.getBoundingClientRect();
+    openMenu(tr, r.left, r.bottom);
+  };
 
   document.addEventListener('click', hideCtx);
   document.addEventListener('scroll', hideCtx, true);
@@ -8627,17 +9165,27 @@ export default {
         });
       }
 
+      if (path === '/app.css') return assetResponse(pageAssets().css, 'text/css; charset=utf-8');
+      if (path === '/app.js') return assetResponse(pageAssets().js, 'text/javascript; charset=utf-8');
+
       if (path === '/' || path === '/index.html') {
         const etag = '"' + pageEtag() + '"';
         if (request.headers.get('If-None-Match') === etag) {
           return new Response(null, { status: 304, headers: { ETag: etag } });
         }
-        return htmlResponse(PAGE, 200, randomHex(16));
+        return htmlResponse(pageAssets().html);
       }
 
       if (path === '/cron') {
+        const ip = request.headers.get('CF-Connecting-IP') || '';
+        const rl = await checkLoginRate(env, ip);
+        if (rl.blocked) return json({ error: `尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429);
         const c = requireCron(request, env);
-        if (!c.ok) return c.res;
+        if (!c.ok) {
+          if (c.res.status === 401) await recordLoginFailure(env, ip);
+          return c.res;
+        }
+        await clearLoginRate(env, ip);
         return json(await runAll(env, url.origin, false));
       }
 
@@ -8646,11 +9194,13 @@ export default {
 
       if (path === '/api/ping' && method === 'GET') {
         const a = await guardAdmin(request, env);
-        if (a.ok) {
-          await clearLoginRate(env, request.headers.get('CF-Connecting-IP') || '');
-          return json({ ok: true });
+        if (!a.ok) return a.res;
+        await clearLoginRate(env, request.headers.get('CF-Connecting-IP') || '');
+        if (a.via === 'password') {
+          const s = await signSession(env);
+          return json({ ok: true, session: s.token, exp: s.exp, via: a.via });
         }
-        return a.res;
+        return json({ ok: true, via: a.via });
       }
 
       // 积分统计：只读 KV 里的按日记录，不触发任何平台请求
@@ -8705,8 +9255,10 @@ export default {
         const qIn = body.qq || {};
         const bkIn = body.bark || {};
         const emIn = body.email || {};
+        const lim = (v, n) => String(v ?? '').trim().slice(0, n);
+        const limPick = (next, key, fallback, n) => pick(next, key, fallback).slice(0, n);
 
-        const barkServer = String(bkIn.server ?? '').trim();
+        const barkServer = lim(bkIn.server, 512);
         if (barkServer && !isPublicHttpsUrl(barkServer)) {
           return json({ error: 'Bark 服务器必须是公网 https 地址（不能是 localhost / 内网 IP）' }, 400);
         }
@@ -8714,33 +9266,34 @@ export default {
         const cfg = {
           telegram: {
             enabled: tIn.enabled !== false,
-            token: pick(tIn, 'token', prev.telegram),
-            chatId: String(tIn.chatId ?? '').trim(),
+            token: limPick(tIn, 'token', prev.telegram, 512),
+            chatId: lim(tIn.chatId, 128),
             onlyOnFailure: tIn.onlyOnFailure === true,
           },
           qq: {
             enabled: qIn.enabled !== false,
-            appId: String(qIn.appId ?? '').trim(),
-            secret: pick(qIn, 'secret', prev.qq),
-            openid: String(qIn.openid ?? '').trim(),
-            sandbox: !!qIn.sandbox,
+            appId: lim(qIn.appId, 128),
+            secret: limPick(qIn, 'secret', prev.qq, 512),
+            openid: lim(qIn.openid, 256),
+            // 前端旧版本不传 sandbox：undefined 时保留旧值，避免保存一次就把沙箱关掉
+            sandbox: qIn.sandbox !== undefined ? !!qIn.sandbox : !!prev.qq?.sandbox,
             onlyOnFailure: qIn.onlyOnFailure === true,
           },
           bark: {
             enabled: bkIn.enabled !== false,
             server: barkServer,
-            key: pick(bkIn, 'key', prev.bark),
-            sound: String(bkIn.sound ?? '').trim(),
-            group: String(bkIn.group ?? '').trim(),
+            key: limPick(bkIn, 'key', prev.bark, 256),
+            sound: lim(bkIn.sound, 64),
+            group: lim(bkIn.group, 64),
             onlyOnFailure: bkIn.onlyOnFailure !== false,
           },
           email: {
             enabled: emIn.enabled !== false,
-            accountId: String(emIn.accountId ?? '').trim(),
-            apiToken: pick(emIn, 'apiToken', prev.email),
-            from: String(emIn.from ?? '').trim(),
-            fromName: String(emIn.fromName ?? '').trim(),
-            to: String(emIn.to ?? '').trim(),
+            accountId: lim(emIn.accountId, 128),
+            apiToken: limPick(emIn, 'apiToken', prev.email, 512),
+            from: lim(emIn.from, 256),
+            fromName: lim(emIn.fromName, 64),
+            to: lim(emIn.to, 256),
             onlyOnFailure: emIn.onlyOnFailure !== false,
           },
         };
@@ -8787,18 +9340,29 @@ export default {
       for (const [prefix, sliceLen, mod, envFn] of PLATFORM_FORWARD) {
         if (!path.startsWith(prefix)) continue;
         const subPath = path.slice(sliceLen) || '/';
-        const given =
-          request.headers.get('X-Admin-Token') ||
-          (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-        const isInternal = !!env.INTERNAL_SECRET && safeEqual(given, env.INTERNAL_SECRET);
-        const a = isInternal ? { ok: true } : await guardAdmin(request, env);
+        const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         let fwd = request;
-        if (isInternal) {
-          // 自请求用独立密钥；转发前换成 ADMIN_TOKEN，模块本身不需要知道 INTERNAL_SECRET
+        if (a.via !== 'password') {
+          // 会话令牌/内部密钥只在入口有效；转发给模块前换成 ADMIN_TOKEN
           const h = new Headers(request.headers);
           h.set('X-Admin-Token', String(env.ADMIN_TOKEN || ''));
           fwd = new Request(request, { headers: h });
+        }
+        // 单账号入口加 KV 锁：并发点击/Cron 同时跑时，避免两个请求同时轮换 refreshToken
+        if (subPath === '/api/run-one' && method === 'POST') {
+          let id = '';
+          try { id = String((await request.clone().json()).id || ''); } catch { /* 解析失败就走原逻辑 */ }
+          if (id) {
+            const platform = prefix.replace(/^\/|\/$/g, '');
+            const locked = await withKvLock(env.KV, platform + ':acct:' + id, () =>
+              mod.fetch(repath(fwd, subPath), envFn(env), ctx)
+            );
+            if (locked.busy) {
+              return json({ id, state: 'skipped', msg: '另一个任务正在处理该账号，请稍后重试' });
+            }
+            return locked.value;
+          }
         }
         return mod.fetch(repath(fwd, subPath), envFn(env), ctx);
       }
@@ -8828,4 +9392,22 @@ export default {
       })()
     );
   },
+};
+
+/* 仅给 node:test 用的内部函数出口；Cloudflare 运行时不会用到，不含任何密钥 */
+export const __test = {
+  jwtExp,
+  safeEqual,
+  isPublicHttpsUrl,
+  tally,
+  summarizeResult,
+  buildStats,
+  _sealRecord,
+  _openRecord,
+  signSession,
+  verifySession,
+  hashHex,
+  pageAssets,
+  runPool,
+  withKvLock,
 };

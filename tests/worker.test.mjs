@@ -1,0 +1,151 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { __test } from '../worker.js';
+
+const MASTER = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1)).toString('base64');
+const b64urlJson = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+
+function makeKV(seed = {}) {
+  const m = new Map(Object.entries(seed));
+  return {
+    async get(k) { return m.has(k) ? m.get(k) : null; },
+    async put(k, v) { m.set(k, String(v)); },
+    async delete(k) { m.delete(k); },
+    async list({ prefix = '', cursor } = {}) {
+      const keys = [...m.keys()].filter((k) => k.startsWith(prefix)).sort();
+      const start = Number(cursor || 0);
+      const page = keys.slice(start, start + 1000);
+      return {
+        keys: page.map((name) => ({ name })),
+        list_complete: start + 1000 >= keys.length,
+        cursor: String(start + 1000),
+      };
+    },
+  };
+}
+
+test('jwtExp 兼容秒/毫秒/TokenExpireAt/非法值', () => {
+  const sec = 1700000000;
+  assert.equal(__test.jwtExp('a.' + b64urlJson({ exp: sec }) + '.c'), sec);
+  assert.equal(__test.jwtExp('a.' + b64urlJson({ exp: sec * 1000 }) + '.c'), sec);
+  assert.equal(__test.jwtExp('a.' + b64urlJson({ TokenExpireAt: sec }) + '.c'), sec);
+  assert.equal(__test.jwtExp('not-a-jwt'), 0);
+});
+
+test('safeEqual 比较字符串', () => {
+  assert.equal(__test.safeEqual('abc', 'abc'), true);
+  assert.equal(__test.safeEqual('abc', 'abd'), false);
+  assert.equal(__test.safeEqual('abc', 'abcd'), false);
+});
+
+test('isPublicHttpsUrl 拒绝内网和 http', () => {
+  assert.equal(__test.isPublicHttpsUrl('https://api.day.app'), true);
+  assert.equal(__test.isPublicHttpsUrl('http://api.day.app'), false);
+  assert.equal(__test.isPublicHttpsUrl('https://localhost:8080'), false);
+  assert.equal(__test.isPublicHttpsUrl('https://127.0.0.1'), false);
+  assert.equal(__test.isPublicHttpsUrl('https://10.1.2.3'), false);
+  assert.equal(__test.isPublicHttpsUrl('https://192.168.1.2'), false);
+  assert.equal(__test.isPublicHttpsUrl('https://172.20.0.1'), false);
+});
+
+test('AAD v2 加密：绑定 key，换 key 解不开，v1 兼容', async () => {
+  const obj = { id: 'a1', label: '甲', refreshToken: 'secret' };
+  const sealed = await __test._sealRecord(MASTER, 'trae-signin/v1/account', obj, 'acct:a1');
+  assert.match(sealed, /"v":2/);
+  const opened = await __test._openRecord(MASTER, 'trae-signin/v1/account', sealed, 'acct:a1');
+  assert.deepEqual(opened, obj);
+  await assert.rejects(() => __test._openRecord(MASTER, 'trae-signin/v1/account', sealed, 'acct:a2'));
+
+  const v1 = await __test._sealRecord(MASTER, 'trae-signin/v1/account', obj);
+  assert.match(v1, /"v":1/);
+  assert.deepEqual(await __test._openRecord(MASTER, 'trae-signin/v1/account', v1), obj);
+});
+
+test('会话令牌：签名/验签/篡改/过期', async () => {
+  const env = { MASTER_KEY: MASTER };
+  const s = await __test.signSession(env, 60);
+  assert.equal(await __test.verifySession(env, s.token), true);
+  assert.equal(await __test.verifySession(env, s.token.slice(0, -1) + 'x'), false);
+  const expired = await __test.signSession(env, -1);
+  assert.equal(await __test.verifySession(env, expired.token), false);
+});
+
+test('tally 把冷却/无活动归为待处理，不误报失败', () => {
+  const t = __test.tally({ results: [
+    { state: 'checked' }, { state: 'already' }, { state: 'skipped' },
+    { state: 'rate' }, { state: 'cooldown' }, { state: 'wait' },
+    { state: 'inactive' }, { state: 'official' }, { state: 'error' },
+  ] });
+  assert.deepEqual(t, { ok: 1, skip: 2, bad: 1, avail: 0, pending: 5, total: 9 });
+});
+
+test('summarizeResult 不把待处理算失败', () => {
+  const r = __test.summarizeResult({
+    at: '2026-12-10T10:00:00 +08:00',
+    trae: { results: [{ label: 'A', state: 'checked' }, { label: 'B', state: 'rate' }] },
+  });
+  assert.equal(r.platformStats[0].bad, 0);
+  assert.equal(r.platformStats[0].pending, 1);
+  assert.equal(r.anyBad, false);
+});
+
+test('buildStats：rate 不计失败，已删除账号不进排行', async () => {
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  const month = today.slice(0, 7);
+  const kv = makeKV({
+    [`trae:stat:${month}`]: JSON.stringify({ [today]: {
+      a1: ['checked', 10, null, 'A'],
+      a2: ['rate', 0, null, 'B'],
+      ghost: ['checked', 99, null, '已删除'],
+    } }),
+    'trae:acct:a1': 'x',
+    'trae:acct:a2': 'x',
+  });
+  const d = await __test.buildStats({ KV: kv }, 1);
+  assert.equal(d.days[0].ok, 2); // a1 + ghost 的日汇总仍保留
+  assert.equal(d.days[0].fail, 0); // rate 不再算失败
+  const ids = d.accounts.map((x) => x.id).sort();
+  assert.deepEqual(ids, ['a1', 'a2']);
+});
+
+test('runPool 限制并发且保持顺序', async () => {
+  let active = 0, max = 0;
+  const items = Array.from({ length: 10 }, (_, i) => i);
+  const out = await __test.runPool(items, 3, async (n) => {
+    active++;
+    max = Math.max(max, active);
+    await new Promise((r) => setTimeout(r, 5));
+    active--;
+    return n * 2;
+  });
+  assert.equal(max <= 3, true);
+  assert.deepEqual(out, items.map((n) => n * 2));
+});
+
+test('withKvLock 同一 key 并发时第二个返回 busy', async () => {
+  const kv = makeKV();
+  let release;
+  const first = __test.withKvLock(kv, 'acct:a1', () => new Promise((r) => { release = r; }), 10000);
+  await new Promise((r) => setTimeout(r, 0));
+  const second = await __test.withKvLock(kv, 'acct:a1', async () => 'second', 10000);
+  assert.equal(second.busy, true);
+  release('first');
+  const done = await first;
+  assert.equal(done.value, 'first');
+});
+
+test('pageAssets 把 style/script 拆成 /app.css 和 /app.js', () => {
+  const a = __test.pageAssets();
+  assert.equal(a.html.includes('<style>'), false);
+  assert.equal(a.html.includes('<script>'), false);
+  assert.match(a.html, /\/app\.css\?v=/);
+  assert.match(a.html, /\/app\.js\?v=/);
+  assert.equal(a.css.length > 100, true);
+  assert.equal(a.js.length > 100, true);
+  assert.match(a.html, /签到控制台/);
+});
+
+test('hashHex 稳定且能区分内容', () => {
+  assert.equal(__test.hashHex('abc'), __test.hashHex('abc'));
+  assert.notEqual(__test.hashHex('abc'), __test.hashHex('abd'));
+});

@@ -1,0 +1,12 @@
+{
+  "name": "workbuddy-trae-checkin",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "eslint worker.js tests",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "eslint": "^9.0.0"
+  }
+}

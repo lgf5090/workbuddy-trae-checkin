@@ -33,7 +33,9 @@
 | Secret          | `ADMIN_TOKEN` | 你自己定的**页面登录密码**                              |
 | Secret          | `CRON_SECRET` | `/cron` 专用口令，**必填**（不再回退 `ADMIN_TOKEN`）        |
 | Secret          | `INTERNAL_SECRET` | （可选）模块间自请求的独立口令；配置后网络上不再传 `ADMIN_TOKEN` |
+| Secret          | `SESSION_SECRET` | （可选）会话令牌签名密钥；不配时用 `ADMIN_TOKEN`，换密码即让旧会话失效 |
 | Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求用它，避免从 KV 学 origin |
+| Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
 
 生成主密钥：浏览器 F12 → Console 里跑
 
@@ -258,6 +260,8 @@ curl -O https://你的域名/qq/openid-helper.mjs && node openid-helper.mjs <App
 
 脚本会连上 QQ 的 WebSocket 网关，等你 60 秒——这期间用手机 QQ 给机器人发一条私聊消息，它就会把 `user_openid` 打印出来，然后自己退出。复制那串填进页面，保存。
 
+> QQ 官方对「主动消息」有严格频次限制：默认每天最多发 3 条，超过后当天自动跳过；需要调整时改环境变量 `QQ_DAILY_LIMIT`。页面里也有「沙箱环境」开关，对应 `QQ_SANDBOX`。
+
 ### 通知长什么样
 
 ```
@@ -298,10 +302,26 @@ Qoder  ⚠️ 1/2 · 失败 1
 
 ## 七、说明
 
-**安全**：KV 里存的是 AES-256-GCM 密文（每条记录独立 salt + IV，密钥由 `MASTER_KEY` 经 HKDF 派生）；接口不返回任何令牌；登录密码、Cron 口令、内部自请求口令三者分离（`ADMIN_TOKEN` / `CRON_SECRET` / `INTERNAL_SECRET`），泄露一个不会连带另外两个。边界是：令牌在 Worker 内存里必然有一刻是明文，云端能看到什么取决于你是否信任它——介意就部署到自己账号下。
+**安全**：KV 里存的是 AES-256-GCM 密文（每条记录独立 salt + IV，密钥由 `MASTER_KEY` 经 HKDF 派生）；账号记录从 v2 起把记录所在的 KV key 作为 AAD 绑进密文，旧 v1 记录仍可读，下次写回自动升级。接口不返回任何令牌；登录密码、Cron 口令、内部自请求口令三者分离（`ADMIN_TOKEN` / `CRON_SECRET` / `INTERNAL_SECRET`），泄露一个不会连带另外两个。控制台登录后拿的是 12 小时短期会话令牌（`sessionStorage` 里不再存 `ADMIN_TOKEN`），改密码或配 `SESSION_SECRET` 即可让旧会话失效。边界是：令牌在 Worker 内存里必然有一刻是明文，云端能看到什么取决于你是否信任它——介意就部署到自己账号下。
 
 **限制**：四个平台的接口都是逆向得到的，客户端升级可能需要跟进适配；只做签到，没做成长期任务/兑换那套；扫码依赖官方登录页。Trae 国际版没有签到活动，WorkBuddy 国际版的活动规则由服务端下发，Qoder 国际版为实验性支持；豆包走 Cookie 接入，默认只读查询，自动领取有作废当天额度的风险。
 
 **关于「再多接几个平台」**：调研过一圈现成实现（[`Hiwoniu/agent-auto-signin`](https://github.com/Hiwoniu/agent-auto-signin)、[`88lin/workbuddy-auto-signin`](https://github.com/88lin/workbuddy-auto-signin)、[`wallechfox/Trae-Checkin`](https://github.com/wallechfox/Trae-Checkin)），结论是：即梦、魔搭、WPS 灵犀、百度 DuMate 这些平台**没有可用的网页/设备授权登录**，成熟脚本全靠读本机客户端的 Cookie / 密钥串，或者起一个无头浏览器。Cloudflare Worker 里既没有本机磁盘也没有浏览器进程，硬接只能让用户把 Cookie 粘进来，既容易失效也不安全。能在 Worker 里跑通的，是「官方给了设备授权或扫码登录」的平台；豆包是唯一的例外——它只支持粘贴 Cookie，且默认只读查询，是否开启自动领取由用户自行承担风险。
 
 **风险**：本项目为非官方工具，Trae、WorkBuddy、Qoder、豆包使用风险自负。建议只给自己的账号用，多账号大规模刷积分更容易触发风控。
+
+---
+
+## 八、开发与测试
+
+仓库带了一个最小的 ESLint 配置和 `node:test` 单测（只依赖 Node 内置模块，不需要真实账号）：
+
+```bash
+npm install        # 只装 eslint
+npm test           # node --test tests/*.test.mjs
+npm run lint       # eslint worker.js tests
+```
+
+单测覆盖 JWT 过期解析、AAD v2 加解密、会话令牌签名/过期、状态口径、统计聚合、并发池、KV 锁、静态资源拆分等纯逻辑；`worker.js` 末尾的 `__test` 导出只给测试用，不含任何密钥。
+
+控制台页面在运行时把 PAGE 里的 `<style>` / `<script>` 抽成 `/app.css`、`/app.js`，HTML 只留骨架；静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到每个平台用 4 路并发自请求，单账号入口带 KV 锁，降低并发轮换令牌的概率。
