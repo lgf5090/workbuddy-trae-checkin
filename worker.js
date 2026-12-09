@@ -8011,20 +8011,30 @@ export default {
         }
         const pending = [];
         const sink = { waitUntil: (p) => pending.push(p) };
-        for (const [mod, e] of [
-          [Trae, traeEnv(env)],
-          [WorkBuddy, wbEnv(env)],
-          [Qoder, qoderEnv(env)],
-          [Doubao, doubaoEnv(env)],
+        const cronResult = { at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00') };
+        const platformNames = { trae: 'Trae', wb: 'WorkBuddy', qoder: 'Qoder', doubao: '豆包' };
+        for (const [key, mod, e] of [
+          ['trae', Trae, traeEnv(env)],
+          ['wb', WorkBuddy, wbEnv(env)],
+          ['qoder', Qoder, qoderEnv(env)],
+          ['doubao', Doubao, doubaoEnv(env)],
         ]) {
           try {
             if (origin) e.SELF_ORIGIN = origin;
             await mod.scheduled({}, e, sink);
-          } catch {
-            /* 一个平台整体失败不影响另一个 */
+          } catch (err) {
+            cronResult[key] = { error: (platformNames[key] || key) + ' 整体失败：' + (err.message || String(err)) };
           }
         }
         await Promise.allSettled(pending);
+
+        if (Object.keys(cronResult).length > 1) {
+          try {
+            await notifyRun(env, cronResult);
+          } catch {
+            /* 通知本身失败不能再抛，cron 已经结束了 */
+          }
+        }
       })()
     );
   },
