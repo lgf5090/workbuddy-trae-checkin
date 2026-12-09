@@ -4080,7 +4080,6 @@ async function signinOne(env, acct, { force = false } = {}) {
         acct.lastMsg = '领取回执业务错误（' + bizCode + '）' + (bizMsg ? ' · ' + bizMsg : '');
         result = { ...base, state: 'error', msg: acct.lastMsg };
       } else if (!cb.ok) {
-        acct.noClaimDate = today;
         acct.lastState = 'error';
         acct.lastMsg = '领取失败（HTTP ' + claim.status + '）' + (cb.msg ? ' · ' + cb.msg : '');
         result = { ...base, state: 'error', msg: acct.lastMsg };
