@@ -6679,7 +6679,7 @@ function renderDoubao(d){
 function renderStat(){
   const loaded = ['trae','wb','qoder','doubao'].filter(function(k){ return state.data[k]; });
   if(!loaded.length){ $('#statAll').textContent = '—'; return; }
-  const all = [];
+  let all = [];
   loaded.forEach(function(k){ all = all.concat(state.data[k].accounts || []); });
   const signed = all.filter(function(a){ return a.signedToday; }).length;
   $('#statAll').textContent = signed + ' / ' + all.length;
@@ -6698,7 +6698,7 @@ function round1(n){ return Math.round((Number(n) || 0) * 10) / 10; }
 function round2(n){ return Math.round((Number(n) || 0) * 100) / 100; }
 
 function toast(msg){
-  const el = document.getElementById('toast');
+  let el = document.getElementById('toast');
   if(!el){ el = document.createElement('div'); el.id = 'toast'; document.body.appendChild(el); }
   el.textContent = String(msg || '');
   el.classList.add('show');
@@ -6720,22 +6720,22 @@ function loadStats(days){
    窄屏换一套更窄的 viewBox，否则按比例缩放后坐标字会小到看不清 */
 /* metric: 'points' 画每日积分堆叠柱；'fail' 画每日失败次数堆叠柱——同一张图换个维度看 */
 function statChart(rows, compact, metric){
-  metric = metric === 'fail' ? 'fail' : 'points';
+  const m = metric === 'fail' ? 'fail' : 'points';
   const W = compact ? 360 : 760, H = compact ? 210 : 232;
   const pl = compact ? 30 : 40, pr = compact ? 8 : 10, pt = compact ? 10 : 12, pb = compact ? 24 : 26;
   const iw = W - pl - pr, ih = H - pt - pb;
   const fs = compact ? 10 : 9;
   const valueOf = function(r, key){
-    return metric === 'fail' ? (Number(r[key + '_fail']) || 0) : (Number(r[key]) || 0);
+    return m === 'fail' ? (Number(r[key + '_fail']) || 0) : (Number(r[key]) || 0);
   };
-  const totalOf = function(r){ return metric === 'fail' ? (Number(r.failTotal) || 0) : (Number(r.total) || 0); };
-  const max = 0;
-  rows.forEach(function(r){ var t = totalOf(r); if(t > max) max = t; });
-  const top = max > 0 ? max : (metric === 'fail' ? 4 : 100);
-  const step = metric === 'fail' ? Math.max(1, Math.ceil(top / 3)) : Math.pow(10, Math.floor(Math.log10(top)));
-  top = metric === 'fail' ? step * 3 : Math.ceil(top / step) * step;
-  if(metric !== 'fail' && top < max * 1.15) top += step;
-  if(top <= 0) top = metric === 'fail' ? 3 : 100;
+  const totalOf = function(r){ return m === 'fail' ? (Number(r.failTotal) || 0) : (Number(r.total) || 0); };
+  let max = 0;
+  rows.forEach(function(r){ const t = totalOf(r); if(t > max) max = t; });
+  let top = max > 0 ? max : (m === 'fail' ? 4 : 100);
+  const step = m === 'fail' ? Math.max(1, Math.ceil(top / 3)) : Math.pow(10, Math.floor(Math.log10(top)));
+  top = m === 'fail' ? step * 3 : Math.ceil(top / step) * step;
+  if(m !== 'fail' && top < max * 1.15) top += step;
+  if(top <= 0) top = m === 'fail' ? 3 : 100;
 
   const n = rows.length, bw = iw / n;
   const barW = Math.max(2, Math.min(compact ? 14 : 28, bw * 0.62));
@@ -6743,10 +6743,10 @@ function statChart(rows, compact, metric){
   /* 最后一个标签单独补，但别和上一个挤在一起（否则会出现 12-0112-02） */
   const showLast = (n - 1) % labelEvery >= Math.ceil(labelEvery / 2);
   const cols = [['trae','--c-trae'],['wb','--c-wb'],['qoder','--c-qoder'],['doubao','--c-doubao']];
-  const unit = metric === 'fail' ? ' 次失败' : '';
-  const sign = metric === 'fail' ? '' : '+';
+  const unit = m === 'fail' ? ' 次失败' : '';
+  const sign = m === 'fail' ? '' : '+';
 
-  const s = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + (metric === 'fail' ? '每日失败趋势' : '每日积分趋势') + '">';
+  const s = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + (m === 'fail' ? '每日失败趋势' : '每日积分趋势') + '">';
   for(var g = 0; g <= 3; g++){
     const y = pt + ih - ih * g / 3;
     s += '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + y + '" y2="' + y + '" stroke="var(--line)" stroke-width="1"/>';
@@ -6755,7 +6755,7 @@ function statChart(rows, compact, metric){
   }
   rows.forEach(function(r, i){
     const x = pl + bw * i + (bw - barW) / 2;
-    const y = pt + ih;
+    let y = pt + ih;
     cols.forEach(function(c){
       const v = valueOf(r, c[0]);
       if(v <= 0) return;
@@ -6772,14 +6772,15 @@ function statChart(rows, compact, metric){
   });
   if(!max){
     s += '<text x="' + (W/2) + '" y="' + (pt + ih/2) + '" text-anchor="middle" font-size="12" fill="var(--dim)">'
-      + (metric === 'fail' ? '这段时间没有失败记录 🎉' : '这段时间没有数据') + '</text>';
+      + (m === 'fail' ? '这段时间没有失败记录 🎉' : '这段时间没有数据') + '</text>';
   }
   return s + '</svg>';
 }
 
 function statDonut(ps, total){
-  const R = 68, C = 2 * Math.PI * R, acc = 0;
-  const s = '<svg viewBox="0 0 200 200" role="img" aria-label="平台占比">';
+  const R = 68, C = 2 * Math.PI * R;
+  let acc = 0;
+  let s = '<svg viewBox="0 0 200 200" role="img" aria-label="平台占比">';
   s += '<circle cx="100" cy="100" r="' + R + '" fill="none" stroke="var(--idle-bg)" stroke-width="20"/>';
   ps.forEach(function(p){
     const v = total > 0 ? p.points / total : 0;
@@ -6820,7 +6821,7 @@ function statRank(accs){
   const shown = statRankExpanded ? sorted : sorted.slice(0, 8);
   const max = sorted.reduce(function(m, a){ return Math.max(m, a.points); }, 0) || 1;
   const arrow = function(k){ return statSortKey === k ? (statSortDir === 'asc' ? ' ▲' : ' ▼') : ''; };
-  const html = '<table class="rank"><thead><tr>'
+  let html = '<table class="rank"><thead><tr>'
     + '<th>账号</th><th>平台</th>'
     + '<th class="sortable" data-sort="points">积分' + arrow('points') + '</th>'
     + '<th class="bar-cell">占比</th>'
