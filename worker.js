@@ -4674,6 +4674,48 @@ function safeEqual(a, b) {
   return diff === 0;
 }
 
+const LOGIN_MAX_ATTEMPTS = 5;
+const LOGIN_WINDOW_SEC = 600;
+
+async function checkLoginRate(env, ip) {
+  if (!env.KV || !ip) return { blocked: false };
+  const key = `ratelimit:login:${ip}`;
+  try {
+    const raw = await env.KV.get(key);
+    if (!raw) return { blocked: false };
+    const data = JSON.parse(raw);
+    if (data.lockedUntil && data.lockedUntil > Date.now()) {
+      return { blocked: true, retryAfter: Math.ceil((data.lockedUntil - Date.now()) / 1000) };
+    }
+    return { blocked: false };
+  } catch {
+    return { blocked: false };
+  }
+}
+
+async function recordLoginFailure(env, ip) {
+  if (!env.KV || !ip) return;
+  const key = `ratelimit:login:${ip}`;
+  try {
+    const raw = await env.KV.get(key);
+    const data = raw ? JSON.parse(raw) : { count: 0 };
+    data.count = (data.count || 0) + 1;
+    if (data.count >= LOGIN_MAX_ATTEMPTS) {
+      data.lockedUntil = Date.now() + LOGIN_WINDOW_SEC * 1000;
+    }
+    await env.KV.put(key, JSON.stringify(data), { expirationTtl: LOGIN_WINDOW_SEC + 60 });
+  } catch {
+    /* 限流记录写入失败不影响登录流程本身 */
+  }
+}
+
+async function clearLoginRate(env, ip) {
+  if (!env.KV || !ip) return;
+  try {
+    await env.KV.delete(`ratelimit:login:${ip}`);
+  } catch { /* 忽略 */ }
+}
+
 function requireAdmin(request, env) {
   const given =
     request.headers.get('X-Admin-Token') ||
@@ -7786,8 +7828,18 @@ export default {
       }
 
       if (path === '/api/ping' && method === 'GET') {
+        const ip = request.headers.get('CF-Connecting-IP') || '';
+        const rl = await checkLoginRate(env, ip);
+        if (rl.blocked) {
+          return json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429);
+        }
         const a = requireAdmin(request, env);
-        return a.ok ? json({ ok: true }) : a.res;
+        if (a.ok) {
+          await clearLoginRate(env, ip);
+          return json({ ok: true });
+        }
+        await recordLoginFailure(env, ip);
+        return a.res;
       }
 
       // 积分统计：只读 KV 里的按日记录，不触发任何平台请求
