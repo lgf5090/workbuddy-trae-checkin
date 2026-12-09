@@ -8301,6 +8301,7 @@ export default {
         });
       }
 
+      // 存活检查：故意不鉴权，任何探针都能打；只回一个 ok，不含版本、配置或环境信息
       if (path === '/health') {
         return new Response('ok', {
           headers: { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' },
@@ -8393,7 +8394,9 @@ export default {
         return json(await runAll(env, url.origin, force));
       }
 
-      // 本机脚本：用 WebSocket 抓 user_openid（不需要域名/备案）
+      // 本机脚本：用 WebSocket 抓 user_openid（不需要域名/备案）。
+      // 故意不鉴权：脚本里没有任何密钥，AppSecret 由用户在本机运行时输入，
+      // 下载这一步跨机器/跨终端都要能直接 curl，加登录反而没法用。
       if (path === '/qq/openid-helper.mjs' && method === 'GET') {
         return new Response(QQ_OPENID_HELPER, {
           headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' },

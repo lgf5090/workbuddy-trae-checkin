@@ -299,3 +299,24 @@ test('共享管道：批量签到在没有账号时返回空结果并带上汇�
   assert.equal(typeof data.cooling, 'number');
 });
 
+test('公开入口：/health 与 /qq/openid-helper.mjs 不需要口令且不含密钥', async () => {
+  const env = makeEnv();
+
+  // 存活检查：任何探针直接打，返回固定 ok，不带缓存
+  const health = await call(env, '/health', { token: '' });
+  assert.equal(health.status, 200);
+  assert.equal(await health.text(), 'ok');
+  assert.equal(health.headers.get('cache-control'), 'no-store');
+
+  // 本机脚本：要能在没有登录态的另一台机器上直接 curl 下来
+  const helper = await call(env, '/qq/openid-helper.mjs', { token: '' });
+  assert.equal(helper.status, 200);
+  assert.match(helper.headers.get('content-type') || '', /javascript/);
+  const body = await helper.text();
+  assert.match(body, /^#!\/usr\/bin\/env node/);
+  for (const secret of [env.MASTER_KEY, env.ADMIN_TOKEN, env.INTERNAL_SECRET, env.CRON_SECRET]) {
+    assert.equal(body.includes(secret), false, '脚本里不能出现任何密钥');
+  }
+});
+
+
