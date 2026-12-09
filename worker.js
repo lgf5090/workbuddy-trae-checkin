@@ -928,7 +928,7 @@ async function selfRunOne(origin, adminToken, id, force) {
     body: JSON.stringify({ id, force }),
   });
   let data = null;
-  try { data = await res.json(); } catch {}
+  try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error:', e.message); }
   if (!data) throw new Error('自请求失败 HTTP ' + res.status);
   if (data.error) throw new Error(data.error);
   return data;
@@ -2325,7 +2325,7 @@ async function selfRunOne(origin, adminToken, id, force) {
     body: JSON.stringify({ id, force }),
   });
   let data = null;
-  try { data = await res.json(); } catch {}
+  try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error:', e.message); }
   if (!data) throw new Error('自请求失败 HTTP ' + res.status);
   if (data.error) throw new Error(data.error);
   return data;
@@ -3332,7 +3332,7 @@ async function selfRunOne(origin, adminToken, id, force) {
     body: JSON.stringify({ id, force }),
   });
   let data = null;
-  try { data = await res.json(); } catch {}
+  try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error:', e.message); }
   if (!data) throw new Error('自请求失败 HTTP ' + res.status);
   if (data.error) throw new Error(data.error);
   return data;
@@ -4322,7 +4322,7 @@ async function selfRunOne(origin, adminToken, id, force) {
     body: JSON.stringify({ id, force }),
   });
   let data = null;
-  try { data = await res.json(); } catch {}
+  try { data = await res.json(); } catch (e) { console.error('selfRunOne JSON parse error:', e.message); }
   if (!data) throw new Error('自请求失败 HTTP ' + res.status);
   if (data.error) throw new Error(data.error);
   return data;
@@ -8026,6 +8026,7 @@ export default {
             if (origin) e.SELF_ORIGIN = origin;
             await mod.scheduled({}, e, sink);
           } catch (err) {
+            console.error('[cron] ' + (platformNames[key] || key) + ' scheduled() 失败:', err.message || err);
             cronResult[key] = { error: (platformNames[key] || key) + ' 整体失败：' + (err.message || String(err)) };
           }
         }
@@ -8034,8 +8035,8 @@ export default {
         if (Object.keys(cronResult).length > 1) {
           try {
             await notifyRun(env, cronResult);
-          } catch {
-            /* 通知本身失败不能再抛，cron 已经结束了 */
+          } catch (e) {
+            console.error('[cron] 失败通知发送失败:', e.message || e);
           }
         }
       })()
