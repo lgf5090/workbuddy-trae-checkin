@@ -5414,7 +5414,7 @@ async function buildStats(env, days) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2026-12-06a';
+const BUILD = '2026-12-09a';
 
 /* ------------------------------------------------------------------ */
 /* 站点图标                                                            */
@@ -7665,7 +7665,7 @@ if(saved) login(saved);
 <script>
 /* 通知弹窗的绑定放这里：它必须等上面的弹窗 DOM 解析完 */
 (function(){
-  const helperOs = (function(){
+  let helperOs = (function(){
     const p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
     return /mac|linux/i.test(p) ? 'mac' : 'win';
   })();
@@ -7779,7 +7779,8 @@ if(saved) login(saved);
   }
   const qdMachineBtn = document.getElementById('qoderMachine');
   if(qdMachineBtn) qdMachineBtn.onclick = function(){
-    const d = state.data.qoder, reg = 'intl';
+    const d = state.data.qoder;
+    let reg = 'intl';
     if(d && d.accounts.length && !d.accounts.some(function(a){ return a.region === 'intl'; })) reg = 'cn';
     document.getElementById('qdMachineRegion').value = reg;
     ['Token','Type','Code','Id'].forEach(function(k){
