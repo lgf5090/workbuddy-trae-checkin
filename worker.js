@@ -8009,6 +8009,9 @@ export default {
         } catch {
           /* 读不到就按老办法直接处理 */
         }
+        if (!origin && env.WORKER_URL) {
+          origin = String(env.WORKER_URL).replace(/\/+$/, '');
+        }
         const pending = [];
         const sink = { waitUntil: (p) => pending.push(p) };
         const cronResult = { at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00') };
