@@ -6270,7 +6270,7 @@ function login(password){
       return res.json().catch(function(){ return { error:'响应无法解析' }; }).then(function(d){
         if(!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
         state.tok = v;
-        localStorage.setItem(PWD_KEY, v);
+        sessionStorage.setItem(PWD_KEY, v);
         setLoginErr('');
         $('#loginView').hidden = true;
         $('#mainView').hidden = false;
@@ -6285,7 +6285,7 @@ function logout(msg){
   stopWbQr(); stopQoderQr();
   state.tok = '';
   state.data = { trae:null, wb:null, qoder:null, doubao:null, stats:null };
-  localStorage.removeItem(PWD_KEY);
+  sessionStorage.removeItem(PWD_KEY);
   $('#pwd').value = '';
   $('#list-trae').innerHTML = '<div class="empty">加载中…</div>';
   $('#list-wb').innerHTML = '<div class="empty">加载中…</div>';
@@ -7423,7 +7423,7 @@ setInterval(function(){
   if(d !== dayMark){ dayMark = d; if(state.tok) loadAll(); }
 }, 60000);
 
-var saved = localStorage.getItem(PWD_KEY);
+var saved = sessionStorage.getItem(PWD_KEY);
 if(saved) login(saved);
 </script>
 
