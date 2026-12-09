@@ -1,17 +1,17 @@
 # Trae + WorkBuddy + Qoder 每日签到 · Cloudflare Worker
 
-把三个平台的每日签到搬到云端：**不用开电脑、不用装客户端、不用守时间**。各登录一次把账号托管进去，之后 Worker 自己续期令牌、按时签到。
+把四个平台的每日签到搬到云端：**不用开电脑、不用装客户端、不用守时间**。各登录一次把账号托管进去，之后 Worker 自己续期令牌、按时签到。
 
 全部代码在 `worker.js` 一个文件里，没有构建、没有依赖，粘进 Cloudflare 网页控制台就能跑。
 
-|        | Trae          | WorkBuddy        | Qoder                 |
-| ------ | ------------- | ---------------- | --------------------- |
-| 版本     | 国内版           | 国内版 / 国际版        | 国内版 / 国际版（实验）         |
-| 加账号    | 抖音扫码          | 扫码登录             | 官网设备授权                |
-| 签到内容   | 每日积分领取        | 每日签到             | 每日活动领取（credits）        |
-| 列表额外信息 | 余额、本次到账       | 连签天数、本期累计        | 本次到账、累计领取             |
+|        | Trae          | WorkBuddy        | Qoder                 | 豆包 / 豆包工作              |
+| ------ | ------------- | ---------------- | --------------------- | ---------------------- |
+| 版本     | 国内版           | 国内版 / 国际版        | 国内版 / 国际版（实验）         | 豆包 / 豆包工作              |
+| 加账号    | 抖音扫码          | 扫码登录             | 官网设备授权                | 粘贴浏览器 Cookie           |
+| 签到内容   | 每日积分领取        | 每日签到             | 每日活动领取（credits）        | 活动查询 / 可选领取额度          |
+| 列表额外信息 | 余额、本次到账       | 连签天数、本期累计        | 本次到账、累计领取             | 余额、连签天数                |
 
-三个平台共用一套部署、一个 KV，数据按 `trae:` / `wb:` / `qoder:` 前缀隔离。
+四个平台共用一套部署、一个 KV，数据按 `trae:` / `wb:` / `qoder:` / `doubao:` 前缀隔离。
 
 > Trae 国际版（trae.ai）**没有每日签到领积分活动**，所以只做国内版——这不是漏做，是接进去也没有可领的东西。
 > WorkBuddy 国际版与国内版接口同构，已支持；Qoder 国际版走 `qoder.com` + `openapi.qoder.sh`，标为实验性。
@@ -31,6 +31,9 @@
 | KV Namespace 绑定 | `KV`          | 先到 **Storage & Databases → KV** 建一个命名空间，回来选中 |
 | Secret          | `MASTER_KEY`  | 32 字节随机值的 base64，用来加密所有令牌                    |
 | Secret          | `ADMIN_TOKEN` | 你自己定的**页面登录密码**                              |
+| Secret          | `CRON_SECRET` | `/cron` 专用口令，**必填**（不再回退 `ADMIN_TOKEN`）        |
+| Secret          | `INTERNAL_SECRET` | （可选）模块间自请求的独立口令；配置后网络上不再传 `ADMIN_TOKEN` |
+| Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求用它，避免从 KV 学 origin |
 
 生成主密钥：浏览器 F12 → Console 里跑
 
@@ -40,7 +43,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 
 > 结果一定是 **44 个字符、以 `=` 结尾**。`MASTER_KEY` 丢了 = KV 里的令牌全解不开，只能重新扫码，**存进密码管理器**。
 
-1. **Settings → Triggers → Cron Triggers** 加一条：`10 0 * * *`（北京 08:10）
+1. **Settings → Triggers → Cron Triggers** 加一条：`10 0 * * *`（北京 08:10）；想给 Qoder 补一轮，再加 `20 2 * * *`（北京 10:20，只跑 Qoder）
 
 ---
 
@@ -95,7 +98,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 
 ![签到控制台：左侧账号列表，右侧登录区](screenshot-console.png)
 
-顶栏「今日已签」是三个平台合计；「全部签到」三个平台一起跑；标签页分别管理，标签上的数字是当日已签数。
+顶栏「今日已签」是四个平台合计（豆包工作号这类永远不会签到的账号不计入分母）；「全部签到」四个平台一起跑；标签页分别管理，标签上的数字是当日已签数。
 
 ![Qoder 标签页：添加账号入口、账号表与右侧卡片](screenshot-console-qoder.png)
 
@@ -132,7 +135,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 
 - **KPI**：今日、区间合计、日均、最佳单日、连续签到、成功率
 - **趋势图**：近 7 / 30 / 90 天，按平台堆叠的柱状图，鼠标悬停看当天明细
-- **平台占比**：环形图，区间内三个平台各占多少
+- **平台占比**：环形图，区间内四个平台各占多少
 - **账号排行**：谁领得最多、成功/失败天数
 - **导出 CSV**：把逐日数据下载下来，自己再做透视
 
@@ -150,7 +153,8 @@ Cloudflare 的 Cron **只认 UTC**：
 
 | 设置 | Cron         | 北京时间  | 作用       |
 | -- | ------------ | ----- | -------- |
-| 必设 | `10 0 * * *` | 08:10 | 三个平台各跑一遍 |
+| 必设 | `10 0 * * *` | 08:10 | 四个平台各跑一遍 |
+| 可选 | `20 2 * * *` | 10:20 | 只补 Qoder（它的活动 10:00 后才下发） |
 
 配置位置：Cloudflare 控制台 → Workers → 你的 Worker → **Settings → Triggers → Cron Triggers → Add**。
 
@@ -166,7 +170,7 @@ Cloudflare 控制台 → Workers → 你的 Worker → **Settings → Variables 
 | ------------- | ------ | ---------------------------------------- |
 | `CRON_SECRET` | Secret | 随便一串长随机字符串，比如 `openssl rand -hex 24` 的输出 |
 
-> 不设也行，会回退用 `ADMIN_TOKEN`。但单独设一个更安全——这样定时器口令泄露了不会连带后台也被登进去。
+> `CRON_SECRET` 现在是**必填**：不再回退用 `ADMIN_TOKEN`，这样定时器口令泄露了不会连带后台也被登进去。没配时 `/cron` 返回 500。
 
 #### 2. 调用
 
@@ -219,7 +223,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 #### 5. 几个注意点
 
 - **不会重复加分**：签到接口是幂等的，多调几次只是多跑几遍流程，已经领过的会显示「今日已签」。
-- **同一次调用会串行跑三个平台**，整体耗时取决于账号数量，通常几秒。如果调度器有超时限制（比如 5 秒），调大一点。
+- **同一次调用会串行跑四个平台**，整体耗时取决于账号数量，通常几秒。如果调度器有超时限制（比如 5 秒），调大一点。
 - **口令错了返回 401** `{"error":"口令不对"}`；没配任何口令返回 500。
 - **`/cron` 走的是 `force=false`**：账号在冷却期内、或今天已签，会直接跳过，不会硬刷接口。想强制重试用控制台的「强制重签」按钮（它带 `force=1`），或调 `POST /trae/api/run?force=1`（`/wb/`、`/qoder/` 同理）。
 
@@ -227,11 +231,11 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 
 ## 五、签到结果通知
 
-点顶栏「通知」打开配置，两个渠道各自独立，填完点「发测试」就能立刻验证。
+点顶栏「通知」打开配置，Telegram / QQ 机器人 / Bark / 邮箱四个渠道各自独立，填完点「发测试」就能立刻验证。
 
 ![通知设置：Telegram 与 QQ 机器人，密钥明文回显，下方是本机取 OpenID 的命令](screenshot-notify.png)
 
-每轮跑完（定时任务或「全部签到」）推一条汇总，两个渠道各管各的，都不配就静默跳过。
+每轮跑完（定时任务或「全部签到」）推一条汇总，四个渠道各管各的，都不配就静默跳过。Telegram / QQ / Bark / 邮箱都可以勾选「只在失败时发」，全部成功就不推送，避免每天刷屏。
 
 ### Telegram
 
@@ -245,8 +249,10 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 **OpenID 用一个本机脚本拿**，不需要域名、不需要备案：
 
 ```bash
-curl -O https://你的域名/qq/openid-helper.mjs && node openid-helper.mjs <AppID> <AppSecret>
+curl -O https://你的域名/qq/openid-helper.mjs && node openid-helper.mjs <AppID>
 ```
+
+运行后按提示输入 AppSecret（输入不回显），不要把 AppSecret 写在命令行里，否则会留在 shell 历史和进程列表。
 
 （弹窗里有 **Windows / macOS·Linux** 切换，两条命令都按你当前系统准备好，点「复制」即可。Windows 用 `curl.exe`（PowerShell 里 `curl` 是 `Invoke-WebRequest` 的别名，不认 `-O`），macOS / Linux 用 `curl`。）
 
@@ -292,10 +298,10 @@ Qoder  ⚠️ 1/2 · 失败 1
 
 ## 七、说明
 
-**安全**：KV 里存的是 AES-256-GCM 密文（每条记录独立 salt + IV，密钥由 `MASTER_KEY` 经 HKDF 派生）；接口不返回任何令牌；登录密码和账号令牌分离，泄露密码不等于丢号。边界是：令牌在 Worker 内存里必然有一刻是明文，云端能看到什么取决于你是否信任它——介意就部署到自己账号下。
+**安全**：KV 里存的是 AES-256-GCM 密文（每条记录独立 salt + IV，密钥由 `MASTER_KEY` 经 HKDF 派生）；接口不返回任何令牌；登录密码、Cron 口令、内部自请求口令三者分离（`ADMIN_TOKEN` / `CRON_SECRET` / `INTERNAL_SECRET`），泄露一个不会连带另外两个。边界是：令牌在 Worker 内存里必然有一刻是明文，云端能看到什么取决于你是否信任它——介意就部署到自己账号下。
 
-**限制**：三个平台的接口都是逆向得到的，客户端升级可能需要跟进适配；只做签到，没做成长期任务/兑换那套；扫码依赖官方登录页。Trae 国际版没有签到活动，WorkBuddy 国际版的活动规则由服务端下发，Qoder 国际版为实验性支持。
+**限制**：四个平台的接口都是逆向得到的，客户端升级可能需要跟进适配；只做签到，没做成长期任务/兑换那套；扫码依赖官方登录页。Trae 国际版没有签到活动，WorkBuddy 国际版的活动规则由服务端下发，Qoder 国际版为实验性支持；豆包走 Cookie 接入，默认只读查询，自动领取有作废当天额度的风险。
 
-**关于「再多接几个平台」**：调研过一圈现成实现（[`Hiwoniu/agent-auto-signin`](https://github.com/Hiwoniu/agent-auto-signin)、[`88lin/workbuddy-auto-signin`](https://github.com/88lin/workbuddy-auto-signin)、[`wallechfox/Trae-Checkin`](https://github.com/wallechfox/Trae-Checkin)），结论是：即梦、魔搭、WPS 灵犀、百度 DuMate、豆包这些平台**没有可用的网页/设备授权登录**，成熟脚本全靠读本机客户端的 Cookie / 密钥串，或者起一个无头浏览器。Cloudflare Worker 里既没有本机磁盘也没有浏览器进程，硬接只能让用户把 Cookie 粘进来，既容易失效也不安全，所以没有做。能在 Worker 里跑通的，只有「官方给了设备授权或扫码登录」的平台——这也是本项目只覆盖 Trae / WorkBuddy / Qoder 的原因。
+**关于「再多接几个平台」**：调研过一圈现成实现（[`Hiwoniu/agent-auto-signin`](https://github.com/Hiwoniu/agent-auto-signin)、[`88lin/workbuddy-auto-signin`](https://github.com/88lin/workbuddy-auto-signin)、[`wallechfox/Trae-Checkin`](https://github.com/wallechfox/Trae-Checkin)），结论是：即梦、魔搭、WPS 灵犀、百度 DuMate 这些平台**没有可用的网页/设备授权登录**，成熟脚本全靠读本机客户端的 Cookie / 密钥串，或者起一个无头浏览器。Cloudflare Worker 里既没有本机磁盘也没有浏览器进程，硬接只能让用户把 Cookie 粘进来，既容易失效也不安全。能在 Worker 里跑通的，是「官方给了设备授权或扫码登录」的平台；豆包是唯一的例外——它只支持粘贴 Cookie，且默认只读查询，是否开启自动领取由用户自行承担风险。
 
-**风险**：本项目为非官方工具， Trae、WorkBuddy、Qoder 使用风险自负。建议只给自己的账号用，多账号大规模刷积分更容易触发风控。
+**风险**：本项目为非官方工具，Trae、WorkBuddy、Qoder、豆包使用风险自负。建议只给自己的账号用，多账号大规模刷积分更容易触发风控。
