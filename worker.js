@@ -2261,7 +2261,7 @@ async function handleInfo(request, env) {
       ok: true,
       id,
       label: acct.label,
-      checkedToday: !!(st.ok && st.data && (st.data.checkedIn === true || st.data.checked === true)),
+      checkedToday: !!(st.ok && st.data && st.data.checked_in_today === true),
       raw: st.ok ? st.data : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     });
