@@ -136,9 +136,9 @@ function randomHex(bytes = 16) {
 function timingSafeEqual(a, b) {
   const x = enc.encode(String(a ?? ''));
   const y = enc.encode(String(b ?? ''));
-  if (x.length !== y.length) return false;
-  let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  const len = Math.max(x.length, y.length);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
   return diff === 0;
 }
 
@@ -1705,9 +1705,9 @@ function randomId(bytes = 12) {
 function timingSafeEqual(a, b) {
   const x = enc.encode(String(a ?? ''));
   const y = enc.encode(String(b ?? ''));
-  if (x.length !== y.length) return false;
-  let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  const len = Math.max(x.length, y.length);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
   return diff === 0;
 }
 
@@ -2564,9 +2564,9 @@ function randomHex(bytes = 16) {
 function timingSafeEqual(a, b) {
   const x = enc.encode(String(a ?? ''));
   const y = enc.encode(String(b ?? ''));
-  if (x.length !== y.length) return false;
-  let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  const len = Math.max(x.length, y.length);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
   return diff === 0;
 }
 
@@ -4428,9 +4428,9 @@ function json(data, status = 200) {
 function timingSafeEqual(a, b) {
   const x = enc.encode(String(a ?? ''));
   const y = enc.encode(String(b ?? ''));
-  if (x.length !== y.length) return false;
-  let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  const len = Math.max(x.length, y.length);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
   return diff === 0;
 }
 function requireAdmin(request, env) {
@@ -4668,9 +4668,9 @@ function htmlResponse(body, status = 200) {
 function safeEqual(a, b) {
   const x = new TextEncoder().encode(String(a ?? ''));
   const y = new TextEncoder().encode(String(b ?? ''));
-  if (x.length !== y.length) return false;
-  let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  const len = Math.max(x.length, y.length);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < len; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
   return diff === 0;
 }
 
