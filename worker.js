@@ -7670,10 +7670,21 @@ function noteRunResult(p, r){
     date: bjToday(),
     state: st,
     points: r.points,
+    streak: r.streak,
+    total: r.total,
+    credits: r.credits,
     msg: r.msg,
     at: at,
     lastRun: new Date(at + 8*3600e3).toISOString().replace('Z', ' +08:00'),
   });
+}
+function applyLiveNumbers(p, a, r){
+  if(r.streak != null) a.streak = r.streak;
+  if(r.total != null) a.total = r.total;
+  if(r.credits != null){
+    a.credits = r.credits;
+    if(p === 'qoder') a.totalCredit = r.credits;
+  }
 }
 function mergeRecentSigns(p, d){
   if(!d || !Array.isArray(d.accounts)) return;
@@ -7690,6 +7701,7 @@ function mergeRecentSigns(p, d){
     }
     if(o.msg) a.lastMsg = o.msg;
     if(o.points != null) a.lastCredit = o.points;
+    applyLiveNumbers(p, a, o);
     a.lastRun = o.lastRun;
   });
 }
@@ -7714,6 +7726,7 @@ function applyRunResultLocal(p, r){
     else if(!a.lastState || a.lastState === 'new') a.lastState = 'already';
     if(r.msg) a.lastMsg = r.msg;
     if(r.points != null) a.lastCredit = r.points;
+    applyLiveNumbers(p, a, r);
     a.lastRun = new Date(Date.now() + 8*3600e3).toISOString().replace('Z', ' +08:00');
   } else {
     a.lastState = st;
