@@ -721,5 +721,8 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 - 真机浏览器验证（`http://127.0.0.1:8799`，Miniflare 预览 + 预置演示账号）：
   1. 登录、四平台列表、Tab 切换：PASS，控制台无错误。
   2. 统计页 KPI/图表/排行、通知弹窗掩码与 Esc 关闭：PASS，控制台无错误。
-  3. 移动端卡片布局无横向溢出、行菜单打开/Esc 关闭：PASS，控制台无错误。
+  3. 移动端真实 390×844 视口（Chrome CDP `Emulation.setDeviceMetricsOverride`，非 CSS 注入模拟）：
+     `innerWidth=390`、`matchMedia('(max-width:640px)')=true`、`document.documentElement.scrollWidth=390`（无横向溢出）；
+     4 行账号全部变为卡片（`tr` 计算样式 `display:block`、`border-radius:14px`、`tbody` 为 `grid`）；
+     Tab 切到 Qoder 正常且仍无横向溢出；卡片「⋯」打开账号菜单、Esc 关闭；打开通知弹窗后点退出并确认，`nvModal`/`uiModal` 均关闭且回到登录页；登录后控制台无 error。
 - 未验证：真实 Trae/WorkBuddy/Qoder/豆包账号的签到兼容性、真实 Telegram/QQ/Bark/邮件发送、Cloudflare 生产 KV 最终一致性/子请求配额/15 分钟墙钟限制。仍以报告第八节“需真实上游确认”为准。
