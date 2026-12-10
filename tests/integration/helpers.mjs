@@ -24,6 +24,8 @@ const DEFAULT_BINDINGS = {
   INTERNAL_SECRET,
   SESSION_SECRET,
   QQ_DAILY_LIMIT: '100',
+  // 测试默认关掉结构化日志，避免 96 项集成测试刷屏；需要断言日志时单独传 LOG_LEVEL
+  LOG_LEVEL: 'silent',
 };
 
 function defaultOutbound(request) {

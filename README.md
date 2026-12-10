@@ -39,6 +39,7 @@
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
 | Variable        | `RUN_BUDGET_MS` | （可选）单次批量/Cron 的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮，避免整轮被墙钟限制截断 |
 | Variable        | `RUN_BATCH_SIZE` | （可选）每个分片自请求处理几个账号，默认 6；账号重试多、上游慢时可调小（如 4），避免单次调用子请求触顶 |
+| Variable        | `LOG_LEVEL` | （可选）结构化日志级别：`debug` / `info` / `warn` / `error` / `silent`，默认 `info`；`silent` 关闭 |
 | Rate Limiting 绑定 | `LOGIN_LIMITER` | （可选，推荐）登录边缘限流，按 IP 计数；`wrangler.jsonc` 已给出 10 次/60 秒示例，不配时自动退回 KV 限流 |
 
 > 当前仓库还提供 `wrangler.jsonc` / `.dev.vars.example`：本地开发执行 `cp .dev.vars.example .dev.vars`（Windows 用 `Copy-Item`），把 `wrangler.jsonc` 里的 KV `id` 换成自己的命名空间 ID，然后 `npm run dev`。生产密钥仍建议用 `wrangler secret put` 或控制台 Secret。
@@ -223,6 +224,16 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 Workers 免费版每次调用只有 **10ms CPU 时间**（网络等待不计），付费版默认 30 秒。本工具的 CPU 主要花在：Trae 设备签名的 ECDSA（私钥导入已缓存）、首次列表把旧 v1 记录迁移为 v2（每次最多 10 条）、180 天统计聚合、以及账号/令牌的加解密。
 
 账号少、只做日常签到时免费版通常够用；账号多、首次打开列表触发迁移、频繁强制重签或查看 180 天统计时更容易触顶。遇到 `1102 Worker exceeded CPU time limit` 时，可以升级 Workers Paid，或先把 `RUN_BATCH_SIZE` 调小（如 4）、统计只看 30 天、分几轮完成迁移。
+
+### 运行日志
+
+签到结果、批量运行汇总、Cron 开始/结束、自请求回退、统计键损坏等关键路径会输出**单行 JSON 日志**，例如：
+
+```json
+{"ts":"2026-12-10T12:00:00.000Z","level":"info","event":"signin.result","platform":"qoder","account":"a1b2","state":"checked","ms":1830}
+```
+
+在 Cloudflare Worker 详情页的 **Logs** 里按 `event`、`platform`、`state` 搜索即可。日志文本会经过脱敏，不会包含令牌、Cookie、密码或环境变量密钥；`LOG_LEVEL=silent` 可完全关闭。
 
 ---
 
