@@ -90,6 +90,9 @@ test('同一账号并发 run-one 只会执行一次，另一个返回 busy', asy
       if (u.pathname.endsWith('/user_current_entitlement_list')) {
         return jsonResponse({ data: { usage_summary: { total_amount: 200, consumed_amount: 90 } } });
       }
+      if (u.pathname.endsWith('/pay/ide_user_ent_usage')) {
+        return jsonResponse({ data: { usage_summary: { total_amount: 200, consumed_amount: 90 } } });
+      }
       if (u.hostname === 'api.trae.cn') return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
       return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
     },

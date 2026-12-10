@@ -731,16 +731,17 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 | **WorkBuddy 连签/本期显示“-”** | ✅ 已修复 | 签到后状态回查失败时保留账号原有 `streak/total`，不再用 `null` 覆盖；新增回归用例 |
 | **窄桌面表格压住右侧卡片** | ✅ 已修复 | `.card{min-width:0}` + `.list{overflow-x:auto}`；≤1400px 操作按钮换行，表格不再溢出到登录卡片下方 |
 | **手动签到要点两次才变灰** | ✅ 已修复 | 单账号结果先本地回写 `signedToday/lastState/lastCredit` 并立即重绘；`recentSign` 记住 10 分钟，KV 列表最终一致返回旧数据时自动补回「已签」，不再需要第二次点击 |
+| **Trae「本次」全为“—”、余额口径错误** | ✅ 已修复 | 按真实接口契约拆分：`本次 = status.credits + status.extra_credits`（每日奖励额度），`余额 = usage_summary.total_amount - consumed_amount`（`pay/ide_user_ent_usage`，失败回退 entitlement 包求和）；`claim` 成功响应只有 `code/message`，不再读不存在的 `data.points`。老记录（`lastOkDate=今天`、`lastCredit` 为空）在跳过分支补查一次并落盘，余额按 `balanceAt` 每 6 小时校准；页面加载时对这类记录自动补查一次（只读 status/余额，不会重复 claim） |
 | stats 整月 JSON 写放大 | 🟢 设计保留 | 月键聚合保证统计读取不放大；锁冲突已用 delta 兜底，分片留作大规模账号的后续优化 |
 
 ### 12.4 最终验证结果
 
 - `npm run test:unit`：**29 passed / 0 failed**。
-- `npm run test:integration`：**54 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
-- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（90,031 字符通过）。
+- `npm run test:integration`：**55 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
+- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（94,022 字符通过）。
 - `node --check worker.js`：通过。
 - `wrangler deploy --dry-run`：配置解析通过，输出 413.24 KiB / gzip 115.39 KiB，识别 `KV` 与 `LOGIN_LIMITER` 绑定。
-- `npm test` 全量约 65s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区与元数据保留、Trae 无 code 401、并发令牌、HMAC 自请求、7 账号分片、无 INTERNAL_SECRET 兜底、边缘限流、统计 delta、run-one 并发锁。
+- `npm test` 全量约 80s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区与元数据保留、Trae 无 code 401、并发令牌、HMAC 自请求、7 账号分片、无 INTERNAL_SECRET 兜底、边缘限流、统计 delta、run-one 并发锁、Trae 真实积分契约（claim 无 points / status 为每日额度 / balance 取 usage_summary）。
 - 真机浏览器验证（`http://127.0.0.1:8799`，Miniflare 预览 + 预置演示账号）：
   1. 登录、四平台列表、Tab 切换：PASS，控制台无错误。
   2. 统计页 KPI/图表/排行、通知弹窗掩码与 Esc 关闭：PASS，控制台无错误。
@@ -751,4 +752,7 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
   4. 窄桌面 1280×800 与 1024×768：Qoder 列表与右侧登录卡 `overlapX=-18px`（1280 双栏）/ 单栏堆叠（1024），`#list-qoder` 宽度等于列宽、无溢出；操作按钮自动换行，不再压住列表或卡片。
   5. 截图已用演示数据重拍：控制台、Qoder 标签、Trae 扫码卡片、通知弹窗；页面不出现令牌或密钥明文。
   6. 手动签到真机验证：新账号「WB 待签」首次点击后 150ms 内按钮即 `disabled`、行状态变「已签 +100 积分」、连签/本期更新为 13 天/1300；等待列表刷新后仍保持 2/2，无需第二次点击。
+  7. Trae「本次/余额」真机验证（Miniflare 预览 + mock 上游走真实契约：status `150+50`、claim 只回 `code/message`、balance `1100-800=300`）：
+     - 老记录（今天已签、`lastCredit` 为空、余额残留旧值 449.29）：打开页面即自动补查，行显示「已签 / +200 / 300」，按钮保持灰色不再重复签到。
+     - 新账号「Trae 待签」：点击签到后 150ms 内按钮变灰，状态「已签 +200 积分」，「本次 +200」「余额 300」，列表刷新后保持一致。
 - 未验证：真实 Trae/WorkBuddy/Qoder/豆包账号的签到兼容性、真实 Telegram/QQ/Bark/邮件发送、Cloudflare 生产 KV 最终一致性/子请求配额/15 分钟墙钟限制、Trae 服务端日界、QQ 真实网关断线重连。仍以报告第八节“需真实上游确认”为准。

@@ -929,6 +929,8 @@ const API = 'https://api.trae.cn';
 const EP = {
   claim: '/trae/api/v2/ug/checkin_credits/claim',
   status: '/trae/api/v2/ug/checkin_credits/status',
+  // 客户端「可用积分」来源：usage_summary.total_amount - consumed_amount
+  balance: '/trae/api/v2/pay/ide_user_ent_usage',
   entitle: '/trae/api/v2/pay/user_current_entitlement_list',
   exchange: '/trae/api/v3/oauth/ExchangeToken',
   exchangeLegacy: 'https://api.trae.com.cn/cloudide/api/v3/trae/oauth/ExchangeToken',
@@ -1275,30 +1277,36 @@ async function claim(token, acct) {
   };
 }
 
-/** 查询今日签到状态：checked_in / credits */
+/** 查询今日签到状态：checked_in / 当日奖励额度（不是余额） */
 async function statusOf(token, acct) {
   const r = await traeFetch(EP.status, { headers: ugHeaders(token, acct), body: REQ_BODY });
   if (!r.json) return { ok: false, code: '?', raw: String(r.text).slice(0, 160) };
   if (r.status >= 400) return { ok: false, code: r.json.code ?? -1, raw: String(r.text).slice(0, 160) };
+  const base = Number(r.json.credits);
+  const extra = Number(r.json.extra_credits);
+  const reward = (Number.isFinite(base) ? base : 0) + (Number.isFinite(extra) ? extra : 0);
   return {
     ok: true,
     checked: r.json.checked_in === true,
-    credits: typeof r.json.credits === 'number' ? r.json.credits : null,
+    // status 里的 credits/extra_credits 是「每日签到奖励额度」，不能当账户余额
+    credits: Number.isFinite(base) ? base : null,
+    extraCredits: Number.isFinite(extra) ? extra : null,
+    reward: reward > 0 ? reward : null,
     enable: r.json.enable ?? null,
     code: r.json.code ?? -1,
   };
 }
 
-/** 查积分余额：优先 usage_summary，再按 entitlement 包求和兜底 */
-async function creditsOf(token, acct) {
-  const r = await traeFetch(EP.entitle, { headers: ugHeaders(token, acct), body: '{"require_usage": true}' });
-  const d = r.json;
-  if (!d) return null;
-  const root = d.data || d;
+/** 从 usage_summary / entitlement 包里算可用余额，保持和客户端一致 */
+function balanceFrom(json) {
+  if (!json || typeof json !== 'object') return null;
+  const root = json.data && typeof json.data === 'object' ? json.data : json;
   const us = root.usage_summary || {};
-  const total = Number(us.total_amount || 0);
-  const used = Number(us.consumed_amount || 0);
-  if (total > 0) return total - used;
+  if (us.total_amount != null) {
+    const total = Number(us.total_amount);
+    const used = Number(us.consumed_amount || 0);
+    if (Number.isFinite(total) && Number.isFinite(used)) return Math.max(total - used, 0);
+  }
   const packs = root.user_entitlement_pack_list || [];
   let sum = 0;
   let found = false;
@@ -1311,6 +1319,22 @@ async function creditsOf(token, acct) {
     }
   }
   return found ? sum : null;
+}
+
+/** 查可用积分余额：优先客户端同源的 ide_user_ent_usage，失败再退回 entitlement 列表 */
+async function creditsOf(token, acct) {
+  try {
+    const r = await traeFetch(EP.balance, {
+      headers: ugHeaders(token, acct),
+      body: '{"require_usage":true,"req_source":1}',
+    });
+    const bal = balanceFrom(r.json);
+    if (bal != null) return bal;
+  } catch {
+    /* 新接口失败时走旧接口兜底 */
+  }
+  const r = await traeFetch(EP.entitle, { headers: ugHeaders(token, acct), body: '{"require_usage": true}' });
+  return balanceFrom(r.json);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1373,7 +1397,31 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   }
 
   if (!force && acct.lastOkDate === today) {
-    return { ...base, state: 'skipped', msg: '今日已完成' };
+    let changed = false;
+    // claim 不返 points，老记录可能只记了“已签”没有本次到账；
+    // 这里补查一次 status 把当日奖励额度补回，补到后下一轮才真正零请求跳过。
+    if (acct.lastCredit == null && acct.accessToken) {
+      const st = await statusOf(String(acct.accessToken), acct).catch(() => null);
+      if (st?.reward != null) {
+        acct.lastCredit = st.reward;
+        acct.lastMsg = '+' + st.reward + ' 积分';
+        changed = true;
+      }
+    }
+    // 余额每 6 小时最多校准一次，避免老版本把 status.credits 当余额写错后一直不纠正
+    if (!acct.balanceAt || now - Number(acct.balanceAt) > 6 * 3600e3) {
+      const bal = await creditsOf(String(acct.accessToken || ''), acct).catch(() => null);
+      if (bal != null) {
+        acct.credits = bal;
+        acct.balanceAt = now;
+        changed = true;
+      }
+    }
+    if (changed) {
+      acct.lastRun = now;
+      await putAccount(env, acct);
+    }
+    return { ...base, state: 'skipped', msg: '今日已完成', points: acct.lastCredit ?? null, credits: acct.credits ?? null };
   }
 
   // 没有设备身份时，签到接口会直接按 9074 拒绝，且这个状态会自锁成冷却循环：
@@ -1427,7 +1475,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       acct.lastMsg = '今日已签（状态查询确认）';
       acct.lastOkDate = today;
       acct.cooldownUntil = 0;
-      if (typeof st0.credits === 'number') acct.credits = st0.credits;
+      // status.credits 是当日奖励额度，不是余额；余额单独查
+      if (acct.lastCredit == null && st0.reward != null) acct.lastCredit = st0.reward;
+      const bal = await creditsOf(token, acct).catch(() => null);
+      if (bal != null) { acct.credits = bal; acct.balanceAt = now; }
       acct.lastRun = now;
       await putAccount(env, acct);
       return { ...base, state: 'already', msg: '今日已签', credits: acct.credits ?? null };
@@ -1490,9 +1541,9 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     acct.lastOkDate = today;
     acct.cooldownUntil = 0;
     const st = await statusOf(token, acct).catch(() => null);
-    if (st?.ok) {
-      acct.credits = st.credits ?? acct.credits ?? null;
-    }
+    if (acct.lastCredit == null && st?.reward != null) acct.lastCredit = st.reward;
+    const bal = await creditsOf(token, acct).catch(() => null);
+    if (bal != null) { acct.credits = bal; acct.balanceAt = now; }
     await putAccount(env, acct);
     return { ...base, state: 'already', msg: '今日已签', credits: acct.credits ?? null };
   }
@@ -1505,14 +1556,16 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     return { ...base, state: 'error', msg: acct.lastMsg };
   }
 
-  // 7) code=0 未必真到账：用同一 deviceId 回查 checked_in 是否翻转
+  // 7) code=0 未必真到账：用同一 deviceId 回查 checked_in 是否翻转。
+  //    claim 成功响应只有 code/message，没有 points；当日到账要从 status 的
+  //    credits + extra_credits 取（这是奖励额度，不是余额）。
   let confirmed = false;
-  let credits = null;
+  let reward = null;
   try {
     const st = await statusOf(token, acct);
     if (st.ok) {
       confirmed = st.checked === true;
-      credits = st.credits;
+      reward = st.reward;
     }
   } catch {
     /* 回查失败按未确认处理，交给下轮 cron */
@@ -1522,20 +1575,25 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     const bal = await creditsOf(token, acct).catch(() => null);
     acct.lastState = 'pending';
     acct.lastMsg = '已提交，但回查未确认，等下轮再试';
-    acct.credits = bal ?? credits ?? acct.credits ?? null;
+    acct.credits = bal ?? acct.credits ?? null;
+    if (bal != null) acct.balanceAt = now;
     acct.cooldownUntil = now + 12 * 60000;
     await putAccount(env, acct);
     return { ...base, state: 'pending', msg: acct.lastMsg, credits: acct.credits ?? null };
   }
 
+  // 极少数版本 claim 会带回 points；优先用 status 的当日额度，缺失时才兼容旧字段
+  const fallbackPoints = Number(res.points);
+  const amount = reward != null ? reward : (Number.isFinite(fallbackPoints) ? fallbackPoints : null);
   const bal = await creditsOf(token, acct).catch(() => null);
   acct.lastState = 'checked';
-  acct.lastMsg = res.points ? `+${res.points} 积分` : '签到成功';
+  acct.lastMsg = amount != null ? `+${amount} 积分` : '签到成功（上游未返回到账金额）';
   acct.lastOkDate = today;
-  acct.lastCredit = res.points ?? null;
-  acct.totalCredit = (acct.totalCredit ?? 0) + (Number(res.points) || 0);
+  acct.lastCredit = amount;
+  acct.totalCredit = (acct.totalCredit ?? 0) + (Number(amount) || 0);
   acct.totalSigned = (acct.totalSigned ?? 0) + 1;
-  acct.credits = bal ?? credits ?? acct.credits ?? null;
+  acct.credits = bal ?? acct.credits ?? null;
+  if (bal != null) acct.balanceAt = now;
   acct.cooldownUntil = 0;
   await putAccount(env, acct);
 
@@ -1544,7 +1602,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     state: 'checked',
     msg: acct.lastMsg,
     credits: acct.credits ?? null,
-    points: res.points ?? null,
+    points: amount,
   };
 }
 
@@ -1605,7 +1663,8 @@ async function handleInfo(request, env) {
       id,
       label: acct.label,
       checkedToday: !!(st && st.ok && st.checked),
-      credits: bal ?? (st && st.credits) ?? acct.credits ?? null,
+      credits: bal ?? acct.credits ?? null,
+      todayCredit: st && st.reward != null ? st.reward : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     });
   } catch (e) {
@@ -7207,9 +7266,10 @@ function refreshAccountInfo(p, id){
         : (raw.checked_in_today != null ? raw.checked_in_today : a.signedToday);
       const merged = Object.assign({}, a, {
         credits: credits != null ? credits : a.credits,
+        lastCredit: d.todayCredit != null ? d.todayCredit : a.lastCredit,
         signedToday: checked,
       });
-      const hasLive = d.credits != null || d.checkedToday != null
+      const hasLive = d.credits != null || d.checkedToday != null || d.todayCredit != null
         || raw.total_credits != null || raw.totalCredits != null
         || raw.checked_in_today != null || raw.credits != null;
       renderAccountInfoRows(p, merged, hasLive
@@ -7700,7 +7760,8 @@ function mergeRecentSigns(p, d){
       a.lastState = o.state === 'skipped' ? 'already' : o.state;
     }
     if(o.msg) a.lastMsg = o.msg;
-    if(o.points != null) a.lastCredit = o.points;
+    // skipped 的 points 是 0（本次没有新到账），别拿它盖掉当天已补回的到账值
+    if(o.points != null && Number(o.points) > 0) a.lastCredit = o.points;
     applyLiveNumbers(p, a, o);
     a.lastRun = o.lastRun;
   });
@@ -7725,7 +7786,8 @@ function applyRunResultLocal(p, r){
     if(st !== 'skipped') a.lastState = st;
     else if(!a.lastState || a.lastState === 'new') a.lastState = 'already';
     if(r.msg) a.lastMsg = r.msg;
-    if(r.points != null) a.lastCredit = r.points;
+    // skipped/already 的 points 是 0，不能覆盖当天已有的到账值
+    if(r.points != null && Number(r.points) > 0) a.lastCredit = r.points;
     applyLiveNumbers(p, a, r);
     a.lastRun = new Date(Date.now() + 8*3600e3).toISOString().replace('Z', ' +08:00');
   } else {
@@ -7738,12 +7800,36 @@ function applyRunResultLocal(p, r){
   renderStat();
 }
 
+/* Trae 的 claim 不返到账金额，旧记录可能出现「今天已签但本次为空」。
+   打开页面时对这类记录补查一次（只读 status + 余额，不会重复签到），
+   每个账号本次会话只试一次，避免反复打上游接口。 */
+const traeBackfilled = new Set();
+function backfillTraeRows(d){
+  if(!d || !Array.isArray(d.accounts)) return;
+  const targets = d.accounts.filter(function(a){
+    return a.signedToday && a.lastCredit == null && !traeBackfilled.has(a.id);
+  });
+  if(!targets.length) return;
+  let i = 0;
+  const next = function(){
+    const a = targets[i++];
+    if(!a) return;
+    traeBackfilled.add(a.id);
+    api(API_URL.runOne.trae, { method:'POST', body: JSON.stringify({ id:a.id, force:false }) })
+      .then(function(r){ if(r && r.id) applyRunResultLocal('trae', r); })
+      .catch(function(){ /* 补显示失败不影响页面 */ })
+      .then(function(){ setTimeout(next, 120); });
+  };
+  next(); next(); // 两路并发即可，别一次把上游打满
+}
+
 function load(p){
   return api(API_URL.list[p])
     .then(function(d){
       mergeRecentSigns(p, d);
       renderPlatform(p, d);
       renderStat();
+      if(p === 'trae') backfillTraeRows(d);
     })
     .catch(function(e){ showErr(p, e); renderStat(); });
 }

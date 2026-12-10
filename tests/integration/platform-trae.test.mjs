@@ -10,15 +10,20 @@ function traeMock({ checked = false, claimStatus = 200 } = {}) {
     if (u.pathname.endsWith('/checkin_credits/status')) {
       statusReads++;
       const after = checked || statusReads > 1;
-      return jsonResponse({ code: 0, checked_in: after, credits: after ? 110 : 100 });
+      // 真实契约：credits/extra_credits 是当日奖励额度，不是余额
+      return jsonResponse({ code: 0, checked_in: after, credits: 150, extra_credits: 50, message: 'success' });
     }
     if (u.pathname.endsWith('/checkin_credits/claim')) {
+      // 真实契约：claim 成功只有 code/message，没有 points
       return jsonResponse(claimStatus === 200
-        ? { code: 0, data: { points: 10 } }
+        ? { code: 0, message: 'success' }
         : { code: 9074, message: 'rate limited' }, claimStatus);
     }
+    if (u.pathname.endsWith('/pay/ide_user_ent_usage')) {
+      return jsonResponse({ data: { usage_summary: { total_amount: 1100, consumed_amount: 800 } } });
+    }
     if (u.pathname.endsWith('/user_current_entitlement_list')) {
-      return jsonResponse({ data: { usage_summary: { total_amount: 200, consumed_amount: 90 } } });
+      return jsonResponse({ data: { usage_summary: { total_amount: 1100, consumed_amount: 800 } } });
     }
     return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
   };
@@ -45,13 +50,14 @@ test('Trae 单账号签到：真实路由 + 真实 KV + mock 上游', async (t) 
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.equal(data.state, 'checked');
-  assert.equal(data.points, 10);
-  assert.equal(data.credits, 110);
+  assert.equal(data.points, 200); // status.credits 150 + extra_credits 50
+  assert.equal(data.credits, 300); // usage_summary 1100 - 800
 
   const list = await (await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.accounts[0].signedToday, true);
-  assert.equal(list.accounts[0].lastCredit, 10);
-  assert.equal(list.accounts[0].totalCredit, 10);
+  assert.equal(list.accounts[0].lastCredit, 200);
+  assert.equal(list.accounts[0].credits, 300);
+  assert.equal(list.accounts[0].totalCredit, 200);
 });
 
 test('Trae 已签状态查询会跳过 claim', async (t) => {
@@ -101,6 +107,59 @@ test('Trae 上游 5xx 记为可重试错误而不是 token_dead', async (t) => {
   assert.match(data.msg, /5xx|上游/);
 });
 
+test('Trae 已签但没有本次到账时补查当日额度与余额，且只补一次', async (t) => {
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  let statusCalls = 0;
+  let balanceCalls = 0;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname.endsWith('/checkin_credits/status')) {
+        statusCalls++;
+        return jsonResponse({ code: 0, checked_in: true, credits: 150, extra_credits: 50 });
+      }
+      if (u.pathname.endsWith('/pay/ide_user_ent_usage')) {
+        balanceCalls++;
+        return jsonResponse({ data: { usage_summary: { total_amount: 500, consumed_amount: 200 } } });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('trae', {
+    id: 'trae-backfill',
+    label: 'Trae 补数据',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'backfill' }),
+    refreshToken: 'rt',
+    lastState: 'checked',
+    lastOkDate: today,
+    lastCredit: null,
+    credits: 150,
+    balanceAt: 0,
+  });
+
+  const post = () => h.fetch('/trae/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'trae-backfill' }),
+  });
+  const first = await (await post()).json();
+  assert.equal(first.state, 'skipped');
+  assert.equal(statusCalls, 1);
+  assert.equal(balanceCalls, 1);
+
+  const list = await (await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].lastCredit, 200);
+  assert.equal(list.accounts[0].credits, 300);
+
+  const second = await (await post()).json();
+  assert.equal(second.state, 'skipped');
+  assert.equal(statusCalls, 1, '补到后不应再查 status');
+  assert.equal(balanceCalls, 1, '6 小时内不应重复查余额');
+});
+
 test('Trae claim 只有 HTTP 401 没有业务 code 时也会刷新令牌重试', async (t) => {
   let claims = 0;
   let statusReads = 0;
@@ -113,17 +172,20 @@ test('Trae claim 只有 HTTP 401 没有业务 code 时也会刷新令牌重试',
       if (u.hostname !== 'api.trae.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
       if (u.pathname.endsWith('/checkin_credits/status')) {
         statusReads++;
-        return jsonResponse({ code: 0, checked_in: statusReads > 1, credits: 110 });
+        return jsonResponse({ code: 0, checked_in: statusReads > 1, credits: 150, extra_credits: 50, message: 'success' });
       }
       if (u.pathname.endsWith('/checkin_credits/claim')) {
         claims++;
-        // 第一次故意只回状态码，不带 code 字段
+        // 第一次故意只回状态码，不带 code 字段；第二次按真实契约只回 code/message
         return claims === 1
           ? jsonResponse({ message: 'unauthorized' }, 401)
-          : jsonResponse({ code: 0, data: { points: 10 } });
+          : jsonResponse({ code: 0, message: 'success' });
+      }
+      if (u.pathname.endsWith('/pay/ide_user_ent_usage')) {
+        return jsonResponse({ data: { usage_summary: { total_amount: 300, consumed_amount: 0 } } });
       }
       if (u.pathname.endsWith('/user_current_entitlement_list')) {
-        return jsonResponse({ data: { usage_summary: { total_amount: 200, consumed_amount: 90 } } });
+        return jsonResponse({ data: { usage_summary: { total_amount: 300, consumed_amount: 0 } } });
       }
       return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
     },
@@ -146,7 +208,8 @@ test('Trae claim 只有 HTTP 401 没有业务 code 时也会刷新令牌重试',
   });
   const data = await res.json();
   assert.equal(data.state, 'checked');
-  assert.equal(data.points, 10);
+  assert.equal(data.points, 200);
+  assert.equal(data.credits, 300);
   assert.equal(claims, 2, '应当刷新后重试一次 claim');
 });
 
@@ -170,7 +233,10 @@ test('Trae 账户信息刷新失败时采用并发写入的新令牌', async (t)
       }
       if (u.hostname !== 'api.trae.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
       if (u.pathname.endsWith('/checkin_credits/status')) {
-        return jsonResponse({ code: 0, checked_in: true, credits: 120 });
+        return jsonResponse({ code: 0, checked_in: true, credits: 150, extra_credits: 50 });
+      }
+      if (u.pathname.endsWith('/pay/ide_user_ent_usage')) {
+        return jsonResponse({ data: { usage_summary: { total_amount: 300, consumed_amount: 180 } } });
       }
       return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
     },
@@ -191,6 +257,7 @@ test('Trae 账户信息刷新失败时采用并发写入的新令牌', async (t)
   const data = await res.json();
   assert.equal(data.ok, true);
   assert.equal(data.credits, 120);
+  assert.equal(data.todayCredit, 200);
   assert.equal(data.checkedToday, true);
 });
 
