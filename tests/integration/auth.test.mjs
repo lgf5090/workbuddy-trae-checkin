@@ -22,6 +22,26 @@ test('/api/ping 签发 HttpOnly/SameSite/Secure 会话 Cookie', async (t) => {
   assert.equal(anonymous.status, 401);
 });
 
+test('配置边缘限流后连续提交密码会被 429 拦截', async (t) => {
+  const h = await createHarness({
+    ratelimits: {
+      LOGIN_LIMITER: { namespace_id: '1001', simple: { limit: 2, period: 60 } },
+    },
+  });
+  t.after(() => h.dispose());
+  const ip = '203.0.113.20';
+  const post = (password) => h.fetch('/api/ping', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'CF-Connecting-IP': ip },
+    body: JSON.stringify({ password }),
+  });
+
+  assert.equal((await post('wrong-1')).status, 401);
+  assert.equal((await post('wrong-2')).status, 401);
+  const third = await post('wrong-3');
+  assert.equal(third.status, 429);
+});
+
 test('/api/ping 密码错误会限流，但 GET 失败不应污染登录桶', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());

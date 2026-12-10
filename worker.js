@@ -4808,6 +4808,22 @@ async function checkLoginRate(env, ip) {
   }
 }
 
+/**
+ * 边缘限流（可选）：配置了 Cloudflare Rate Limiting 绑定时，
+ * 由平台在边缘按 IP 计数，补上 KV 跨边缘最终一致导致的绕过窗口。
+ * 没配或调用失败时保持 KV 限流，不影响登录。
+ */
+async function edgeLoginLimit(env, ip) {
+  const limiter = env && env.LOGIN_LIMITER;
+  if (!ip || !limiter || typeof limiter.limit !== 'function') return { blocked: false, available: false };
+  try {
+    const r = await limiter.limit({ key: 'login:' + ip });
+    return { blocked: !!(r && r.success === false), available: true };
+  } catch {
+    return { blocked: false, available: false };
+  }
+}
+
 async function recordLoginFailure(env, ip) {
   if (!env.KV || !ip) return;
   const key = `ratelimit:login:${ip}`;
@@ -9093,6 +9109,11 @@ export default {
         if (rl.blocked) return json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429);
         const body = method === 'POST' ? await readBody(request) : {};
         const pwd = String(body.password || '');
+        // 只对真正提交密码的 POST 计边缘限流，避免页面刷新/会话探测消耗配额
+        if (method === 'POST' && pwd) {
+          const edge = await edgeLoginLimit(env, ip);
+          if (edge.blocked) return json({ error: '登录尝试过多，请稍后重试' }, 429);
+        }
         const headerPwd = authToken(request);
         const isPassword =
           (pwd && env.ADMIN_TOKEN && safeEqual(pwd, env.ADMIN_TOKEN)) ||

@@ -33,7 +33,7 @@ function defaultOutbound(request) {
   });
 }
 
-export async function createHarness({ bindings = {}, outbound = defaultOutbound, origin = 'https://worker.test' } = {}) {
+export async function createHarness({ bindings = {}, outbound = defaultOutbound, origin = 'https://worker.test', ratelimits } = {}) {
   let mf;
   const selfHost = new URL(origin).hostname;
   const outboundService = async (request) => {
@@ -52,6 +52,7 @@ export async function createHarness({ bindings = {}, outbound = defaultOutbound,
     compatibilityDate: '2026-12-10',
     kvNamespaces: ['KV'],
     bindings: { ...DEFAULT_BINDINGS, ...bindings },
+    ...(ratelimits ? { ratelimits } : {}),
     outboundService,
     log: new NoOpLog(),
   }));
