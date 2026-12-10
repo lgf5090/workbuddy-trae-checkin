@@ -1,0 +1,272 @@
+import { test, expect } from '@playwright/test';
+
+const TODAY = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+
+function dayOffset(days) {
+  const base = Date.parse(TODAY + 'T00:00:00Z');
+  return new Date(base - days * 86400e3).toISOString().slice(0, 10);
+}
+
+function traeAccount(i) {
+  const signed = i !== 0;
+  return {
+    id: `a${i}`,
+    label: i === 0 ? 'E2E-0' : `E2E-${i}`,
+    lastState: signed ? 'checked' : 'new',
+    lastMsg: signed ? '+100 积分' : '尚未运行',
+    lastRun: signed ? `${TODAY}T08:10:00 +08:00` : null,
+    lastOkDate: signed ? TODAY : null,
+    totalSigned: signed ? 1 : 0,
+    enabled: true,
+    cooldownUntil: 0,
+    failStreak: 0,
+    today: TODAY,
+    signedToday: signed,
+    ranToday: signed,
+    lastCredit: signed ? 100 : null,
+    creditVerified: true,
+    plan: 'free',
+    credits: 1000 + i,
+    totalCredit: signed ? 100 : 0,
+    hasKeys: true,
+    hasDevice: true,
+  };
+}
+
+function listPayload(accounts) {
+  return { count: accounts.length, today: TODAY, accounts, broken: 0, brokenIds: [] };
+}
+
+function statsPayload() {
+  const days = [];
+  for (let i = 29; i >= 0; i--) {
+    const total = i === 0 ? 10 : 0;
+    days.push({
+      d: dayOffset(i),
+      total,
+      ok: total ? 1 : 0,
+      fail: 0,
+      trae: total,
+      wb: 0,
+      qoder: 0,
+      doubao: 0,
+      trae_ok: total ? 1 : 0,
+      trae_fail: 0,
+      wb_ok: 0,
+      wb_fail: 0,
+      qoder_ok: 0,
+      qoder_fail: 0,
+      doubao_ok: 0,
+      doubao_fail: 0,
+    });
+  }
+  return {
+    range: { days: 30, from: dayOffset(29), to: TODAY },
+    summary: {
+      today: 10,
+      week: 10,
+      month: 10,
+      lastNDays: 10,
+      windowDays: 30,
+      all: 10,
+      streak: 1,
+      successRate: 100,
+      failRate: 0,
+      activeDays: 1,
+      failTotal: 0,
+      bestDay: TODAY,
+      bestDayPoints: 10,
+    },
+    platforms: [
+      { key: 'trae', name: 'Trae', points: 10, share: 100, ok: 1, fail: 0, rate: 100, failRate: 0 },
+      { key: 'wb', name: 'WorkBuddy', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
+      { key: 'qoder', name: 'Qoder', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
+      { key: 'doubao', name: '豆包', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
+    ],
+    days,
+    accounts: [
+      { platform: 'trae', id: 'a1', label: 'E2E-1', points: 10, okDays: 1, failDays: 0, last: TODAY, balance: 1001 },
+    ],
+    generatedAt: `${TODAY}T12:00:00 +08:00`,
+  };
+}
+
+/**
+ * 安装 /api/* mock：
+ *   - 默认会话已登录；传 sessionStatus=401 可测试登录表单
+ *   - 21 个 Trae 账号用于分页；其他平台为空
+ *   - 启停/改名/删除会同步修改内存账号，页面随后重新拉列表能看到效果
+ */
+async function installMocks(page, { sessionStatus = 200 } = {}) {
+  const state = {
+    accounts: Array.from({ length: 21 }, (_, i) => traeAccount(i)),
+    calls: [],
+    lastEnable: null,
+    lastRename: null,
+    lastRemove: null,
+    lastRunOne: null,
+    runCalls: 0,
+  };
+
+  await page.route('**/api/**', async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    const method = req.method();
+    let body = null;
+    try {
+      body = req.postDataJSON();
+    } catch {
+      body = null;
+    }
+    state.calls.push({ method, path, body });
+
+    const json = (data, status = 200) =>
+      route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
+
+    if (path === '/api/session') return sessionStatus === 200 ? json({ ok: true }) : json({ ok: false }, 401);
+    if (path === '/api/ping') return json({ ok: true });
+    if (path === '/api/version') return json({ build: 'e2e', lastCron: null, metrics: { enabled: false } });
+    if (path === '/api/stats') return json(statsPayload());
+    if (path === '/api/notify') {
+      return json({ telegram: {}, qq: {}, bark: {}, email: {} });
+    }
+    if (path === '/api/notify/test') return json({ ok: true });
+
+    if (path === '/trae/api/list') return json(listPayload(state.accounts));
+    if (path === '/wb/api/list' || path === '/qoder/api/list' || path === '/doubao/api/list') {
+      const extra = path.startsWith('/qoder')
+        ? { machine: { cn: { configured: false, source: 'none' }, intl: { configured: false, source: 'none' } }, envKeys: [] }
+        : {};
+      return json({ ...listPayload([]), ...extra });
+    }
+
+    if (path === '/trae/api/enable') {
+      state.lastEnable = body;
+      const a = state.accounts.find((x) => x.id === body.id);
+      if (a) a.enabled = body.enabled !== false;
+      return json({ ok: true, id: body.id, enabled: body.enabled });
+    }
+    if (path === '/trae/api/rename') {
+      state.lastRename = body;
+      const a = state.accounts.find((x) => x.id === body.id);
+      if (a) a.label = body.label;
+      return json({ ok: true, id: body.id, label: body.label });
+    }
+    if (path === '/trae/api/accounts/remove') {
+      state.lastRemove = body;
+      state.accounts = state.accounts.filter((x) => x.id !== body.id);
+      return json({ ok: true, removed: body.id });
+    }
+    if (path === '/trae/api/run-one') {
+      state.lastRunOne = body;
+      return json({ id: body.id, label: 'E2E-0', state: 'checked', points: 100, failStreak: 0 });
+    }
+    if (path === '/trae/api/run') {
+      state.runCalls++;
+      return json({
+        accounts: 1,
+        count: 1,
+        checked: 1,
+        results: [{ id: 'a1', label: 'E2E-1', state: 'checked', points: 100, failStreak: 0 }],
+      });
+    }
+
+    return json({ error: `not mocked: ${method} ${path}` }, 404);
+  });
+
+  return state;
+}
+
+test('登录后加载列表：搜索与分页可用，事件委托不丢', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await installMocks(page, { sessionStatus: 401 });
+
+  await page.goto('/');
+  await expect(page.locator('#loginView')).toBeVisible();
+  await page.fill('#pwd', 'e2e-pass');
+  await page.click('#loginbtn');
+
+  await expect(page.locator('#mainView')).toBeVisible();
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+  await expect(page.locator('#list-trae .pager')).toContainText('第 1 / 2 页');
+
+  await page.click('#list-trae .pager button:has-text("下一页")');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(1);
+  await expect(page.locator('#list-trae .pager')).toContainText('第 2 / 2 页');
+
+  await page.click('#list-trae .pager button:has-text("上一页")');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+
+  await page.fill('[data-search="trae"]', 'E2E-10');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(1);
+  await expect(page.locator('#cntFilter-trae')).toHaveText('筛选 1 / 21');
+
+  await page.fill('[data-search="trae"]', '');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+  await expect(page.locator('#cntFilter-trae')).toHaveText('共 21 个');
+  expect(errors).toEqual([]);
+});
+
+test('行内开关、右键菜单改名与删除在重渲染后仍然可用', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+
+  // 启停 switch（change 事件委托）
+  await page.locator('tr[data-id="a0"] input[data-toggle]').click();
+  await expect.poll(() => state.lastEnable).toEqual({ id: 'a0', enabled: false });
+  await expect(page.locator('tr[data-id="a0"]')).toHaveClass(/off/);
+
+  // 行菜单 → 改名（click 事件委托 + 菜单不被同一次点击关掉）
+  await page.click('[data-more="trae|a0"]');
+  await expect(page.locator('#ctxMenu')).toBeVisible();
+  await page.click('#ctxRename');
+  await page.fill('.lab-edit', 'E2E 改名');
+  await page.press('.lab-edit', 'Enter');
+  await expect.poll(() => state.lastRename).toEqual({ id: 'a0', label: 'E2E 改名' });
+  await expect(page.locator('tr[data-id="a0"] .lab')).toHaveText('E2E 改名');
+
+  // 重新渲染后再开菜单 → 删除（验证委托监听器没有随 innerHTML 丢失）
+  await page.click('[data-more="trae|a0"]');
+  await expect(page.locator('#ctxMenu')).toBeVisible();
+  await page.click('#ctxDelete');
+  await expect(page.locator('#uiModal')).toBeVisible();
+  await page.click('#uiModalOk');
+  await expect.poll(() => state.lastRemove).toEqual({ id: 'a0' });
+  await expect(page.locator('tr[data-id="a0"]')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+
+  // 单账号签到（data-one 委托）
+  await page.click('[data-one="trae|a0|0"]');
+  await expect.poll(() => state.lastRunOne && state.lastRunOne.id).toBe('a0');
+
+  // 平台立即签到
+  await page.click('[data-run="trae"]');
+  await expect.poll(() => state.runCalls).toBe(1);
+  await expect(page.locator('#toast')).toContainText('Trae：新签 1 个');
+
+  // 通知弹窗打开/关闭
+  await page.click('#notifyOpen');
+  await expect(page.locator('#nvModal')).toBeVisible();
+  await page.click('#nvClose');
+  await expect(page.locator('#nvModal')).toBeHidden();
+
+  // 统计页
+  await page.click('.tab[data-tab="stats"]');
+  await expect(page.locator('#panel-stats')).toBeVisible();
+  await expect(page.locator('#statBody')).toContainText('区间合计');
+  await expect(page.locator('#cntStats')).toHaveText('10');
+  expect(errors).toEqual([]);
+});

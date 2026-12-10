@@ -454,11 +454,15 @@ npm install
 npm run test:unit         # tests/unit：工具/加密/会话/统计/池/安全/共享管道
 npm run test:integration  # tests/integration：Miniflare 真 KV + workerd + mock 上游
 npm test                  # 顺序执行 unit + integration
+npm run test:e2e:install  # 首次运行 E2E 前安装 Chromium
+npm run test:e2e          # Playwright 前端冒烟（搜索/分页/启停/菜单/统计）
 npm run lint              # eslint worker.js tests + 页面 JS 独立 ESLint
 npm run dev               # wrangler dev（需要先准备 .dev.vars）
 ```
 
-`.github/workflows/test.yml` 会在 Node 22/24 上跑 `node --check`、`npm run lint`、`npm test`。页面 JS 仍是模板字符串，但 `scripts/lint-page.mjs` 会先把它落盘再用 `eslint.page.config.mjs` 检查重复声明、`const` 重赋值、重复键等历史白屏根因。
+`.github/workflows/test.yml` 会在 Node 22/24 上跑 `node --check`、`npm run lint`、`npm test`，并单独跑一个 Playwright E2E job。页面 JS 仍是模板字符串，但 `scripts/lint-page.mjs` 会先把它落盘再用 `eslint.page.config.mjs` 检查重复声明、`const` 重赋值、重复键等历史白屏根因。
+
+E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML` / `PAGE_CSS` / `PAGE_JS` 端出来，所有 `/api/*` 由用例 mock。覆盖登录、21 个账号的分页、搜索、启停 switch、行菜单改名/删除、单账号/平台签到、通知弹窗和统计页；失败时保留截图与 trace。
 
 集成测试使用 `tests/integration/helpers.mjs` 启动真实 workerd：KV 是 Miniflare 本地命名空间，Worker 对自身 origin 的 fetch 会回环到同一实例，上游请求通过 `outboundService` mock。已覆盖登录/登出/限流、静态资源与 CSP、四平台 list/rename/remove、统计聚合、通知合并与渠道发送、Cron/scheduled、Trae/WB/Qoder/豆包单账号签到、删除并发竞态、SSRF/非法 region 等。测试按领域拆分，不在一个文件里。
 
