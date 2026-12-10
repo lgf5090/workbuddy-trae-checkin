@@ -231,6 +231,33 @@ function hashHex(str) {
   return (h >>> 0).toString(16);
 }
 
+/**
+ * 诊断接口回显上游 JSON 前先裁剪：
+ *   - 不返回 token/cookie/secret 一类字段；
+ *   - 字符串截断、数组限量、层级限深，避免一次诊断把整包原始数据吐出来。
+ * 保留结构足够定位字段问题，又不至于把敏感内容或超大响应带到页面。
+ */
+const INSPECT_SENSITIVE = /authorization|cookie|token|secret|password|credential|privatekey/i;
+function sanitizeInspect(value, depth = 0) {
+  if (value == null || typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'string') return value.length > 300 ? value.slice(0, 298) + '…' : value;
+  if (depth >= 5) return '[深度截断]';
+  if (Array.isArray(value)) {
+    const out = value.slice(0, 20).map((v) => sanitizeInspect(v, depth + 1));
+    if (value.length > 20) out.push('[还有 ' + (value.length - 20) + ' 条]');
+    return out;
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (INSPECT_SENSITIVE.test(k)) continue;
+      out[k] = sanitizeInspect(v, depth + 1);
+    }
+    return out;
+  }
+  return String(value);
+}
+
 /* MASTER_KEY 的 importKey 结果按 key 字符串缓存：每个 isolate 只导入一次，避免每条记录都重复做 */
 const _masterKeyCache = new Map();
 async function _importMasterKey(masterKeyB64) {
@@ -360,6 +387,20 @@ function makePlatformKit(spec) {
       return { id: acct.id, label: acct.label, state: 'busy', msg: '另一个任务正在处理该账号' };
     }
     return locked.value;
+  }
+
+  /**
+   * 刷新令牌失败后的兜底：别处的签到可能刚把新令牌写回 KV。
+   * 只有 accessToken/refreshToken 确实变了才返回最新记录，避免拿旧快照重试。
+   */
+  async function reloadIfRotated(env, acct, before = {}) {
+    const latest = await getAccount(env, acct.id).catch(() => null);
+    if (!latest) return null;
+    const a0 = String(before.accessToken ?? acct.accessToken ?? '');
+    const r0 = String(before.refreshToken ?? acct.refreshToken ?? '');
+    const a1 = String(latest.accessToken || '');
+    const r1 = String(latest.refreshToken || '');
+    return (a1 && a1 !== a0) || (r1 && r1 !== r0) ? latest : null;
   }
 
   /** 对外字段：只放页面要展示的；令牌 / 私钥这类能直接冒用身份的字段一律不出去 */
@@ -695,6 +736,7 @@ function makePlatformKit(spec) {
     trackFailStreak,
     withAccountLock,
     runSigninLocked,
+    reloadIfRotated,
     selfRunOne,
     handleRun,
     handleRunOne,
@@ -1386,12 +1428,19 @@ async function handleInfo(request, env) {
       let token = String(fresh.accessToken || '');
       const usable = token && (!jwtExp(token) || jwtExp(token) * 1000 - Date.now() > 120000);
       if (!usable) {
-        const t = await refreshTokens(fresh);
-        token = t.accessToken;
-        fresh.refreshToken = t.refreshToken;
-        fresh.accessToken = token;
-        fresh.tokenRefreshedAt = Date.now();
-        await putAccount(env, fresh);
+        try {
+          const t = await refreshTokens(fresh);
+          token = t.accessToken;
+          fresh.refreshToken = t.refreshToken;
+          fresh.accessToken = token;
+          fresh.tokenRefreshedAt = Date.now();
+          await putAccount(env, fresh);
+        } catch (e) {
+          // 并发签到可能刚换过令牌：重读后只有确实变了才采用，避免用旧令牌继续请求
+          const newer = await kit.reloadIfRotated(env, fresh, { accessToken: token, refreshToken: fresh.refreshToken });
+          if (newer && newer.accessToken) return newer;
+          throw e;
+        }
       }
       return fresh;
     });
@@ -2484,12 +2533,18 @@ async function handleInfo(request, env) {
       let accessToken = String(fresh.accessToken || '');
       const exp = jwtExp(accessToken);
       if (!(accessToken && (!exp || exp * 1000 - now > 120000))) {
-        const tokens = await refreshTokens(fresh.refreshToken, region);
-        accessToken = tokens.accessToken;
-        fresh.refreshToken = tokens.refreshToken;
-        fresh.accessToken = accessToken;
-        fresh.tokenRefreshedAt = now;
-        await putAccount(env, fresh);
+        try {
+          const tokens = await refreshTokens(fresh.refreshToken, region);
+          accessToken = tokens.accessToken;
+          fresh.refreshToken = tokens.refreshToken;
+          fresh.accessToken = accessToken;
+          fresh.tokenRefreshedAt = now;
+          await putAccount(env, fresh);
+        } catch (e) {
+          const newer = await kit.reloadIfRotated(env, fresh, { accessToken, refreshToken: fresh.refreshToken });
+          if (newer && newer.accessToken) return newer;
+          throw e;
+        }
       }
       return fresh;
     });
@@ -2508,7 +2563,7 @@ async function handleInfo(request, env) {
       id,
       label: acct.label,
       checkedToday: !!(st.ok && st.data && st.data.checked_in_today === true),
-      raw: st.ok ? st.data : null,
+      raw: st.ok ? sanitizeInspect(st.data) : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     });
   } catch (e) {
@@ -3469,9 +3524,17 @@ async function handleInspect(request, env) {
     if (!at) {
       const locked = await kit.withAccountLock(env, acct.id, async (fresh) => {
         if (!fresh) return null;
-        await refreshAccount(fresh);
-        await putAccount(env, fresh);
-        return fresh;
+        const before = { accessToken: fresh.accessToken, refreshToken: fresh.refreshToken };
+        try {
+          await refreshAccount(fresh);
+          await putAccount(env, fresh);
+          return fresh;
+        } catch (e) {
+          // 并发签到可能已经换过令牌：重读确认变了就采用，不再用旧 refreshToken 重试
+          const newer = await kit.reloadIfRotated(env, fresh, before);
+          if (newer && newer.accessToken) return newer;
+          throw e;
+        }
       });
       if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
       if (!locked.value) return json({ error: '账号不存在' }, 404);
@@ -3482,9 +3545,17 @@ async function handleInspect(request, env) {
     if ((r.status === 401 || r.status === 403) && acct.refreshToken) {
       const locked = await kit.withAccountLock(env, acct.id, async (fresh) => {
         if (!fresh) return null;
-        await refreshAccount(fresh);
-        await putAccount(env, fresh);
-        return fresh;
+        const before = { accessToken: fresh.accessToken, refreshToken: fresh.refreshToken };
+        try {
+          await refreshAccount(fresh);
+          await putAccount(env, fresh);
+          return fresh;
+        } catch (e) {
+          // 并发签到可能已经换过令牌：重读确认变了就采用，不再用旧 refreshToken 重试
+          const newer = await kit.reloadIfRotated(env, fresh, before);
+          if (newer && newer.accessToken) return newer;
+          throw e;
+        }
       });
       if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
       if (!locked.value) return json({ error: '账号不存在' }, 404);
@@ -3565,11 +3636,11 @@ async function handleInspect(request, env) {
       return {
         actionType: t.actionType ?? null,
         id: String(t.campaignId || t.campaignKey || t.key || t.id || '') || null,
-        row: t,
+        row: sanitizeInspect(t),
       };
     })(),
-    campaigns: rows,
-    raw: r.json,
+    campaigns: sanitizeInspect(rows),
+    raw: sanitizeInspect(r.json),
   });
 }
 
@@ -4237,10 +4308,10 @@ async function handleInspect(request, env) {
       kind: acct.kind,
       autoClaim: !!acct.autoClaim,
       group: launch.group,
-      dailyTasks: daily,
-      tasks: tasks.slice(0, 12),
-      launch: launch.raw,
-      detail: detail ? detail.json : null,
+      dailyTasks: sanitizeInspect(daily),
+      tasks: sanitizeInspect(tasks.slice(0, 12)),
+      launch: sanitizeInspect(launch.raw),
+      detail: detail ? sanitizeInspect(detail.json) : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     };
     // 「实时查询」要给出这一次查到的结果，前端就不会继续显示存档里的旧值；
@@ -5591,7 +5662,9 @@ async function readStatMonth(env, platform, month) {
   try {
     const raw = await env.KV.get(`${platform}:stat:${month}`);
     return raw ? JSON.parse(raw) || {} : {};
-  } catch {
+  } catch (e) {
+    // 统计是旁路，读坏了不能把整页拖垮；但留一条告警，便于发现 KV 数据损坏
+    console.warn('[stats] 读取失败', platform, month, String((e && e.message) || e));
     return {};
   }
 }
@@ -6809,7 +6882,13 @@ function renderAccountInfoRows(p, a, extraNote){
     ['平台', PLATFORM_NAME[p] + (a.regionName ? ' · ' + esc(a.regionName) : '')],
     ['状态', esc(a.lastState || '—')],
     ['说明', esc(a.lastMsg || '—')],
-    ['余额/积分', fmt(a.credits != null ? a.credits : a.totalCredit)],
+    // 豆包的 totalCredit 是「累计领取」不是余额，别混成一个「余额/积分」
+    ...(p === 'doubao'
+      ? [
+          ...(a.credits != null ? [['活动余额', fmt(a.credits)]] : []),
+          ['累计领取', fmt(a.totalCredit)],
+        ]
+      : [['余额/积分', fmt(a.credits != null ? a.credits : a.totalCredit)]]),
     ['本次到账', fmt(a.lastCredit)],
     ['连签天数', a.streak != null ? esc(a.streak) + ' 天' : (a.lastStreak != null ? esc(a.lastStreak) + ' 天' : '—')],
     ['累计签到次数', fmt(a.totalSigned)],

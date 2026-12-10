@@ -149,3 +149,47 @@ test('Trae claim 只有 HTTP 401 没有业务 code 时也会刷新令牌重试',
   assert.equal(data.points, 10);
   assert.equal(claims, 2, '应当刷新后重试一次 claim');
 });
+
+test('Trae 账户信息刷新失败时采用并发写入的新令牌', async (t) => {
+  const expired = futureJwt({ sub: 'old', exp: Math.floor(Date.now() / 1000) - 3600 });
+  let h;
+  h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.hostname === 'api.trae.com.cn') {
+        // 模拟并发签到刚好把新令牌写回 KV，再让本次刷新失败
+        await h.seedAccount('trae', {
+          id: 'trae-info',
+          label: 'Trae 并发令牌',
+          deviceId: '123456789012345',
+          accessToken: futureJwt({ sub: 'new' }),
+          refreshToken: 'rt-new',
+          lastState: 'new',
+        });
+        return jsonResponse({ message: 'refresh token rotated' }, 401);
+      }
+      if (u.hostname !== 'api.trae.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
+      if (u.pathname.endsWith('/checkin_credits/status')) {
+        return jsonResponse({ code: 0, checked_in: true, credits: 120 });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('trae', {
+    id: 'trae-info',
+    label: 'Trae 并发令牌',
+    deviceId: '123456789012345',
+    accessToken: expired,
+    refreshToken: 'rt-old',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/trae/api/info?id=trae-info', { headers: cookieHeader(cookie) });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.ok, true);
+  assert.equal(data.credits, 120);
+  assert.equal(data.checkedToday, true);
+});

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHarness, cookieHeader, futureJwt, jsonResponse } from './helpers.mjs';
 
-function qoderMock({ actionType = 'CLAIM_BENEFIT', claimBody = { status: 'CLAIMED', benefit: { amount: 100 } }, claimStatus = 200, campaignStatus = 'CLAIMABLE' } = {}) {
+function qoderMock({ actionType = 'CLAIM_BENEFIT', claimBody = { status: 'CLAIMED', benefit: { amount: 100 } }, claimStatus = 200, campaignStatus = 'CLAIMABLE', rowExtra = {} } = {}) {
   return async (request) => {
     const u = new URL(request.url);
     if (u.hostname !== 'openapi.qoder.com.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
@@ -13,6 +13,7 @@ function qoderMock({ actionType = 'CLAIM_BENEFIT', claimBody = { status: 'CLAIME
           actionType,
           claimStatus: campaignStatus,
           benefit: { amount: 100 },
+          ...rowExtra,
         }],
       });
     }
@@ -167,4 +168,22 @@ test('Qoder 未知 claimStatus 的营销行不会被领取', async (t) => {
   });
   const data = await res.json();
   assert.notEqual(data.state, 'checked');
+});
+
+test('Qoder inspect 回显上游结构时会裁掉令牌与 Cookie 字段', async (t) => {
+  const h = await createHarness({
+    outbound: qoderMock({ rowExtra: { accessToken: 'secret-token-value', cookie: 'sessionid=leak' } }),
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/inspect?id=qoder-1', { headers: cookieHeader(cookie) });
+  const text = await res.text();
+  assert.equal(res.status, 200);
+  assert.equal(text.includes('secret-token-value'), false);
+  assert.equal(text.includes('sessionid=leak'), false);
+  const data = JSON.parse(text);
+  assert.equal(data.count, 1);
+  assert.equal(data.campaigns[0].actionType, 'CLAIM_BENEFIT');
 });
