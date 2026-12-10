@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { __test } from '../../worker.js';
+import { MASTER } from './helpers.mjs';
 
 test('safeEqual 比较字符串', () => {
   assert.equal(__test.safeEqual('abc', 'abc'), true);
@@ -79,4 +80,21 @@ test('redactNotifyError 不泄露 Telegram Token 与密钥', () => {
   assert.equal(out.includes('cron-secret-123'), false);
   assert.match(out, /bot<redacted>/);
   assert.match(out, /token=<redacted>/);
+});
+
+test('rateLimitIp 把 IPv6 收拢到 /64，IPv4 保持不变', () => {
+  assert.equal(__test.rateLimitIp('203.0.113.7'), '203.0.113.7');
+  const a = __test.rateLimitIp('2001:db8:1:2:aaaa::1');
+  const b = __test.rateLimitIp('2001:db8:1:2:bbbb::2');
+  assert.equal(a, b);
+  assert.equal(a, '2001:db8:1:2::/64');
+  assert.equal(__test.rateLimitIp(''), '');
+});
+
+test('通知配置 v2 加密带 AAD，换用途解不开', async () => {
+  const env = { MASTER_KEY: MASTER };
+  const sealed = await __test.nvSeal(env, { token: 'x' }, 'notify/v1/config');
+  assert.match(sealed, /"v":2/);
+  assert.deepEqual(await __test.nvOpen(env, sealed, 'notify/v1/config'), { token: 'x' });
+  await assert.rejects(() => __test.nvOpen(env, sealed, 'notify/v1/other'));
 });

@@ -4286,7 +4286,7 @@ function collectTasks(value, group, out = [], depth = 0) {
     return out;
   }
   const cur = String(value.campaign_group_code || value.campaign_code || group || '').trim();
-  for (const key of ['tasks', 'campaigns', 'milestones']) {
+  for (const key of ['tasks', 'campaigns', 'milestones', 'items', 'list', 'activities']) {
     const rows = value[key];
     if (!Array.isArray(rows)) continue;
     for (const row of rows) {
@@ -5208,9 +5208,20 @@ async function checkAdmin(request, env, { allowPassword = false, allowInternal =
 const LOGIN_MAX_ATTEMPTS = 5;
 const LOGIN_WINDOW_SEC = 600;
 
+/** 限流按 IP 聚合：IPv6 收拢到 /64，避免轮换地址后缀绕过登录失败计数 */
+function rateLimitIp(ip) {
+  const s = String(ip || '').trim();
+  if (!s) return '';
+  if (s.includes(':')) {
+    const heads = s.split(':').filter(Boolean).slice(0, 4);
+    return (heads.join(':') || s) + '::/64';
+  }
+  return s;
+}
+
 async function checkLoginRate(env, ip) {
   if (!env.KV || !ip) return { blocked: false };
-  const key = `ratelimit:login:${ip}`;
+  const key = `ratelimit:login:${rateLimitIp(ip)}`;
   try {
     const raw = await env.KV.get(key);
     if (!raw) return { blocked: false };
@@ -5235,7 +5246,7 @@ async function edgeLoginLimit(env, ip) {
   const limiter = env && env.LOGIN_LIMITER;
   if (!ip || !limiter || typeof limiter.limit !== 'function') return { blocked: false, available: false };
   try {
-    const r = await limiter.limit({ key: 'login:' + ip });
+    const r = await limiter.limit({ key: 'login:' + rateLimitIp(ip) });
     return { blocked: !!(r && r.success === false), available: true };
   } catch {
     return { blocked: false, available: false };
@@ -5244,7 +5255,7 @@ async function edgeLoginLimit(env, ip) {
 
 async function recordLoginFailure(env, ip) {
   if (!env.KV || !ip) return;
-  const key = `ratelimit:login:${ip}`;
+  const key = `ratelimit:login:${rateLimitIp(ip)}`;
   try {
     const raw = await env.KV.get(key);
     const data = raw ? JSON.parse(raw) : { count: 0 };
@@ -5261,7 +5272,7 @@ async function recordLoginFailure(env, ip) {
 async function clearLoginRate(env, ip) {
   if (!env.KV || !ip) return;
   try {
-    await env.KV.delete(`ratelimit:login:${ip}`);
+    await env.KV.delete(`ratelimit:login:${rateLimitIp(ip)}`);
   } catch { /* 忽略 */ }
 }
 
@@ -5658,14 +5669,18 @@ async function nvSeal(env, obj, info = 'notify/v1/config') {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await nvKey(env, salt, info);
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(obj)));
-  return JSON.stringify({ v: 1, s: nvB64(salt), i: nvB64(iv), d: nvB64(ct) });
+  // v2：把用途串作为 AAD，密文不能在不同用途的键之间挪用；v1 仍可读
+  const algo = { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(info) };
+  const ct = await crypto.subtle.encrypt(algo, key, new TextEncoder().encode(JSON.stringify(obj)));
+  return JSON.stringify({ v: 2, s: nvB64(salt), i: nvB64(iv), d: nvB64(ct) });
 }
 
 async function nvOpen(env, text, info = 'notify/v1/config') {
   const box = JSON.parse(text);
   const key = await nvKey(env, nvUnb64(box.s), info);
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nvUnb64(box.i) }, key, nvUnb64(box.d));
+  const algo = { name: 'AES-GCM', iv: nvUnb64(box.i) };
+  if (Number(box.v) >= 2) algo.additionalData = new TextEncoder().encode(info);
+  const pt = await crypto.subtle.decrypt(algo, key, nvUnb64(box.d));
   return JSON.parse(new TextDecoder().decode(pt));
 }
 
@@ -6222,9 +6237,15 @@ async function notifyManualFailure(env, platform, res) {
   } catch {
     return;
   }
-  const rows = Array.isArray(data)
-    ? data
-    : (Array.isArray(data && data.results) ? data.results : [data]);
+  // 平台级失败（整个 /api/run 直接返回 {error}）没有账号行，也要能推送
+  let rows;
+  if (data && typeof data === 'object' && data.error && !data.results) {
+    rows = [{ id: '__platform__', label: platform, state: 'error', msg: String(data.error) }];
+  } else {
+    rows = Array.isArray(data)
+      ? data
+      : (Array.isArray(data && data.results) ? data.results : [data]);
+  }
   const bad = rows.filter((r) => r && STATE_FAIL.has(String(r.state || '')));
   if (!bad.length) return;
 
@@ -8517,10 +8538,12 @@ function runAllNow(){
 /* ---------------- 标签页 ---------------- */
 
 document.querySelectorAll('.tab').forEach(function(t){
+  const p = t.dataset.tab;
   t.setAttribute('role', 'tab');
+  t.id = 'tab-' + p;
+  t.setAttribute('aria-controls', 'panel-' + p);
   t.setAttribute('aria-selected', t.classList.contains('on') ? 'true' : 'false');
   t.onclick = function(){
-    const p = t.dataset.tab;
     state.tab = p;
     document.querySelectorAll('.tab').forEach(function(x){
       x.classList.toggle('on', x === t);
@@ -8538,7 +8561,21 @@ document.querySelectorAll('.tab').forEach(function(t){
   ['trae','wb','qoder','doubao','stats'].forEach(function(k){
     const p = $('#panel-' + k);
     if(p) p.setAttribute('role', 'tabpanel');
+    if(p) p.setAttribute('aria-labelledby', 'tab-' + k);
   });
+  if(tabs){
+    // 方向键在标签间移动，符合 tablist 键盘习惯
+    tabs.addEventListener('keydown', function(e){
+      if(e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+      const list = Array.prototype.slice.call(tabs.querySelectorAll('.tab'));
+      const i = list.indexOf(document.activeElement);
+      if(i < 0) return;
+      e.preventDefault();
+      const next = list[(i + (e.key === 'ArrowRight' ? 1 : -1) + list.length) % list.length];
+      next.focus();
+      next.click();
+    });
+  }
   document.querySelectorAll('.nv-mask').forEach(function(m){
     m.setAttribute('role', 'dialog');
     m.setAttribute('aria-modal', 'true');
@@ -10372,6 +10409,9 @@ export const __test = {
   mergeFailStreak,
   mergeStatState,
   redactNotifyError,
+  rateLimitIp,
+  nvSeal,
+  nvOpen,
   pageAssets,
   runPool,
   withKvLock,
