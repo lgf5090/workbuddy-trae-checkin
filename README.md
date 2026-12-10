@@ -37,6 +37,7 @@
 | Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求优先用它，未配置时登录成功会自动学习 origin |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
 | Variable        | `RUN_BUDGET_MS` | （可选）单次批量/Cron 的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮，避免整轮被墙钟限制截断 |
+| Variable        | `RUN_BATCH_SIZE` | （可选）每个分片自请求处理几个账号，默认 6；账号重试多、上游慢时可调小（如 4），避免单次调用子请求触顶 |
 | Rate Limiting 绑定 | `LOGIN_LIMITER` | （可选，推荐）登录边缘限流，按 IP 计数；`wrangler.jsonc` 已给出 10 次/60 秒示例，不配时自动退回 KV 限流 |
 
 > 当前仓库还提供 `wrangler.jsonc` / `.dev.vars.example`：本地开发执行 `cp .dev.vars.example .dev.vars`（Windows 用 `Copy-Item`），把 `wrangler.jsonc` 里的 KV `id` 换成自己的命名空间 ID，然后 `npm run dev`。生产密钥仍建议用 `wrangler secret put` 或控制台 Secret。
@@ -159,6 +160,14 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 
 > 「已签但没有新增到账」记 0 分，所以趋势图反映的是**实际到手**，不是「签了几次」。
 
+### 数据与安全边界（需要知晓）
+
+- **账号令牌是加密的**（AES-GCM，密文与 KV key 绑定）；但列表用的 KV metadata 里保存了备注、状态、余额、错误摘要等公开字段，方便免解密渲染。不要把令牌粘进备注，也不要把错误摘要当敏感信息处理。
+- **旧版 v1 密文仍可读取**，但不会在列表读取时自动重写：列表持有的是快照，直接回写可能覆盖并发签到刚更新过的令牌。新写入一律是带 AAD 的 v2；如果要彻底淘汰 v1，请在停写窗口用维护脚本重写，或删除旧账号重新扫码。
+- **退出登录是全局吊销**：所有设备/浏览器的会话都会失效；KV 跨边缘传播叠加 isolate 缓存，最坏约 2 分钟才完全生效。
+- **Bark 服务器只做字面量私网校验**，没有解析 DNS。公网域名解析到内网属于已知限制；Bark 地址只有管理员能配置。
+- **不要直接更换 `MASTER_KEY`**：当前没有多版本密钥/自动迁移，换钥会让全部账号记录无法解密。必须先导出/重扫或使用独立的迁移工具。
+
 ---
 
 ## 四、定时任务
@@ -177,7 +186,7 @@ Cloudflare 的 Cron **只认 UTC**：
 
 > 换算：**北京 = UTC + 8**。签到接口幂等，多跑几次不会重复加分。
 >
-> 重试机制：每次上游请求遇到网络错误/5xx 会自动重试 1 次；鉴权失败会刷新令牌再提交 1 次；5xx 冷却 10 分钟、限流冷却 55 分钟、待确认冷却 12 分钟，到点由下一轮 cron 自动补；08:40 那一轮专门用来兜底这类失败。
+> 重试机制：每次上游请求遇到网络错误/5xx 会自动重试 1 次；鉴权失败会刷新令牌再提交 1 次。Trae 的 5xx 冷却 10 分钟、限流冷却 55 分钟、待确认冷却 12 分钟；WorkBuddy / Qoder / 豆包的限流冷却 30 分钟；豆包待确认当天不再重试。到点由下一轮 cron 自动补，08:40 那一轮专门兜底这类失败。
 
 ### 方式二：外部定时器
 
@@ -193,22 +202,14 @@ Cloudflare 控制台 → Workers → 你的 Worker → **Settings → Variables 
 
 #### 2. 调用
 
-有两种传口令的方式，任选一种：
-
-**方式 A：请求头（推荐）**
+口令只放在请求头里，避免进入 URL、访问日志和 Referer：
 
 ```bash
 curl -X POST https://你的域名/cron \
   -H "X-Cron-Secret: 你的CRON_SECRET"
 ```
 
-**方式 B：URL 参数**
-
-```bash
-curl -X POST "https://你的域名/cron?key=你的CRON_SECRET"
-```
-
-方式 B 适合那些不方便自定义请求头的调度器（比如某些面板的「URL 定时任务」）。
+`?key=` 查询参数不再支持（会被拒绝）。如果调度器只能填 URL，请改用能自定义请求头的方案，或让脚本代为调用。
 
 #### 3. 接到各个调度器上
 
@@ -220,8 +221,16 @@ curl -X POST "https://你的域名/cron?key=你的CRON_SECRET"
 
 **Windows 任务计划**
 
+先把调用命令保存成 `C:\signin\signin.ps1`：
+
 ```powershell
-schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https://你的域名/cron?key=你的CRON_SECRET"
+curl.exe -s -X POST https://你的域名/cron -H "X-Cron-Secret: 你的CRON_SECRET"
+```
+
+再注册每天 08:10 执行的任务：
+
+```powershell
+schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "powershell -NoProfile -ExecutionPolicy Bypass -File C:\signin\signin.ps1"
 ```
 
 
