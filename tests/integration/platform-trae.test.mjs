@@ -1,0 +1,101 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHarness, cookieHeader, futureJwt, jsonResponse } from './helpers.mjs';
+
+function traeMock({ checked = false, claimStatus = 200 } = {}) {
+  let statusReads = 0;
+  return async (request) => {
+    const u = new URL(request.url);
+    if (u.hostname !== 'api.trae.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
+    if (u.pathname.endsWith('/checkin_credits/status')) {
+      statusReads++;
+      const after = checked || statusReads > 1;
+      return jsonResponse({ code: 0, checked_in: after, credits: after ? 110 : 100 });
+    }
+    if (u.pathname.endsWith('/checkin_credits/claim')) {
+      return jsonResponse(claimStatus === 200
+        ? { code: 0, data: { points: 10 } }
+        : { code: 9074, message: 'rate limited' }, claimStatus);
+    }
+    if (u.pathname.endsWith('/user_current_entitlement_list')) {
+      return jsonResponse({ data: { usage_summary: { total_amount: 200, consumed_amount: 90 } } });
+    }
+    return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+  };
+}
+
+test('Trae 单账号签到：真实路由 + 真实 KV + mock 上游', async (t) => {
+  const h = await createHarness({ outbound: traeMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('trae', {
+    id: 'trae-1',
+    label: 'Trae 测试号',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'u1' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/trae/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'trae-1' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, 10);
+  assert.equal(data.credits, 110);
+
+  const list = await (await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, true);
+  assert.equal(list.accounts[0].lastCredit, 10);
+  assert.equal(list.accounts[0].totalCredit, 10);
+});
+
+test('Trae 已签状态查询会跳过 claim', async (t) => {
+  const h = await createHarness({ outbound: traeMock({ checked: true }) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('trae', {
+    id: 'trae-2',
+    label: 'Trae 已签',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'u2' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/trae/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'trae-2' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'already');
+});
+
+test('Trae 上游 5xx 进入冷却而不是 token_dead', async (t) => {
+  const h = await createHarness({ outbound: traeMock({ claimStatus: 500 }) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('trae', {
+    id: 'trae-3',
+    label: 'Trae 5xx',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'u3' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/trae/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'trae-3' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'rate');
+});

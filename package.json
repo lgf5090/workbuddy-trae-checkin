@@ -4,9 +4,15 @@
   "type": "module",
   "scripts": {
     "lint": "eslint worker.js tests",
-    "test": "node --test tests/*.test.mjs"
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "node --test tests/unit/*.test.mjs",
+    "test:integration": "node --test tests/integration/*.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
   },
   "devDependencies": {
-    "eslint": "^9.0.0"
+    "eslint": "^9.0.0",
+    "miniflare": "^5.20261207.1",
+    "wrangler": "^4.172.0"
   }
 }

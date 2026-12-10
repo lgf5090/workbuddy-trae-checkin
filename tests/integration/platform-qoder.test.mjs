@@ -1,0 +1,96 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHarness, cookieHeader, futureJwt, jsonResponse } from './helpers.mjs';
+
+function qoderMock({ actionType = 'CLAIM_BENEFIT', claimBody = { status: 'CLAIMED', benefit: { amount: 100 } }, claimStatus = 200 } = {}) {
+  return async (request) => {
+    const u = new URL(request.url);
+    if (u.hostname !== 'openapi.qoder.com.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
+    if (u.pathname === '/sash/api/v1/me/campaigns') {
+      return jsonResponse({
+        campaigns: [{
+          campaignId: 'c1',
+          actionType,
+          claimStatus: 'CLAIMABLE',
+          benefit: { amount: 100 },
+        }],
+      });
+    }
+    if (u.pathname === '/sash/api/v1/me/campaigns/c1/claim') {
+      return typeof claimBody === 'string'
+        ? new Response(claimBody, { status: claimStatus, headers: { 'content-type': 'text/html' } })
+        : jsonResponse(claimBody, claimStatus);
+    }
+    return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+  };
+}
+
+async function seedQoder(h) {
+  await h.seedAccount('qoder', {
+    id: 'qoder-1',
+    label: 'Qoder 测试号',
+    region: 'cn',
+    accessToken: futureJwt({ sub: 'q1' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+}
+
+test('Qoder 领取 CLAIM_BENEFIT 后标记 checked', async (t) => {
+  const h = await createHarness({ outbound: qoderMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, 100);
+
+  const list = await (await h.fetch('/qoder/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, true);
+  assert.equal(list.accounts[0].lastCredit, 100);
+});
+
+test('Qoder 只有营销卡时不能标记为今日已签', async (t) => {
+  const h = await createHarness({ outbound: qoderMock({ actionType: 'VIEW_DETAILS' }) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.notEqual(data.state, 'checked');
+
+  const list = await (await h.fetch('/qoder/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, false);
+});
+
+test('Qoder claim 返回 200 非 JSON 时不能假成功', async (t) => {
+  const h = await createHarness({ outbound: qoderMock({ claimBody: '<html>gateway</html>', claimStatus: 200 }) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.notEqual(data.state, 'checked');
+
+  const list = await (await h.fetch('/qoder/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, false);
+});

@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "workbuddy-trae-checkin",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-10",
+  // 部署前把 id 换成你自己的 KV Namespace ID（wrangler kv namespace create KV）
+  "kv_namespaces": [
+    {
+      "binding": "KV",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
+  "triggers": {
+    // 北京 08:10 / 10:20；Cloudflare Cron 使用 UTC
+    "crons": ["10 0 * * *", "20 2 * * *"]
+  },
+  "observability": {
+    "enabled": true
+  }
+}

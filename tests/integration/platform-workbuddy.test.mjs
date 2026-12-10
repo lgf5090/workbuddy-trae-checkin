@@ -1,0 +1,90 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHarness, cookieHeader, futureJwt, jsonResponse } from './helpers.mjs';
+
+function wbMock() {
+  let checked = false;
+  return async (request) => {
+    const u = new URL(request.url);
+    if (u.hostname !== 'copilot.tencent.com') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
+    if (u.pathname === '/v2/billing/meter/checkin-activity-status') {
+      return jsonResponse({
+        code: 0,
+        data: { checked_in_today: checked, streak_days: checked ? 3 : 2, total_credits: checked ? 30 : 20 },
+      });
+    }
+    if (u.pathname === '/v2/billing/meter/daily-checkin') {
+      checked = true;
+      return jsonResponse({ code: 0, data: { credit: 10 } });
+    }
+    if (u.pathname === '/v2/accounts') {
+      return jsonResponse({ code: 0, data: { accounts: [{ nickname: 'WB 测试号' }] } });
+    }
+    return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+  };
+}
+
+test('WorkBuddy 单账号签到：状态查询 + daily-checkin + 回查', async (t) => {
+  const h = await createHarness({ outbound: wbMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('wb', {
+    id: 'wb-1',
+    label: 'WB 测试号',
+    region: 'cn',
+    accessToken: futureJwt({ sub: 'wb1' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/wb/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'wb-1' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, 10);
+  assert.equal(data.streak, 3);
+  assert.equal(data.total, 30);
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, true);
+  assert.equal(list.accounts[0].streak, 3);
+  assert.equal(list.accounts[0].total, 30);
+});
+
+test('WorkBuddy 429 应进入冷却而不是普通 error', async (t) => {
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/v2/billing/meter/checkin-activity-status') {
+        return jsonResponse({ code: 0, data: { checked_in_today: false } });
+      }
+      if (u.pathname === '/v2/billing/meter/daily-checkin') {
+        return jsonResponse({ code: 429, msg: 'too many requests' }, 429);
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('wb', {
+    id: 'wb-2',
+    label: 'WB 429',
+    region: 'cn',
+    accessToken: futureJwt({ sub: 'wb2' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/wb/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'wb-2' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.ok(['rate', 'cooldown'].includes(data.state), 'state=' + data.state);
+});

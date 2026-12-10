@@ -1,0 +1,46 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import worker from '../../worker.js';
+import { CRON_SECRET, createHarness } from './helpers.mjs';
+
+test('/cron 只接受 X-Cron-Secret，缺少配置返回 500', async (t) => {
+  const h = await createHarness({ bindings: { CRON_SECRET: '' } });
+  t.after(() => h.dispose());
+
+  const res = await h.fetch('/cron', { method: 'POST' });
+  assert.equal(res.status, 500);
+});
+
+test('/cron 拒绝查询参数口令，正确 Header 可触发', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+
+  const wrong = await h.fetch('/cron', { method: 'POST', headers: { 'X-Cron-Secret': 'wrong' } });
+  assert.equal(wrong.status, 401);
+
+  const query = await h.fetch('/cron?key=' + encodeURIComponent(CRON_SECRET), { method: 'POST' });
+  assert.equal(query.status, 401);
+
+  const ok = await h.fetch('/cron', { method: 'POST', headers: { 'X-Cron-Secret': CRON_SECRET } });
+  assert.equal(ok.status, 200);
+  const data = await ok.json();
+  assert.equal(typeof data.at, 'string');
+  for (const key of ['trae', 'wb', 'qoder', 'doubao']) {
+    assert.ok(data[key], key + ' result');
+  }
+});
+
+test('scheduled 入口能通过真实 KV 环境执行', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const env = await h.mf.getBindings();
+
+  let pending = null;
+  const ctx = {
+    waitUntil(p) { pending = p; },
+    passThroughOnException() {},
+  };
+  await worker.scheduled({ cron: '10 0 * * *', scheduledTime: Date.now() }, env, ctx);
+  assert.ok(pending);
+  await pending;
+});

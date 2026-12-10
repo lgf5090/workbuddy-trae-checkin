@@ -1,0 +1,93 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ADMIN_TOKEN, createHarness } from './helpers.mjs';
+
+test('/api/ping 签发 HttpOnly/SameSite/Secure 会话 Cookie', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+
+  const { res, cookie } = await h.login();
+  assert.equal(res.status, 200);
+  const setCookie = res.headers.get('set-cookie') || '';
+  assert.match(setCookie, /HttpOnly/i);
+  assert.match(setCookie, /SameSite=Strict/i);
+  assert.match(setCookie, /Secure/i);
+  assert.match(setCookie, /Max-Age=43200/);
+  assert.match(cookie, /^sid=/);
+
+  const session = await h.fetch('/api/session', { headers: { Cookie: cookie } });
+  assert.equal(session.status, 200);
+
+  const anonymous = await h.fetch('/api/session');
+  assert.equal(anonymous.status, 401);
+});
+
+test('/api/ping 密码错误会限流，但 GET 失败不应污染登录桶', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const ip = '203.0.113.10';
+
+  // 未鉴权 GET 不应累计为“密码错误”
+  for (let i = 0; i < 5; i++) {
+    const r = await h.fetch('/api/ping', { headers: { 'CF-Connecting-IP': ip } });
+    assert.equal(r.status, 401);
+  }
+  const loginAfterGets = await h.fetch('/api/ping', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'CF-Connecting-IP': ip },
+    body: JSON.stringify({ password: ADMIN_TOKEN }),
+  });
+  assert.equal(loginAfterGets.status, 200);
+
+  // 真正的密码错误仍然要限流
+  for (let i = 0; i < 5; i++) {
+    const r = await h.fetch('/api/ping', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'CF-Connecting-IP': '203.0.113.11' },
+      body: JSON.stringify({ password: 'wrong' }),
+    });
+    assert.equal(r.status, 401);
+  }
+  const blocked = await h.fetch('/api/ping', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'CF-Connecting-IP': '203.0.113.11' },
+    body: JSON.stringify({ password: ADMIN_TOKEN }),
+  });
+  assert.equal(blocked.status, 429);
+});
+
+test('/api/logout 必须鉴权，登出后旧会话失效', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+
+  const anonymous = await h.fetch('/api/logout', { method: 'POST' });
+  assert.equal(anonymous.status, 401);
+
+  const { cookie } = await h.login();
+  const out = await h.fetch('/api/logout', { method: 'POST', headers: { Cookie: cookie } });
+  assert.equal(out.status, 200);
+
+  const old = await h.fetch('/api/session', { headers: { Cookie: cookie } });
+  assert.equal(old.status, 401);
+
+  const fresh = await h.login();
+  const ok = await h.fetch('/api/session', { headers: { Cookie: fresh.cookie } });
+  assert.equal(ok.status, 200);
+});
+
+test('畸形 sid Cookie 返回 401 而不是 500', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+
+  const res = await h.fetch('/api/session', { headers: { Cookie: 'sid=%' } });
+  assert.equal(res.status, 401);
+});
+
+test('超长 ADMIN_TOKEN 仍可正常登录', async (t) => {
+  const longToken = 'a'.repeat(1100);
+  const h = await createHarness({ bindings: { ADMIN_TOKEN: longToken } });
+  t.after(() => h.dispose());
+
+  const { res } = await h.login(longToken);
+  assert.equal(res.status, 200);
+});

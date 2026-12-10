@@ -1,0 +1,113 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ADMIN_TOKEN, INFO, createHarness, cookieHeader } from './helpers.mjs';
+
+const LIST = { trae: '/trae/api/list', wb: '/wb/api/list', qoder: '/qoder/api/list', doubao: '/doubao/api/list' };
+const RENAME = { trae: '/trae/api/rename', wb: '/wb/api/rename', qoder: '/qoder/api/rename', doubao: '/doubao/api/rename' };
+const REMOVE = {
+  trae: '/trae/api/accounts/remove',
+  wb: '/wb/api/remove',
+  qoder: '/qoder/api/remove',
+  doubao: '/doubao/api/remove',
+};
+
+test('四个平台的 list/rename/remove 走真实 KV', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+
+  for (const platform of ['trae', 'wb', 'qoder', 'doubao']) {
+    const id = platform + '-1';
+    await h.seedAccount(platform, {
+      id,
+      label: '账号-' + platform,
+      lastState: 'checked',
+      lastOkDate: new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10),
+      lastRun: Date.now(),
+      totalCredit: 12,
+      ...(platform === 'doubao' ? { kind: 'work', cookie: 'sessionid=secret' } : {}),
+    });
+
+    let res = await h.fetch(LIST[platform], { headers: cookieHeader(cookie) });
+    assert.equal(res.status, 200, platform + ' list');
+    const data = await res.json();
+    assert.equal(data.count, 1, platform + ' count');
+    assert.equal(data.accounts[0].label, '账号-' + platform);
+    assert.equal('cookie' in data.accounts[0], false);
+    assert.equal('refreshToken' in data.accounts[0], false);
+    assert.equal('accessToken' in data.accounts[0], false);
+
+    res = await h.fetch(RENAME[platform], {
+      method: 'POST',
+      headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+      body: JSON.stringify({ id, label: '改名-' + platform }),
+    });
+    assert.equal(res.status, 200, platform + ' rename');
+
+    res = await h.fetch(LIST[platform], { headers: cookieHeader(cookie) });
+    const renamed = await res.json();
+    assert.equal(renamed.accounts[0].label, '改名-' + platform);
+
+    res = await h.fetch(REMOVE[platform], {
+      method: 'POST',
+      headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    assert.equal(res.status, 200, platform + ' remove');
+
+    res = await h.fetch(LIST[platform], { headers: cookieHeader(cookie) });
+    const empty = await res.json();
+    assert.equal(empty.count, 0, platform + ' empty');
+  }
+});
+
+test('坏记录只标记 broken，不让列表整体 500', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.kv.put('trae:acct:bad', '{"v":2,"s":"x","i":"y","d":"z"}');
+
+  const res = await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.broken, 1);
+  assert.deepEqual(data.brokenIds, ['bad']);
+  assert.equal(data.count, 0);
+});
+
+test('ADMIN_TOKEN 本身不能直接访问管理接口，INTERNAL_SECRET 只用于 run-one', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+
+  const withPassword = await h.fetch('/trae/api/list', {
+    headers: { 'X-Admin-Token': ADMIN_TOKEN },
+  });
+  assert.equal(withPassword.status, 401);
+
+  const withInternal = await h.fetch('/trae/api/list', {
+    headers: { 'X-Admin-Token': 'test-internal-secret' },
+  });
+  assert.equal(withInternal.status, 401);
+
+  const { cookie } = await h.login();
+  const withSession = await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) });
+  assert.equal(withSession.status, 200);
+
+  const statsWithInternal = await h.fetch('/api/stats', {
+    headers: { 'X-Admin-Token': 'test-internal-secret' },
+  });
+  assert.equal(statsWithInternal.status, 401);
+});
+
+test('每个平台都带 INFO 配置，坏记录不会串平台', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  for (const platform of Object.keys(INFO)) {
+    await h.seedAccount(platform, { id: platform + '-ok', label: platform, lastState: 'new' });
+    const res = await h.fetch(LIST[platform], { headers: cookieHeader(cookie) });
+    const data = await res.json();
+    assert.equal(data.broken, 0, platform);
+    assert.equal(data.count, 1, platform);
+  }
+});
