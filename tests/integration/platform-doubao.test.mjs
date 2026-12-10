@@ -104,3 +104,31 @@ test('豆包 inactive 状态要落盘到列表', async (t) => {
   const list = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.accounts[0].lastState, 'inactive');
 });
+
+test('豆包 burnGuard 保留当天真实原因，不折叠成需客户端', async (t) => {
+  const h = await createHarness({ outbound: doubaoMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  await h.seedAccount('doubao', {
+    id: 'doubao-burn',
+    label: '豆包待确认',
+    kind: 'doubao',
+    cookie: 'sessionid=test-session',
+    autoClaim: true,
+    lastState: 'confirming',
+    noClaimDate: today,
+    noClaimState: 'confirming',
+    noClaimMsg: '领取已提交，但活动详情未确认到账',
+  });
+
+  const res = await h.fetch('/doubao/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'doubao-burn' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'confirming');
+  assert.match(data.msg, /未确认到账/);
+});

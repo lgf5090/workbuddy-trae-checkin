@@ -484,7 +484,7 @@ function makePlatformKit(spec) {
         headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
         body: JSON.stringify({ id, force, stats: false }),
       },
-      30000
+      60000
     );
     let data = null;
     try { data = await res.json(); } catch { console.error('selfRunOne JSON parse error'); }
@@ -1708,6 +1708,9 @@ async function saveScannedAccount(env, { label, refreshToken, device, clientId, 
     old.publicKeyPem = String(device.publicKeyPem || '');
     old.clientId = String(clientId || old.clientId || '');
     old.platformCode = String(platform || old.platformCode || '');
+    old.lastState = 'new';
+    old.failStreak = 0;
+    old.cooldownUntil = 0;
     old.lastMsg = '重新扫码登录，已更新令牌';
     await putAccount(env, old);
     return old;
@@ -2043,7 +2046,7 @@ async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}
         method,
         headers: {
           'Content-Type': 'application/json',
-          'User-Agent': 'workbuddy-signin-worker/1.0',
+          'User-Agent': UPSTREAM_VERSIONS.wb.ua,
           'X-Domain': region.domain,
           ...headers,
         },
@@ -2195,13 +2198,17 @@ async function persistAccount(env, { refreshToken, label, accessToken, region = 
     const old = await getAccount(env, meta.id).catch(() => null);
     if (!old) continue;
     const sameRt = !!refreshToken && old.refreshToken === refreshToken;
-    const sameUser = !!uid && accountUid(old) === uid;
+    const sameUser = !!uid && accountUid(old) === uid && regionOf(old.region).key === reg.key;
     if (!sameRt && !sameUser) continue;
     old.refreshToken = refreshToken;
     if (accessToken) old.accessToken = accessToken;
     if (uid) old.uid = uid;
     old.region = reg.key;
     old.tokenRefreshedAt = Date.now();
+    old.lastState = 'new';
+    old.failStreak = 0;
+    old.cooldownUntil = 0;
+    old.lastMsg = '重新扫码登录，已更新令牌';
     if (!old.label) old.label = name;
     await putAccount(env, old);
     return old;
@@ -2920,7 +2927,21 @@ async function handleLoginPoll(request, env) {
     },
   });
 
-  if (r.status === 202 || r.status === 404) return json({ status: 'pending' });
+  if (r.status === 202 || r.status === 404) {
+    if (r.status === 404) {
+      sess.poll404 = (Number(sess.poll404) || 0) + 1;
+      const key = loginKey(nonce);
+      try {
+        await env.QODER_KV.put(key, await sealRecord(env, sess, key), { expirationTtl: LOGIN_TTL });
+      } catch {
+        /* 计数写失败不影响本次轮询 */
+      }
+      if (sess.poll404 >= 20) {
+        return json({ status: 'expired', error: '授权会话不存在或已过期，请重新添加账号' });
+      }
+    }
+    return json({ status: 'pending' });
+  }
   if (r.status >= 400) {
     const msg = r.json?.errorMessage || r.json?.message || r.json?.msg || '';
     return json({ error: '授权轮询失败（HTTP ' + r.status + '）' + msg }, 502);
@@ -2967,6 +2988,10 @@ async function persistAccount(env, { accessToken, refreshToken, userId, email, m
       if (machineId) old.machineId = String(machineId || '');
       old.userId = uid;
       old.tokenRefreshedAt = Date.now();
+      old.lastState = 'new';
+      old.failStreak = 0;
+      old.cooldownUntil = 0;
+      old.lastMsg = '重新授权，已更新令牌';
       await putAccount(env, old);
       return old;
     }
@@ -3071,7 +3096,8 @@ const isClaimedStatus = (s) => /^(CLAIMED|ALREADY_CLAIMED|RECEIVED|GRANTED|DONE)
  */
 const ACTION_PRIORITY = ['CLAIM_BENEFIT', 'DAILY_CHECKIN', 'SIGN_IN', 'VIEW_DETAILS'];
 const actionRank = (t) => {
-  const i = ACTION_PRIORITY.indexOf(String(t || ''));
+  const s = String(t || '').toLowerCase();
+  const i = ACTION_PRIORITY.findIndex((x) => x.toLowerCase() === s);
   return i < 0 ? ACTION_PRIORITY.length : i;
 };
 /** 营销/查看类活动不是签到权益，不能自动领取后记成“今日已签”。 */
@@ -3411,14 +3437,29 @@ async function handleInspect(request, env) {
   let r;
   try {
     if (!at) {
-      at = await refreshAccount(acct);
-      // 续期会轮换令牌：刷新成功就先落盘，后面抓活动失败也不会把 refreshToken 烧掉
-      await putAccount(env, acct);
+      const locked = await kit.withAccountLock(env, acct.id, async (fresh) => {
+        if (!fresh) return null;
+        await refreshAccount(fresh);
+        await putAccount(env, fresh);
+        return fresh;
+      });
+      if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
+      if (!locked.value) return json({ error: '账号不存在' }, 404);
+      acct = locked.value;
+      at = String(acct.accessToken || '');
     }
     r = await fetchCampaigns(at, acct, env);
     if ((r.status === 401 || r.status === 403) && acct.refreshToken) {
-      at = await refreshAccount(acct);
-      await putAccount(env, acct); // 续期会轮换令牌，必须回写
+      const locked = await kit.withAccountLock(env, acct.id, async (fresh) => {
+        if (!fresh) return null;
+        await refreshAccount(fresh);
+        await putAccount(env, fresh);
+        return fresh;
+      });
+      if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
+      if (!locked.value) return json({ error: '账号不存在' }, 404);
+      acct = locked.value;
+      at = String(acct.accessToken || '');
       r = await fetchCampaigns(at, acct, env);
     }
   } catch (e) {
@@ -3870,7 +3911,7 @@ async function signinOne(env, acct, { force = false } = {}) {
       acct.lastMsg = acct.noClaimMsg || '今天已经提交过领取（或需要电脑版），为避免重复消耗当天机会，不再重试';
       result = { ...base, state: acct.lastState, msg: acct.lastMsg };
     } else {
-      const claim = await dbFetch(acct, EP.claim, { scene: probe.task.group });
+      const claim = await dbFetch(acct, EP.claim, { scene: probe.task.group }, { retries: 0 });
       const cb = bizInfo(claim);
       const receipt = claim.json?.data && typeof claim.json.data === 'object' ? claim.json.data : {};
       const biz = receipt.biz_error && typeof receipt.biz_error === 'object' ? receipt.biz_error : null;
@@ -3901,26 +3942,28 @@ async function signinOne(env, acct, { force = false } = {}) {
       } else if (receipt.checked_in === true) {
         // 回执只代表动作被接受，必须再用详情确认 checked_in_today
         let confirmed = false;
+        let confirmedTask = null;
         for (let i = 0; i < 3 && !confirmed; i++) {
           await new Promise((r) => setTimeout(r, 1000));
           try {
             const again = await fetchDetail(acct, probe.task.group);
             const rows = collectTasks(again.json?.data || again.json, probe.task.group);
             const t = rows.find((x) => x.daily && x.key === probe.task.key);
-            if (t && t.checked) confirmed = true;
+            if (t && t.checked) { confirmed = true; confirmedTask = t; }
           } catch {
             /* 回查失败就按待确认处理 */
           }
         }
         const amount = Number(receipt.reward_amount ?? probe.task.points) || probe.task.points || 0;
         if (confirmed) {
+          const streak = confirmedTask && confirmedTask.streak ? confirmedTask.streak : probe.task.streak;
           acct.lastState = 'checked';
           acct.lastOkDate = today;
           acct.lastCredit = amount;
-          acct.lastStreak = probe.task.streak;
+          acct.lastStreak = streak;
           acct.totalCredit = Number(acct.totalCredit || 0) + amount;
           acct.totalSigned = Number(acct.totalSigned || 0) + 1;
-          acct.lastMsg = '领取成功 +' + amount + ' 额度' + (probe.task.streak ? '（连续 ' + probe.task.streak + ' 天）' : '');
+          acct.lastMsg = '领取成功 +' + amount + ' 额度' + (streak ? '（连续 ' + streak + ' 天）' : '');
           acct.noClaimDate = '';
           acct.noClaimState = '';
           acct.noClaimMsg = '';
@@ -4384,8 +4427,13 @@ function pageEtag() {
   return _pageEtag;
 }
 
+const _assetEtags = new Map();
 function assetResponse(body, type, request) {
-  const etag = '"' + hashHex(body) + '"';
+  let etag = _assetEtags.get(type);
+  if (!etag) {
+    etag = '"' + hashHex(body) + '"';
+    _assetEtags.set(type, etag);
+  }
   if (request && request.headers.get('If-None-Match') === etag) {
     return new Response(null, { status: 304, headers: { ETag: etag } });
   }
@@ -4408,7 +4456,9 @@ function htmlResponse(body, status = 200) {
     'Content-Security-Policy':
       "default-src 'self' blob:; script-src 'self'; " +
       "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
-      "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    'Cross-Origin-Opener-Policy': 'same-origin',
+    'Cross-Origin-Resource-Policy': 'same-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
@@ -6311,6 +6361,7 @@ function logout(msg, notifyServer){
   wbWin = null; qoderWin = null;
   stopWbQr(); stopQoderQr();
   document.querySelectorAll('.nv-mask').forEach(function(m){ m.hidden = true; });
+  if(uiModalCleanup){ try{ uiModalCleanup(); }catch(e){} }
   const ctx = document.getElementById('ctxMenu');
   if(ctx) ctx.hidden = true;
   document.querySelectorAll('.tab').forEach(function(t){
@@ -6891,6 +6942,7 @@ function toast(msg){
   el._t = setTimeout(function(){ el.classList.remove('show'); }, 2600);
 }
 
+let statsSeq = 0;
 function loadStats(days, force){
   if(days) statDays = days;
   const box = $('#statBody');
@@ -6901,10 +6953,17 @@ function loadStats(days, force){
     renderStats(state.data.stats);
     return Promise.resolve();
   }
+  const seq = ++statsSeq;
   box.innerHTML = '<div class="empty">统计中…</div>';
   return api('/api/stats?days=' + statDays)
-    .then(function(d){ statsKey = key; statsAt = Date.now(); renderStats(d); })
-    .catch(function(e){ box.innerHTML = '<div class="empty">' + esc(e.message || e) + '</div>'; });
+    .then(function(d){
+      if(seq !== statsSeq) return; // 快速切换 7/30/90 天时丢弃过期响应
+      statsKey = key; statsAt = Date.now(); renderStats(d);
+    })
+    .catch(function(e){
+      if(seq !== statsSeq) return;
+      box.innerHTML = '<div class="empty">' + esc(e.message || e) + '</div>';
+    });
 }
 
 /* 堆叠柱状图：每天一根，按平台分段。纯 SVG，不引任何图表库。
@@ -7077,14 +7136,27 @@ function setStatSort(key){
 
 /* 图表下面的平台图例、排行表的列标题、展开按钮都是点出来的交互，渲染完要重新绑一次 */
 function bindStatsUI(){
+  function keyActivate(el, fn){
+    el.tabIndex = 0;
+    el.setAttribute('role', 'button');
+    el.onkeydown = function(e){
+      if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); fn(); }
+    };
+  }
   document.querySelectorAll('#statBody .legend span[data-platform]').forEach(function(el){
-    el.onclick = function(){ toggleStatPlatform(el.dataset.platform); };
+    const fn = function(){ toggleStatPlatform(el.dataset.platform); };
+    el.onclick = fn;
+    keyActivate(el, fn);
   });
   document.querySelectorAll('#statBody [data-metric]').forEach(function(el){
-    el.onclick = function(){ setStatMetric(el.dataset.metric); };
+    const fn = function(){ setStatMetric(el.dataset.metric); };
+    el.onclick = fn;
+    keyActivate(el, fn);
   });
   document.querySelectorAll('#statBody th.sortable[data-sort]').forEach(function(el){
-    el.onclick = function(){ setStatSort(el.dataset.sort); };
+    const fn = function(){ setStatSort(el.dataset.sort); };
+    el.onclick = fn;
+    keyActivate(el, fn);
   });
   const more = document.getElementById('rankMoreBtn');
   if(more) more.onclick = function(){ statRankExpanded = !statRankExpanded; renderStats(state.data.stats); };
@@ -7099,16 +7171,15 @@ function renderStats(d){
   const accs = d.accounts || [];
   if(!rows.length){ box.innerHTML = '<div class="empty">还没有统计数据</div>'; return; }
 
-  $('#cntStats').textContent = fmtNum(s.today);
-
   // 按平台筛选（点图例切换）重算图表用的每日行、饼图用的平台列表/总量、排行用的账号列表
   const shownKeys = ['trae','wb','qoder','doubao'].filter(function(k){ return !statHidden[k]; });
   const filteredRows = rows.map(function(r){
-    const r2 = { d: r.d, total: 0, failTotal: 0 };
+    const r2 = { d: r.d, total: 0, failTotal: 0, okTotal: 0 };
     shownKeys.forEach(function(k){
-      r2[k] = r[k]; r2[k + '_fail'] = r[k + '_fail'];
+      r2[k] = r[k]; r2[k + '_fail'] = r[k + '_fail']; r2[k + '_ok'] = r[k + '_ok'];
       r2.total += Number(r[k]) || 0;
       r2.failTotal += Number(r[k + '_fail']) || 0;
+      r2.okTotal += Number(r[k + '_ok']) || 0;
     });
     r2.total = round1(r2.total);
     return r2;
@@ -7116,20 +7187,30 @@ function renderStats(d){
   const filteredPs = ps.filter(function(p){ return !statHidden[p.key]; });
   const filteredTotal = round2(filteredPs.reduce(function(sum, p){ return sum + (p.points || 0); }, 0));
   const filteredAccs = accs.filter(function(a){ return !statHidden[a.platform]; });
+  const fAll = round1(filteredRows.reduce(function(n, r){ return n + r.total; }, 0));
+  const fActiveDays = filteredRows.filter(function(r){ return r.okTotal > 0; }).length;
+  const fBest = filteredRows.reduce(function(b, r){ return r.total > b.total ? r : b; }, { total: 0, d: '' });
+  const fOk = filteredRows.reduce(function(n, r){ return n + r.okTotal; }, 0);
+  const fFail = filteredRows.reduce(function(n, r){ return n + r.failTotal; }, 0);
+  const fSuccessRate = fOk + fFail ? round1(fOk / (fOk + fFail) * 100) : null;
+  const fFailRate = fOk + fFail ? round1(fFail / (fOk + fFail) * 100) : null;
+  const fToday = filteredRows.length ? filteredRows[filteredRows.length - 1].total : 0;
+  const filteredName = shownKeys.length < 4 ? '已筛选平台' : '全部平台';
+  $('#cntStats').textContent = fmtNum(fToday);
 
   const kpi = function(k, v, sub, cls){
     return '<div class="kpi"><div class="k">' + k + '</div><div class="v' + (cls ? ' ' + cls : '') + '">' + v + '</div>'
       + (sub ? '<div class="s">' + sub + '</div>' : '') + '</div>';
   };
-  const avg = s.activeDays ? round1(s.all / s.activeDays) : 0;
+  const avg = fActiveDays ? round1(fAll / fActiveDays) : 0;
   let html = '<div class="kpis">'
-    + kpi('今日', fmtNum(s.today), d.range.to)
-    + kpi('区间合计', fmtNum(s.all), d.range.days + ' 天')
-    + kpi('日均', fmtNum(avg), s.activeDays + ' 个活跃日')
-    + kpi('最佳单日', fmtNum(s.bestDayPoints), s.bestDay || '—')
-    + kpi('连续签到', (s.streak || 0) + ' 天', '至少一个账号成功')
-    + kpi('成功率', s.successRate == null ? '—' : s.successRate + '%', '成功 / 失败')
-    + kpi('失败率', s.failRate == null ? '—' : s.failRate + '%', (s.failTotal || 0) + ' 次失败', s.failRate ? 'bad' : '')
+    + kpi('今日', fmtNum(fToday), d.range.to + ' · ' + filteredName)
+    + kpi('区间合计', fmtNum(fAll), d.range.days + ' 天 · ' + filteredName)
+    + kpi('日均', fmtNum(avg), fActiveDays + ' 个活跃日')
+    + kpi('最佳单日', fmtNum(fBest.total), fBest.d || '—')
+    + kpi('连续签到', (s.streak || 0) + ' 天', '全部平台 · 至少一个账号成功')
+    + kpi('成功率', fSuccessRate == null ? '—' : fSuccessRate + '%', '成功 / 失败 · ' + filteredName)
+    + kpi('失败率', fFailRate == null ? '—' : fFailRate + '%', fFail + ' 次失败', fFailRate ? 'bad' : '')
     + '</div>';
 
   html += '<div class="row" style="margin:12px 0 2px">'
@@ -7414,10 +7495,15 @@ function startTraeQr(){
   const old = btn.textContent;
   btn.disabled = true; btn.textContent = '准备中…';
   $('#traeQrErr').textContent = '';
+  // 先同步开空窗口，避免接口返回后再 window.open 被浏览器拦截。
+  const w = window.open('about:blank', 'trae-login', 'width=520,height=820');
   return api('/trae/api/login/start', { method:'POST', body: '{}' })
     .then(function(d){
-      const w = window.open(d.authUrl, 'trae-login', 'width=520,height=820');
-      if(!w){
+      let opened = false;
+      if(w && !w.closed){
+        try { w.location.href = d.authUrl; opened = true; } catch(e){ opened = false; }
+      }
+      if(!opened){
         $('#traeQrStatus').innerHTML = '新窗口被拦截了：<a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener">点这里打开登录页</a>';
       }else{
         $('#traeQrStatus').textContent = '已打开登录页：扫码登录，页面跳到一个打不开的 127.0.0.1 地址后，复制地址栏的整段链接粘到下面。';
@@ -7431,7 +7517,10 @@ function startTraeQr(){
         }, 1200);
       }
     })
-    .catch(function(e){ $('#traeQrStatus').textContent = String(e.message || e); })
+    .catch(function(e){
+      if(w && !w.closed){ try { w.close(); } catch(err){} }
+      $('#traeQrStatus').textContent = String(e.message || e);
+    })
     .then(function(){ btn.disabled = false; btn.textContent = old; });
 }
 
@@ -7643,7 +7732,9 @@ $('#loginbtn').onclick = function(){ login($('#pwd').value); };
 $('#pwd').onkeydown = function(e){ if(e.key === 'Enter') login($('#pwd').value); };
 $('#logout').onclick = function(){ uiConfirm('退出登录？', function(){ logout(''); }); };
 /* ---------------- 通用弹窗：确认 / 长文本输入 ---------------- */
+let uiModalCleanup = null;
 function uiModal(opts){
+  if(uiModalCleanup){ try{ uiModalCleanup(); }catch(e){} }
   opts = opts || {};
   const mask = $('#uiModal');
   if(!mask) return;
@@ -7665,9 +7756,13 @@ function uiModal(opts){
     okBtn.removeEventListener('click', onOk);
     cancelBtn.removeEventListener('click', onCancel);
     closeBtn.removeEventListener('click', onCancel);
+    mask.removeEventListener('click', onMask);
     document.removeEventListener('keydown', onKey);
+    if(uiModalCleanup === cleanup) uiModalCleanup = null;
   }
+  uiModalCleanup = cleanup;
   function close(){ mask.hidden = true; cleanup(); }
+  function onMask(e){ if(e.target === mask) onCancel(); }
   function onOk(){
     const v = inp.value.trim();
     if(withInput && !v){ $('#uiModalMsg').textContent = '不能为空'; return; }
@@ -7679,6 +7774,7 @@ function uiModal(opts){
   okBtn.addEventListener('click', onOk);
   cancelBtn.addEventListener('click', onCancel);
   closeBtn.addEventListener('click', onCancel);
+  mask.addEventListener('click', onMask);
   document.addEventListener('keydown', onKey);
   setTimeout(function(){ (withInput ? inp : okBtn).focus(); }, 30);
 }
@@ -8630,6 +8726,19 @@ const PAGE_HTML = `<!DOCTYPE html>
 
 const SELF_ORIGIN_KEY = '__self_origin__';
 
+/** 登录成功后学习自身 origin，供 Cron 自请求使用；WORKER_URL 优先，且只写一次。 */
+function rememberSelfOrigin(env, ctx, origin) {
+  if (!env.KV || String(env.WORKER_URL || '').trim()) return;
+  ctx.waitUntil((async () => {
+    try {
+      const cur = await env.KV.get(SELF_ORIGIN_KEY);
+      if (cur !== origin) await env.KV.put(SELF_ORIGIN_KEY, origin);
+    } catch {
+      /* 记不上不影响本次请求 */
+    }
+  })());
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -8726,10 +8835,12 @@ export default {
             return json({ error: pwd ? '登录密码不正确' : '请输入登录密码' }, 401);
           }
           await clearLoginRate(env, ip);
+          rememberSelfOrigin(env, ctx, url.origin);
           return json({ ok: true, via: a.via });
         }
         await clearLoginRate(env, ip);
         const s = await signSession(env);
+        rememberSelfOrigin(env, ctx, url.origin);
         return json({ ok: true, exp: s.exp }, 200, {
           'Set-Cookie': sessionCookie(s.token, { secure: url.protocol === 'https:' }),
         });
@@ -8738,6 +8849,7 @@ export default {
       // 页面加载时用 Cookie 判断是否还登录着；不记录失败次数，避免刷新把用户锁死
       if (path === '/api/session' && method === 'GET') {
         const a = await checkAdmin(request, env);
+        if (a.ok) rememberSelfOrigin(env, ctx, url.origin);
         return a.ok ? json({ ok: true, via: a.via }) : json({ ok: false }, 401);
       }
 
@@ -8939,7 +9051,7 @@ export default {
               mod.fetch(repath(fwd, subPath), envFn(env), ctx)
             );
             if (locked.busy) {
-              return json({ id, state: 'skipped', msg: '另一个任务正在处理该账号，请稍后重试' });
+              return json({ id, state: 'busy', msg: '另一个任务正在处理该账号，请稍后重试' });
             }
             return locked.value;
           }
@@ -8979,6 +9091,8 @@ export const __test = {
   jwtExp,
   safeEqual,
   isPublicHttpsUrl,
+  isEmailAddress,
+  clipNotifyText,
   tally,
   summarizeResult,
   buildStats,

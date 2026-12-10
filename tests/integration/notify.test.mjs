@@ -105,3 +105,16 @@ test('/api/notify 拒绝内网 Bark 服务器', async (t) => {
   });
   assert.equal(res.status, 400);
 });
+
+test('/api/notify 拒绝非法发件/收件地址', async (t) => {
+  const h = await createHarness({ outbound: notifyOutbound });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  assert.equal((await saveConfig(h, cookie, FULL)).status, 200);
+
+  let res = await saveConfig(h, cookie, { email: { from: 'not-an-email' } });
+  assert.equal(res.status, 400);
+
+  res = await saveConfig(h, cookie, { email: { to: 'a@b.com, c@d.com' } });
+  assert.equal(res.status, 400);
+});
