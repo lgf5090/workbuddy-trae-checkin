@@ -481,6 +481,22 @@ function makePlatformKit(spec) {
     return openRecord(env, raw, acctKey(id));
   }
 
+  /** 只返回未停用的账号；老 metadata 没有 enabled 字段时退回解密确认 */
+  async function listEnabledAccounts(env) {
+    const list = await listAccounts(env);
+    const out = [];
+    for (const m of list) {
+      const fresh = m.metadata && typeof m.metadata === 'object' && m.metadata.v === META_VER;
+      if (fresh) {
+        if (m.metadata.enabled !== false) out.push(m);
+        continue;
+      }
+      const a = await getAccount(env, m.id).catch(() => null);
+      if (a && a.enabled !== false) out.push(m);
+    }
+    return out;
+  }
+
   /**
    * 账号级锁：所有“读整条记录 → 修改 → 写回”的入口都应在锁内重读，
    * 避免后写者用旧快照覆盖刚轮换的 refreshToken。
@@ -496,6 +512,9 @@ function makePlatformKit(spec) {
   async function runSigninLocked(env, acct, opts = {}) {
     const locked = await withAccountLock(env, acct.id, async (fresh) => {
       if (!fresh) return { id: acct.id, label: acct.label, state: 'error', msg: '账号不存在或已删除' };
+      if (fresh.enabled === false) {
+        return { id: fresh.id, label: fresh.label, state: 'disabled', msg: '账号已停用，本次签到已跳过' };
+      }
       const r = await signin(env, fresh, opts);
       // 失败计数也在锁内合并：锁外「读最新→写回」会与并发签到互相覆盖。
       // signin 已经把最新记录写回 KV，这里只补 failStreak，且只在变化时写。
@@ -547,6 +566,7 @@ function makePlatformKit(spec) {
       lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
       lastOkDate: a.lastOkDate ?? null,
       totalSigned: a.totalSigned ?? 0,
+      enabled: a.enabled !== false,
       cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
       failStreak: Number(a.failStreak) || 0,
       today,
@@ -780,7 +800,7 @@ function makePlatformKit(spec) {
 
   /** 批量签到：按分片自请求（独立配额），自请求不通时只本地兜底一个分片 */
   async function handleRun(request, env, force) {
-    const list = await listAccounts(env);
+    const list = await listEnabledAccounts(env);
     const origin = new URL(request.url).origin;
     const deadline = Date.now() + runBudgetMs(env);
     const chunks = [];
@@ -925,6 +945,7 @@ function makePlatformKit(spec) {
       // today / signedToday / ranToday 跨天会过期，按当前时间重新判定
       const item = {
         ...a,
+        enabled: a.enabled !== false,
         today,
         signedToday: a.lastOkDate === today,
         ranToday: !!a.lastRun && String(a.lastRun).slice(0, 10) === today,
@@ -974,12 +995,57 @@ function makePlatformKit(spec) {
     return json({ ok: true, id, label });
   }
 
+  /**
+   * 启停账号：
+   *   { id, enabled }     只改一个账号
+   *   { all: true, enabled } 改这个平台的全部账号
+   * 停用只影响后续批量/Cron 签到；手动单账号签到也会被跳过。
+   */
+  async function handleEnable(request, env) {
+    const body = await readBody(request);
+    if (typeof body.enabled !== 'boolean') return json({ error: '缺少 enabled（true/false）' }, 400);
+    const enabled = body.enabled;
+
+    if (body.all === true) {
+      const list = await listAccounts(env);
+      let updated = 0;
+      let unchanged = 0;
+      let busy = 0;
+      for (const m of list) {
+        const r = await withAccountLock(env, m.id, async (acct) => {
+          if (!acct) return 'gone';
+          if ((acct.enabled !== false) === enabled) return 'unchanged';
+          acct.enabled = enabled;
+          await putAccount(env, acct);
+          return 'updated';
+        });
+        if (r.busy) busy++;
+        else if (r.value === 'updated') updated++;
+        else unchanged++;
+      }
+      return json({ ok: true, all: true, enabled, total: list.length, updated, unchanged, busy });
+    }
+
+    const id = String(body.id ?? '').trim();
+    if (!id) return json({ error: '缺少 id' }, 400);
+    const locked = await withAccountLock(env, id, async (acct) => {
+      if (!acct) return null;
+      acct.enabled = enabled;
+      await putAccount(env, acct);
+      return acct;
+    });
+    if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
+    if (!locked.value) return json({ error: '账号不存在' }, 404);
+    return json({ ok: true, id, enabled });
+  }
+
   /** 原生 Cron Trigger 没有 request、拿不到自己的域名，域名由外壳缓存在 env.SELF_ORIGIN */
   return {
     acctKey,
     sealRecord,
     openRecord,
     listAccounts,
+    listEnabledAccounts,
     getAccount,
     putAccount,
     publicAccount,
@@ -995,6 +1061,7 @@ function makePlatformKit(spec) {
     handleList,
     handleRemove,
     handleRename,
+    handleEnable,
   };
 }
 
@@ -1484,6 +1551,7 @@ const putAccount = kit.putAccount;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
+const handleEnable = kit.handleEnable;
 const handleRun = kit.handleRun;
 const handleRunOne = kit.handleRunOne;
 const handleRunBatch = kit.handleRunBatch;
@@ -2375,6 +2443,7 @@ const __mod = {
       'GET /api/list': handleList,
       'POST /api/accounts/remove': handleRemove,
       'POST /api/rename': handleRename,
+      'POST /api/enable': handleEnable,
       'GET /api/info': handleInfo,
       'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
       'POST /api/run-one': handleRunOne,
@@ -2460,6 +2529,7 @@ const putAccount = kit.putAccount;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
+const handleEnable = kit.handleEnable;
 const handleRun = kit.handleRun;
 const handleRunOne = kit.handleRunOne;
 const handleRunBatch = kit.handleRunBatch;
@@ -3031,6 +3101,7 @@ const __mod = {
       'GET /api/login/poll': handleLoginPoll,
       'POST /api/remove': handleRemove,
       'POST /api/rename': handleRename,
+      'POST /api/enable': handleEnable,
       'GET /api/info': handleInfo,
       'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
       'POST /api/run-one': handleRunOne,
@@ -3162,6 +3233,7 @@ const putAccount = kit.putAccount;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
+const handleEnable = kit.handleEnable;
 const handleRun = kit.handleRun;
 const handleRunOne = kit.handleRunOne;
 const handleRunBatch = kit.handleRunBatch;
@@ -4114,6 +4186,7 @@ const __mod = {
       'GET /api/login/poll': handleLoginPoll,
       'POST /api/remove': handleRemove,
       'POST /api/rename': handleRename,
+      'POST /api/enable': handleEnable,
       'POST /api/machine': handleMachineSave,
       'POST /api/machine/clear': handleMachineClear,
       'GET /api/inspect': handleInspect,
@@ -4180,6 +4253,7 @@ const publicAccount = kit.publicAccount;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
+const handleEnable = kit.handleEnable;
 const handleRun = kit.handleRun;
 const handleRunOne = kit.handleRunOne;
 const handleRunBatch = kit.handleRunBatch;
@@ -4818,6 +4892,7 @@ const __mod = {
       'POST /api/mode': handleMode,
       'POST /api/remove': handleRemove,
       'POST /api/rename': handleRename,
+      'POST /api/enable': handleEnable,
       'GET /api/inspect': handleInspect,
       'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
       'POST /api/run-one': handleRunOne,
@@ -5474,14 +5549,157 @@ async function migrateMasterKey(env, { dryRun = true } = {}) {
   return out;
 }
 
-async function runAll(env, origin, force, keys = null) {
-  const out = {};
-  const all = [
+function platformModules(env) {
+  return [
     ['trae', Trae, traeEnv(env)],
     ['wb', WorkBuddy, wbEnv(env)],
     ['qoder', Qoder, qoderEnv(env)],
     ['doubao', Doubao, doubaoEnv(env)],
   ];
+}
+
+/** 全局启停：依次调用四个平台的 /api/enable（内部 ADMIN_TOKEN 鉴权） */
+async function setAllAccountsEnabled(env, ctx, enabled) {
+  const out = {};
+  for (const [key, mod, e] of platformModules(env)) {
+    try {
+      const req = new Request('https://internal/api/enable', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Token': String(env.ADMIN_TOKEN || ''),
+        },
+        body: JSON.stringify({ all: true, enabled }),
+      });
+      const res = await mod.fetch(req, e, ctx);
+      out[key] = await res.json();
+    } catch (err) {
+      out[key] = { error: friendlyError(err) };
+    }
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* 账号备份导出 / 导入                                                  */
+/*                                                                     */
+/* 导出包含完整账号凭据，因此用操作者输入的备份口令加密：PBKDF2-SHA256   */
+/* 派生密钥 + AES-GCM；导入到任何部署只要口令正确即可，不依赖 MASTER_KEY。*/
+/* ------------------------------------------------------------------ */
+
+const BACKUP_FORMAT = 'signin-backup-v1';
+const BACKUP_KDF_ITERATIONS = 60000;
+
+function backupPassphraseOk(pass) {
+  return typeof pass === 'string' && pass.length >= 8 && pass.length <= 128;
+}
+
+async function backupKey(passphrase, salt, iterations) {
+  const base = await crypto.subtle.importKey('raw', _enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function encryptBackup(payload, passphrase) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await backupKey(passphrase, salt, BACKUP_KDF_ITERATIONS);
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: _enc.encode(BACKUP_FORMAT) },
+    key,
+    _enc.encode(JSON.stringify(payload))
+  );
+  return {
+    format: BACKUP_FORMAT,
+    kdf: { iterations: BACKUP_KDF_ITERATIONS, salt: b64encode(salt) },
+    iv: b64encode(iv),
+    data: b64encode(ct),
+  };
+}
+
+async function decryptBackup(envelope, passphrase) {
+  if (!envelope || envelope.format !== BACKUP_FORMAT) throw new Error('备份格式不正确');
+  const iterations = Number(envelope.kdf && envelope.kdf.iterations);
+  if (!Number.isFinite(iterations) || iterations < 10000 || iterations > 1000000) {
+    throw new Error('备份 KDF 参数不正确');
+  }
+  const key = await backupKey(passphrase, b64decode(envelope.kdf.salt), iterations);
+  const pt = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: b64decode(envelope.iv), additionalData: _enc.encode(BACKUP_FORMAT) },
+    key,
+    b64decode(envelope.data)
+  );
+  const payload = JSON.parse(_dec.decode(pt));
+  if (!payload || typeof payload !== 'object' || !payload.accounts || typeof payload.accounts !== 'object') {
+    throw new Error('备份内容不正确');
+  }
+  return payload;
+}
+
+/** 导出四个平台的全部账号（用当前/历史 MASTER_KEY 解密，坏记录跳过） */
+async function exportAllAccounts(env) {
+  const keys = masterKeyCandidates(env);
+  const accounts = {};
+  for (const [platform, prefix, info] of REKEY_PLATFORMS) {
+    const kv = kvFor(env, prefix);
+    const rows = [];
+    let cursor;
+    do {
+      const page = await kv.list({ prefix: 'acct:', cursor });
+      for (const k of page.keys) {
+        const id = String(k.name || '').slice('acct:'.length);
+        if (!id) continue;
+        const raw = await kv.get('acct:' + id).catch(() => null);
+        if (!raw) continue;
+        try {
+          const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
+          rows.push({ ...opened.obj, id });
+        } catch {
+          /* 解不开的坏记录不导出，避免整包失败 */
+        }
+      }
+      cursor = page.list_complete ? null : page.cursor;
+    } while (cursor);
+    accounts[platform] = rows;
+  }
+  return accounts;
+}
+
+/** 导入账号：按 id 覆盖写入当前 MASTER_KEY，并清掉删除 tombstone；metadata 由列表渐进重建 */
+async function importAllAccounts(env, accounts) {
+  if (!env.KV) throw new Error('未绑定 KV');
+  if (!String(env.MASTER_KEY || '').trim()) throw new Error('缺少 MASTER_KEY');
+  const out = {};
+  for (const [platform, prefix, info] of REKEY_PLATFORMS) {
+    const rows = Array.isArray(accounts && accounts[platform]) ? accounts[platform] : [];
+    const st = { imported: 0, skipped: 0, failed: 0 };
+    for (const raw of rows.slice(0, 2000)) {
+      if (!raw || typeof raw !== 'object') { st.failed++; continue; }
+      const id = String(raw.id || '').trim().slice(0, 80);
+      if (!id) { st.failed++; continue; }
+      const obj = { ...raw, id, enabled: raw.enabled !== false };
+      try {
+        const sealed = await _sealRecord(env.MASTER_KEY, info, obj, 'acct:' + id);
+        await env.KV.put(prefix + 'acct:' + id, sealed);
+        await env.KV.delete(prefix + 'deleted:' + id).catch(() => null);
+        st.imported++;
+      } catch {
+        st.failed++;
+      }
+    }
+    out[platform] = st;
+  }
+  return out;
+}
+
+async function runAll(env, origin, force, keys = null) {
+  const out = {};
+  const all = platformModules(env);
   const picked = keys ? all.filter(([k]) => keys.includes(k)) : all;
   const deadline = Date.now() + runBudgetMs(env);
   // 四平台并行（并发 2）：串行时最坏总时长会超过 Cron 的 15 分钟墙钟。
@@ -6908,6 +7126,19 @@ const PAGE_CSS = `
                   max-width:210px;border:1px solid var(--pri);border-radius:9px;background:var(--surface);
                   color:var(--txt);box-shadow:0 0 0 3px var(--ring);outline:none}
   .list .thint{color:var(--dim);font-size:11.5px;margin:9px 2px 0;opacity:.85}
+  .list-tools{display:flex;gap:8px;align-items:center;margin:0 0 8px}
+  .list-tools input{flex:1;min-width:0;padding:7px 10px;font-size:12.5px}
+  .list-count{color:var(--dim);font-size:12px;white-space:nowrap}
+  .pager{display:flex;gap:6px;align-items:center;justify-content:flex-end;margin-top:9px;font-size:12px;color:var(--dim)}
+  .pager button{padding:3px 8px;font-size:12px}
+  tr.off td{opacity:.55}
+  .sw{position:relative;display:inline-block;width:34px;height:18px;vertical-align:middle}
+  .sw input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
+  .sw i{position:absolute;inset:0;background:var(--line-2);border-radius:999px;transition:.15s;pointer-events:none}
+  .sw i::after{content:'';position:absolute;width:14px;height:14px;left:2px;top:2px;background:var(--surface);border-radius:50%;transition:.15s}
+  .sw input:checked + i{background:var(--ok)}
+  .sw input:checked + i::after{transform:translateX(16px)}
+  .sw input:focus-visible + i{outline:2px solid var(--ok);outline-offset:2px}
   .list .num{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:13px}
   .list .time{font-family:var(--mono);font-size:11.5px;color:var(--dim);white-space:nowrap}
   /* 「无接口」这类占位说明：比裸破折号更能说明为什么没有数字 */
@@ -7178,6 +7409,10 @@ const PAGE_JS = [
 `
 const $ = function(s){ return document.querySelector(s); };
 const state = { tok:'', tab:'trae', data:{ trae:null, wb:null, qoder:null, doubao:null, stats:null } };
+/* 搜索 / 分页状态：按平台保存，切换标签不丢 */
+const listSearch = { trae:'', wb:'', qoder:'', doubao:'' };
+const listPage = { trae:1, wb:1, qoder:1, doubao:1 };
+const LIST_PAGE_SIZE = 20;
 /* 刚签成功的账号：KV 列表是最终一致，紧接着刷新可能还是旧数据，
    这里先记住 10 分钟，列表回来时把「已签」补上，避免按钮又变回可点。 */
 const recentSign = new Map();
@@ -7280,10 +7515,13 @@ function msgDoubao(a){
 function opsHtmlDoubao(a){
   const id = esc(a.id);
   const signed = !!a.signedToday;
+  const off = a.enabled === false;
   return '<button class="go" data-one="doubao|' + id + '|0"'
-    + (signed ? ' disabled title="今日已完成，点「重签」可强制再查一次"' : '')
+    + (signed || off ? ' disabled title="' + (off ? '账号已停用，请先启用' : '今日已完成，点「重签」可强制再查一次') + '"' : '')
     + '>' + ICON_CHECK + (a.autoClaim ? '签到' : '查询') + '</button>'
-    + (a.autoClaim ? '<button class="re" data-one="doubao|' + id + '|1" title="忽略今日已签重新查询；今天已尝试领取则不会重复提交">' + ICON_REFRESH + '重签</button>' : '')
+    + (a.autoClaim ? '<button class="re" data-one="doubao|' + id + '|1"'
+      + (off ? ' disabled title="账号已停用，请先启用"' : ' title="忽略今日已签重新查询；今天已尝试领取则不会重复提交"')
+      + '>' + ICON_REFRESH + '重签</button>' : '')
     + '<button data-cookie="' + id + '" title="更新 Cookie">' + ICON_COOKIE + 'Cookie</button>'
     + '<button data-mode="' + id + '" data-on="' + (a.autoClaim ? '1' : '0') + '" title="切换自动领取">'
       + ICON_TOGGLE + (a.autoClaim ? '自动：开' : '自动：关') + '</button>'
@@ -7390,6 +7628,9 @@ function logout(msg, notifyServer){
   recentSign.clear();
   traeBackfilled.clear();
   for(const k in loadSeq) loadSeq[k] = 0;
+  for(const k in listSearch) listSearch[k] = '';
+  for(const k in listPage) listPage[k] = 1;
+  document.querySelectorAll('[data-search]').forEach(function(i){ i.value = ''; });
   $('#pwd').value = '';
   $('#list-trae').innerHTML = '<div class="empty">加载中…</div>';
   $('#list-wb').innerHTML = '<div class="empty">加载中…</div>';
@@ -7424,6 +7665,7 @@ const ICON_BAL = '<svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="
 function opsHtml(p, a){
   const id = esc(a.id);
   const signed = !!a.signedToday;
+  const off = a.enabled === false;
   const machine = p === 'qoder'
     ? '<button data-machine="' + id + '"' + (a.machine && a.machine.configured && !a.machine.own ? ' class="shared"' : '')
       + ' title="' + (a.machine && a.machine.own
@@ -7440,9 +7682,10 @@ function opsHtml(p, a){
       ? '刷新今日领取状态（Qoder 没有余额接口）'
       : '查询平台最新余额（只读，不会签到）';
   return '<button class="go" data-one="' + p + '|' + id + '|0"'
-    + (signed ? ' disabled title="今日已签，点「重签」可强制再提交一次"' : ' title="只签这个账号，已签会跳过"')
+    + (signed || off ? ' disabled title="' + (off ? '账号已停用，请先启用' : '今日已签，点「重签」可强制再提交一次') + '"' : ' title="只签这个账号，已签会跳过"')
     + '>' + ICON_CHECK + '签到</button>'
-    + '<button class="re" data-one="' + p + '|' + id + '|1" title="忽略今日已签，重新提交一次">' + ICON_REFRESH + '重签</button>'
+    + '<button class="re" data-one="' + p + '|' + id + '|1"'
+    + (off ? ' disabled title="账号已停用，请先启用"' : ' title="忽略今日已签，重新提交一次"') + '>' + ICON_REFRESH + '重签</button>'
     + machine
     + '<button data-bal="' + p + '|' + id + '" title="' + balTitle + '">' + ICON_BAL + balText + '</button>'
     + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
@@ -7451,7 +7694,7 @@ function opsHtml(p, a){
 
 /* 统计分母：永远不会签到的账号（如豆包工作号 inactive）不计入 */
 function countableAccounts(list){
-  return (list || []).filter(function(a){ return a && a.lastState !== 'inactive'; });
+  return (list || []).filter(function(a){ return a && a.lastState !== 'inactive' && a.enabled !== false; });
 }
 function signedCount(list){
   const c = countableAccounts(list);
@@ -7474,18 +7717,68 @@ function brokenBanner(p, d){
     + (items ? '<div class="broken-list">' + items + '</div>' : '') + '</div>';
 }
 
+/* 搜索 / 分页 / 启停单元格：四个平台共用同一套渲染辅助 */
+function filterAccounts(p, list){
+  const q = String(listSearch[p] || '').trim().toLowerCase();
+  if(!q) return list;
+  return list.filter(function(a){
+    return [a.label, a.id, a.lastState, a.lastMsg, a.region, a.kind]
+      .filter(function(v){ return v != null; })
+      .join(' ').toLowerCase().indexOf(q) >= 0;
+  });
+}
+function pageAccounts(p, list){
+  const pages = Math.max(1, Math.ceil(list.length / LIST_PAGE_SIZE));
+  const page = Math.min(Math.max(1, Number(listPage[p]) || 1), pages);
+  listPage[p] = page;
+  return {
+    rows: list.slice((page - 1) * LIST_PAGE_SIZE, page * LIST_PAGE_SIZE),
+    page: page,
+    pages: pages,
+    total: list.length,
+  };
+}
+function pagerHtml(p, pg){
+  if(pg.pages <= 1) return '';
+  return '<div class="pager">'
+    + '<button type="button" data-page="' + p + '|' + (pg.page - 1) + '"' + (pg.page <= 1 ? ' disabled' : '') + '>上一页</button>'
+    + '<span>第 ' + pg.page + ' / ' + pg.pages + ' 页 · 共 ' + pg.total + ' 个</span>'
+    + '<button type="button" data-page="' + p + '|' + (pg.page + 1) + '"' + (pg.page >= pg.pages ? ' disabled' : '') + '>下一页</button>'
+    + '</div>';
+}
+function enableCell(p, a){
+  const on = a.enabled !== false;
+  return '<td class="swcell" data-label="启用"><label class="sw" title="'
+    + (on ? '点击停用：下次签到跳过这个账号' : '点击启用') + '">'
+    + '<input type="checkbox" data-toggle="' + p + '|' + esc(a.id) + '"' + (on ? ' checked' : '')
+    + ' aria-label="' + (on ? '停用' : '启用') + '账号"><i></i></label></td>';
+}
+function refreshListCount(p, filtered, total){
+  const el = document.getElementById('cntFilter-' + p);
+  if(el) el.textContent = filtered === total ? ('共 ' + total + ' 个') : ('筛选 ' + filtered + ' / ' + total);
+}
+
 function renderTrae(d){
   const box = $('#list-trae'), now = Date.now();
   state.data.trae = d;
   $('#lastRun-trae').textContent = lastRunOf(d.accounts);
   $('#cntTrae').textContent = signedCount(d.accounts);
+  const filtered = filterAccounts('trae', d.accounts);
+  refreshListCount('trae', filtered.length, d.accounts.length);
   if(!d.accounts.length){
     box.innerHTML = brokenBanner('trae', d) + '<div class="empty">还没有账号，右侧扫码添加</div>';
     bindDel();
     return;
   }
+  if(!filtered.length){
+    box.innerHTML = '<div class="empty">没有匹配的账号</div>';
+    bindDel();
+    return;
+  }
+  const pg = pageAccounts('trae', filtered);
   const cols = [
     { key:'label', label:'备注' },
+    { key:'enabled', label:'启用' },
     { key:'state', label:'状态' },
     { key:'gain', label:'本次' },
     { key:'totalCredit', label:'累计' },
@@ -7496,7 +7789,7 @@ function renderTrae(d){
     + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
-    + d.accounts.map(function(a){
+    + pg.rows.map(function(a){
         const m = msgTrae(a);
         const gain = a.signedToday && a.lastState==='checked'
           ? (a.lastCredit != null && a.creditVerified
@@ -7508,8 +7801,9 @@ function renderTrae(d){
           : a.plan === 'free'
             ? '<span class="rgn" title="按最近一次签到实际到账推断（100/150 积分）">免费</span>'
             : '';
-        return '<tr data-id="' + esc(a.id) + '">'
+        return '<tr data-id="' + esc(a.id) + '"' + (a.enabled === false ? ' class="off"' : '') + '>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('trae', a.id, a.label, planTag) + '</td>'
+          + enableCell('trae', a)
           + '<td class="st" data-label="状态">' + tagTrae(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
@@ -7519,9 +7813,10 @@ function renderTrae(d){
           + '<td data-label="操作" class="ops">' + opsHtml('trae', a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
+    + pagerHtml('trae', pg)
     + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
   bindDel();
-  bindSort(box, d.accounts, 'trae');
+  bindSort(box, pg.rows, 'trae');
 }
 
 function renderWb(d){
@@ -7529,13 +7824,22 @@ function renderWb(d){
   state.data.wb = d;
   $('#lastRun-wb').textContent = lastRunOf(d.accounts);
   $('#cntWb').textContent = signedCount(d.accounts);
+  const filtered = filterAccounts('wb', d.accounts);
+  refreshListCount('wb', filtered.length, d.accounts.length);
   if(!d.accounts.length){
     box.innerHTML = brokenBanner('wb', d) + '<div class="empty">还没有账号，右侧扫码添加</div>';
     bindDel();
     return;
   }
+  if(!filtered.length){
+    box.innerHTML = '<div class="empty">没有匹配的账号</div>';
+    bindDel();
+    return;
+  }
+  const pg = pageAccounts('wb', filtered);
   const cols = [
     { key:'label', label:'备注' },
+    { key:'enabled', label:'启用' },
     { key:'state', label:'状态' },
     { key:'streak', label:'连签' },
     { key:'gain', label:'本次' },
@@ -7547,13 +7851,14 @@ function renderWb(d){
     + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
-    + d.accounts.map(function(a){
+    + pg.rows.map(function(a){
         const m = msgWb(a);
         const gain = (a.signedToday && a.lastState==='checked' && a.lastCredit!=null) ? '+' + esc(a.lastCredit) : '—';
-        return '<tr data-id="' + esc(a.id) + '">'
+        return '<tr data-id="' + esc(a.id) + '"' + (a.enabled === false ? ' class="off"' : '') + '>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('wb', a.id, a.label,
               '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 www.workbuddy.ai' : '国内版 copilot.tencent.com') + '">'
               + (a.region === 'intl' ? '国际版' : '国内版') + '</span>') + '</td>'
+          + enableCell('wb', a)
           + '<td class="st" data-label="状态">' + tagWb(a)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : esc(a.streak) + ' 天') + '</td>'
@@ -7565,9 +7870,10 @@ function renderWb(d){
           + '<td data-label="操作" class="ops">' + opsHtml('wb', a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
+    + pagerHtml('wb', pg)
     + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
   bindDel();
-  bindSort(box, d.accounts, 'wb');
+  bindSort(box, pg.rows, 'wb');
 }
 
 function renderQoder(d){
@@ -7575,11 +7881,19 @@ function renderQoder(d){
   state.data.qoder = d;
   $('#lastRun-qoder').textContent = lastRunOf(d.accounts);
   $('#cntQoder').textContent = signedCount(d.accounts);
+  const filtered = filterAccounts('qoder', d.accounts);
+  refreshListCount('qoder', filtered.length, d.accounts.length);
   if(!d.accounts.length){
     box.innerHTML = brokenBanner('qoder', d) + '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>';
     bindDel();
     return;
   }
+  if(!filtered.length){
+    box.innerHTML = '<div class="empty">没有匹配的账号</div>';
+    bindDel();
+    return;
+  }
+  const pg = pageAccounts('qoder', filtered);
   let warn = '';
   const noId = d.accounts.filter(function(a){ return a.region === 'intl' && a.machine && !a.machine.configured; });
   if(noId.length){
@@ -7590,6 +7904,7 @@ function renderQoder(d){
   }
   const cols = [
     { key:'label', label:'备注' },
+    { key:'enabled', label:'启用' },
     { key:'state', label:'状态' },
     { key:'gain', label:'本次' },
     { key:'totalCredit', label:'累计' },
@@ -7600,7 +7915,7 @@ function renderQoder(d){
     + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
-    + d.accounts.map(function(a){
+    + pg.rows.map(function(a){
         const m = msgQoder(a);
         const gain = (a.signedToday && a.lastState==='checked' && a.lastCredit!=null) ? '+' + esc(a.lastCredit) : '—';
         const rgn = '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 qoder.com' : '国内版 qoder.com.cn') + '">'
@@ -7611,8 +7926,9 @@ function renderQoder(d){
           : (mi.configured
             ? '<span class="mid shared" title="与本地区其他账号共用一份默认设备身份，国际版同一天只会有一个账号领到">身份：共用</span>'
             : '<span class="mid none" title="还没有设备身份，国际版只会下发营销活动">身份：缺失</span>');
-        return '<tr data-id="' + esc(a.id) + '">'
+        return '<tr data-id="' + esc(a.id) + '"' + (a.enabled === false ? ' class="off"' : '') + '>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('qoder', a.id, a.label, rgn + mid) + '</td>'
+          + enableCell('qoder', a)
           + '<td class="st" data-label="状态">' + tagQoder(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
@@ -7623,10 +7939,11 @@ function renderQoder(d){
           + '<td data-label="操作" class="ops">' + opsHtml('qoder', a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
+    + pagerHtml('qoder', pg)
     + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
   bindDel();
   bindMachine();
-  bindSort(box, d.accounts, 'qoder');
+  bindSort(box, pg.rows, 'qoder');
 }
 
 
@@ -7711,8 +8028,59 @@ function bindDel(){
     el.onclick = function(ev){ ev.stopPropagation(); startRename(el); };
   });
 
+  document.querySelectorAll('[data-toggle]').forEach(function(cb){
+    cb.onchange = function(){
+      const parts = cb.dataset.toggle.split('|');
+      toggleAccount(parts[0], parts[1], cb.checked, cb);
+    };
+  });
+
+  document.querySelectorAll('[data-page]').forEach(function(b){
+    b.onclick = function(){
+      const parts = b.dataset.page.split('|');
+      const p = parts[0];
+      listPage[p] = Number(parts[1]) || 1;
+      if(state.data[p]) renderPlatform(p, state.data[p]);
+    };
+  });
+
   bindInfo();
   bindBalance();
+}
+
+/* 单账号启停：失败时把开关拨回去 */
+function toggleAccount(p, id, enabled, cb){
+  api(API_URL.enable[p], { method:'POST', body: JSON.stringify({ id:id, enabled:enabled }) })
+    .then(function(){ return load(p); })
+    .catch(function(e){
+      if(cb) cb.checked = !enabled;
+      showErr(p, e);
+      toast(API_URL.name[p] + '：操作失败');
+    });
+}
+
+/* 平台级全部启停 */
+function setPlatformEnabled(p, enabled){
+  const name = API_URL.name[p] || p;
+  uiConfirm((enabled ? '启用 ' : '停用 ') + name + ' 的全部账号？'
+    + (enabled ? '' : '停用后下一次签到会跳过这些账号。'), function(){
+    api(API_URL.enable[p], { method:'POST', body: JSON.stringify({ all:true, enabled:enabled }) })
+      .then(function(r){
+        toast(name + '：已' + (enabled ? '启用' : '停用') + ' ' + (r.updated || 0) + ' 个');
+        return load(p);
+      })
+      .catch(function(e){ showErr(p, e); toast(name + '：操作失败'); });
+  });
+}
+
+/* 全局全部启停 */
+function setAllPlatformsEnabled(enabled){
+  uiConfirm((enabled ? '启用' : '停用') + '所有平台的账号？'
+    + (enabled ? '' : '停用后下一次签到会跳过全部账号。'), function(){
+    api('/api/accounts/enable', { method:'POST', body: JSON.stringify({ enabled:enabled }) })
+      .then(function(){ toast('已' + (enabled ? '启用' : '停用') + '所有平台账号'); return loadAll(); })
+      .catch(function(e){ toast('操作失败：' + String(e.message || e)); });
+  });
 }
 
 /* 行内「查余额」：只读查询平台最新余额/累计，服务端会顺手写回记录，刷新页面也还在 */
@@ -7773,6 +8141,10 @@ function bindSort(box, accounts, platform){
     if(idx < 0 || !cells[idx]) return '';
     const td = cells[idx];
     const txt = td.textContent.trim();
+    if(key === 'enabled'){
+      const cb = td.querySelector('input[type="checkbox"]');
+      return cb && cb.checked ? 1 : 0;
+    }
     if(key === 'gain'){
       const m = txt.match(/[+-]?\\d+/);
       return m ? Number(m[0]) : -Infinity;
@@ -8041,17 +8413,26 @@ function renderDoubao(d){
   state.data.doubao = d;
   $('#lastRun-doubao').textContent = lastRunOf(d.accounts);
   $('#cntDoubao').textContent = signedCount(d.accounts);
+  const filtered = filterAccounts('doubao', d.accounts);
+  refreshListCount('doubao', filtered.length, d.accounts.length);
   if(!d.accounts.length){
     box.innerHTML = brokenBanner('doubao', d) + '<div class="empty">还没有账号，右侧粘贴 Cookie 添加</div>';
     bindDel();
     return;
   }
+  if(!filtered.length){
+    box.innerHTML = '<div class="empty">没有匹配的账号</div>';
+    bindDel();
+    return;
+  }
+  const pg = pageAccounts('doubao', filtered);
   const risky = d.accounts.filter(function(a){ return a.autoClaim; }).length;
   const warn = risky
     ? '<div class="hint" style="color:var(--warn);margin-bottom:8px">有 ' + risky + ' 个账号开启了自动领取：网页端可能返回 710010702 并作废当天额度，请确认已知晓风险。</div>'
     : '';
   const cols = [
     { key:'label', label:'备注' },
+    { key:'enabled', label:'启用' },
     { key:'state', label:'状态' },
     { key:'gain', label:'本次' },
     { key:'totalCredit', label:'累计' },
@@ -8062,15 +8443,16 @@ function renderDoubao(d){
     + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
-    + d.accounts.map(function(a){
+    + pg.rows.map(function(a){
         const m = msgDoubao(a);
         const gain = a.signedToday && a.lastState==='checked' && a.lastCredit!=null
           ? '+' + a.lastCredit
           : (a.lastState==='available' && a.lastCredit ? '+' + a.lastCredit + ' 待领' : '—');
         const kind = '<span class="rgn" title="' + (a.kind==='work' ? '豆包工作' : '豆包个人号') + '">'
           + (a.kind==='work' ? '豆包工作' : '豆包') + '</span>';
-        return '<tr data-id="' + esc(a.id) + '">'
+        return '<tr data-id="' + esc(a.id) + '"' + (a.enabled === false ? ' class="off"' : '') + '>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('doubao', a.id, a.label, kind) + '</td>'
+          + enableCell('doubao', a)
           + '<td class="st" data-label="状态">' + tagDoubao(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
@@ -8080,10 +8462,11 @@ function renderDoubao(d){
           + '<td data-label="操作" class="ops">' + opsHtmlDoubao(a) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
+    + pagerHtml('doubao', pg)
     + '<div class="thint">右键行可打开快捷菜单 · 点表头可排序 · 「查询」只读，开启自动领取后才会提交 claim</div>';
   bindDel();
   bindDoubaoOps();
-  bindSort(box, d.accounts, 'doubao');
+  bindSort(box, pg.rows, 'doubao');
 }
 
 function renderStat(){
@@ -8438,6 +8821,7 @@ const API_URL = {
   runOne:{ trae:'/trae/api/run-one', wb:'/wb/api/run-one', qoder:'/qoder/api/run-one', doubao:'/doubao/api/run-one' },
   rename:{ trae:'/trae/api/rename', wb:'/wb/api/rename', qoder:'/qoder/api/rename', doubao:'/doubao/api/rename' },
   remove:{ trae:'/trae/api/accounts/remove', wb:'/wb/api/remove', qoder:'/qoder/api/remove', doubao:'/doubao/api/remove' },
+  enable:{ trae:'/trae/api/enable', wb:'/wb/api/enable', qoder:'/qoder/api/enable', doubao:'/doubao/api/enable' },
   /* 实时查询：只读接口，不提交签到/领取，不占用当天配额 */
   info:  { trae:'/trae/api/info', wb:'/wb/api/info', qoder:'/qoder/api/inspect', doubao:'/doubao/api/inspect' },
   name:  { trae:'Trae', wb:'WorkBuddy', qoder:'Qoder', doubao:'豆包' }
@@ -9293,6 +9677,88 @@ function bindDetailModal(prefix, onCheckboxId, statusElId, statusFn){
 
 $('#runAll').onclick = runAll;
 
+/* 启停：全局按钮 + 平台按钮 + 搜索框 */
+$('#enableAll').onclick = function(){ setAllPlatformsEnabled(true); };
+$('#disableAll').onclick = function(){ setAllPlatformsEnabled(false); };
+document.querySelectorAll('[data-enable-all]').forEach(function(b){
+  b.onclick = function(){ setPlatformEnabled(b.dataset.enableAll, b.dataset.on === '1'); };
+});
+document.querySelectorAll('[data-search]').forEach(function(inp){
+  const p = inp.dataset.search;
+  inp.value = listSearch[p] || '';
+  let timer = 0;
+  inp.oninput = function(){
+    clearTimeout(timer);
+    timer = setTimeout(function(){
+      listSearch[p] = inp.value;
+      listPage[p] = 1;
+      if(state.data[p]) renderPlatform(p, state.data[p]);
+    }, 120);
+  };
+});
+
+/* 账号备份：加密导出 / 导入 */
+function backupPassphrase(){
+  return String($('#backupPass').value || '');
+}
+function backupMessage(text){
+  const el = document.getElementById('backupMsg');
+  if(el) el.textContent = text;
+}
+$('#backupOpen').onclick = function(){
+  $('#backupModal').hidden = false;
+  $('#backupPass').value = '';
+  $('#backupFile').value = '';
+  backupMessage('');
+};
+$('#backupClose').onclick = function(){ $('#backupModal').hidden = true; };
+$('#backupModal').addEventListener('click', function(ev){ if(ev.target === this) this.hidden = true; });
+$('#backupExport').onclick = function(){
+  const pass = backupPassphrase();
+  if(pass.length < 8){ backupMessage('备份口令至少 8 个字符'); return; }
+  const btn = this;
+  btn.disabled = true;
+  backupMessage('导出中…');
+  api('/api/accounts/export', { method:'POST', body: JSON.stringify({ passphrase: pass }) })
+    .then(function(envelope){
+      const blob = new Blob([JSON.stringify(envelope)], { type:'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'signin-backup-' + bjToday() + '.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1000);
+      const total = Object.keys(envelope.counts || {}).reduce(function(s, k){ return s + (envelope.counts[k] || 0); }, 0);
+      backupMessage('已导出 ' + total + ' 个账号（口令加密）');
+    })
+    .catch(function(e){ backupMessage('导出失败：' + String(e.message || e)); })
+    .then(function(){ btn.disabled = false; });
+};
+$('#backupImport').onclick = function(){
+  const pass = backupPassphrase();
+  if(pass.length < 8){ backupMessage('备份口令至少 8 个字符'); return; }
+  const file = $('#backupFile').files && $('#backupFile').files[0];
+  if(!file){ backupMessage('请先选择备份文件'); return; }
+  const btn = this;
+  btn.disabled = true;
+  backupMessage('导入中…');
+  file.text()
+    .then(function(text){
+      let payload;
+      try { payload = JSON.parse(text); } catch(e){ throw new Error('文件不是有效 JSON'); }
+      return api('/api/accounts/import', { method:'POST', body: JSON.stringify({ passphrase: pass, payload: payload }) });
+    })
+    .then(function(r){
+      const counts = r.platforms || {};
+      const total = Object.keys(counts).reduce(function(s, k){ return s + (counts[k].imported || 0); }, 0);
+      backupMessage('已导入 ' + total + ' 个账号');
+      return loadAll();
+    })
+    .catch(function(e){ backupMessage('导入失败：' + String(e.message || e)); })
+    .then(function(){ btn.disabled = false; });
+};
+
 document.querySelectorAll('[data-run]').forEach(function(b){
   b.onclick = function(){
     const p = b.dataset.run;
@@ -9630,7 +10096,12 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
     if(!ctxTarget || !ctxTarget.oneParts) return;
     const b = document.querySelector('[data-one="' + ctxTarget.oneParts.join('|') + '"]');
     if(!b) return;
-    if(b.disabled){ toast('今日已签，需要再提交请用「重签」'); return; }
+    if(b.disabled){
+      const p = ctxTarget.oneParts[0], id = ctxTarget.oneParts[1];
+      const a = ((state.data[p] && state.data[p].accounts) || []).find(function(x){ return x.id === id; });
+      toast(a && a.enabled === false ? '账号已停用，请先在列表里启用' : '今日已签，需要再提交请用「重签」');
+      return;
+    }
     b.click();
   };
   document.getElementById('ctxResign').onclick = function(){
@@ -9734,6 +10205,9 @@ const PAGE_HTML = `<!DOCTYPE html>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.73.5.9 5.34.9 11.6c0 4.91 3.17 9.07 7.57 10.53.55.1.75-.24.75-.53 0-.26-.01-1.13-.02-2.05-3.08.67-3.73-1.31-3.73-1.31-.5-1.28-1.23-1.62-1.23-1.62-1-.69.08-.67.08-.67 1.11.08 1.7 1.14 1.7 1.14.98 1.69 2.58 1.2 3.21.92.1-.72.39-1.21.7-1.48-2.46-.28-5.05-1.23-5.05-5.48 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.5 10.5 0 0 1 5.56 0c2.11-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.6 5.19-5.07 5.47.4.34.75 1.01.75 2.04 0 1.48-.01 2.68-.01 3.04 0 .29.19.64.76.53 4.4-1.46 7.56-5.62 7.56-10.53C23.1 5.34 18.27.5 12 .5z"/></svg>
           <span class="gh-t">GitHub</span>
         </a>
+        <button id="enableAll" title="启用所有平台的账号">全部启用</button>
+        <button id="disableAll" title="停用所有平台的账号（下次签到跳过）">全部停用</button>
+        <button id="backupOpen" title="账号备份导出 / 导入">备份</button>
         <button id="runAll" class="pri" title="一键签到所有平台所有账号"><svg style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>全部签到</button>
         <button id="notifyOpen" title="配置签到结果通知"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>通知</button>
         <button id="logout" title="退出登录"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>退出</button>
@@ -9755,10 +10229,13 @@ const PAGE_HTML = `<!DOCTYPE html>
             <button class="pri" data-run="trae" title="已签的账号会自动跳过">立即签到</button>
             <button data-run-force="trae" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
             <button data-refresh="trae">刷新</button>
+            <button data-enable-all="trae" data-on="1" title="启用 Trae 全部账号">全部启用</button>
+            <button data-enable-all="trae" data-on="0" title="停用 Trae 全部账号（下次签到跳过）">全部停用</button>
             <div class="err" id="err-trae"></div>
           </div>
           <div class="card">
             <div class="card-head"><h2>Trae 账号</h2><span class="meta" id="lastRun-trae">—</span></div>
+            <div class="list-tools"><input data-search="trae" placeholder="搜索备注 / ID / 状态" aria-label="搜索 Trae 账号"><span class="list-count" id="cntFilter-trae"></span></div>
             <div class="list" id="list-trae"><div class="empty">加载中…</div></div>
           </div>
         </div>
@@ -9790,10 +10267,13 @@ const PAGE_HTML = `<!DOCTYPE html>
             <button class="pri" data-run="wb" title="已签的账号会自动跳过">立即签到</button>
             <button data-run-force="wb" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
             <button data-refresh="wb">刷新</button>
+            <button data-enable-all="wb" data-on="1" title="启用 WorkBuddy 全部账号">全部启用</button>
+            <button data-enable-all="wb" data-on="0" title="停用 WorkBuddy 全部账号（下次签到跳过）">全部停用</button>
             <div class="err" id="err-wb"></div>
           </div>
           <div class="card">
             <div class="card-head"><h2>WorkBuddy 账号</h2><span class="meta" id="lastRun-wb">—</span></div>
+            <div class="list-tools"><input data-search="wb" placeholder="搜索备注 / ID / 状态" aria-label="搜索 WorkBuddy 账号"><span class="list-count" id="cntFilter-wb"></span></div>
             <div class="list" id="list-wb"><div class="empty">加载中…</div></div>
           </div>
         </div>
@@ -9822,10 +10302,13 @@ const PAGE_HTML = `<!DOCTYPE html>
             <button data-run-force="qoder" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
             <button data-refresh="qoder">刷新</button>
             <button id="qoderMachine" title="配置国际版设备身份（Cosy-MachineToken / Type）">设备身份</button>
+            <button data-enable-all="qoder" data-on="1" title="启用 Qoder 全部账号">全部启用</button>
+            <button data-enable-all="qoder" data-on="0" title="停用 Qoder 全部账号（下次签到跳过）">全部停用</button>
             <div class="err" id="err-qoder"></div>
           </div>
           <div class="card">
             <div class="card-head"><h2>Qoder 账号</h2><span class="meta" id="lastRun-qoder">—</span></div>
+            <div class="list-tools"><input data-search="qoder" placeholder="搜索备注 / ID / 地区 / 状态" aria-label="搜索 Qoder 账号"><span class="list-count" id="cntFilter-qoder"></span></div>
             <div class="list" id="list-qoder"><div class="empty">加载中…</div></div>
           </div>
         </div>
@@ -9851,10 +10334,13 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="card actions">
             <button class="pri" data-run="doubao" title="只查询；只有账号开启自动领取才会提交 claim">立即运行</button>
             <button data-refresh="doubao">刷新</button>
+            <button data-enable-all="doubao" data-on="1" title="启用豆包全部账号">全部启用</button>
+            <button data-enable-all="doubao" data-on="0" title="停用豆包全部账号（下次签到跳过）">全部停用</button>
             <div class="err" id="err-doubao"></div>
           </div>
           <div class="card">
             <div class="card-head"><h2>豆包账号</h2><span class="meta" id="lastRun-doubao">—</span></div>
+            <div class="list-tools"><input data-search="doubao" placeholder="搜索备注 / ID / 类型 / 状态" aria-label="搜索豆包账号"><span class="list-count" id="cntFilter-doubao"></span></div>
             <div class="list" id="list-doubao"><div class="empty">加载中…</div></div>
           </div>
         </div>
@@ -10093,6 +10579,29 @@ const PAGE_HTML = `<!DOCTYPE html>
         <span class="nv-msg" id="qdMachineMsg"></span>
         <button type="button" id="qdMachineClear">清除</button>
         <button type="button" class="pri" id="qdMachineSave">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 账号备份导出 / 导入 -->
+  <div class="nv-mask" id="backupModal" hidden>
+    <div class="nv-card">
+      <div class="nv-head">
+        <h3>账号备份 · 加密导出 / 导入</h3>
+        <button type="button" class="nv-x" id="backupClose">×</button>
+      </div>
+      <div class="nv-body">
+        <section class="nv-sec">
+          <p class="nv-tip">导出文件包含完整账号凭据（令牌 / Cookie），使用你输入的备份口令加密（PBKDF2 + AES-GCM）。导入到其它部署时输入同一口令即可，不依赖 MASTER_KEY。</p>
+          <div class="nv-row"><span>备份口令</span><input id="backupPass" type="password" placeholder="至少 8 个字符" autocomplete="new-password"></div>
+          <div class="nv-row"><span>备份文件</span><input id="backupFile" type="file" accept=".json,application/json"></div>
+          <p class="nv-tip">导入按账号 ID 覆盖写入；重复导入同一份备份是幂等的。导入后刷新列表即可看到账号。</p>
+        </section>
+      </div>
+      <div class="nv-foot">
+        <span class="nv-msg" id="backupMsg"></span>
+        <button type="button" id="backupExport">导出备份</button>
+        <button type="button" class="pri" id="backupImport">导入备份</button>
       </div>
     </div>
   </div>
@@ -10336,6 +10845,57 @@ export default {
         } catch (e) {
           return json({ error: friendlyError(e) }, 500);
         }
+      }
+
+      if (path === '/api/accounts/export' && method === 'POST') {
+        const a = await guardAdmin(request, env);
+        if (!a.ok) return a.res;
+        const body = await readBody(request);
+        if (!backupPassphraseOk(body.passphrase)) {
+          return json({ error: '备份口令至少 8 个字符、最多 128 个字符' }, 400);
+        }
+        const accounts = await exportAllAccounts(env);
+        const counts = {};
+        for (const [k, v] of Object.entries(accounts)) counts[k] = v.length;
+        const envelope = await encryptBackup({
+          format: 'signin-accounts',
+          createdAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
+          accounts,
+        }, String(body.passphrase));
+        return json({ ...envelope, counts });
+      }
+
+      if (path === '/api/accounts/import' && method === 'POST') {
+        const a = await guardAdmin(request, env);
+        if (!a.ok) return a.res;
+        const body = await readBody(request);
+        if (!backupPassphraseOk(body.passphrase)) {
+          return json({ error: '备份口令至少 8 个字符、最多 128 个字符' }, 400);
+        }
+        let envelope = body.payload;
+        if (typeof envelope === 'string') {
+          try { envelope = JSON.parse(envelope); } catch { envelope = null; }
+        }
+        if (!envelope || typeof envelope !== 'object') {
+          return json({ error: '缺少备份内容' }, 400);
+        }
+        let payload;
+        try {
+          payload = await decryptBackup(envelope, String(body.passphrase));
+        } catch (e) {
+          return json({ error: '备份解密失败：' + friendlyError(e) }, 400);
+        }
+        return json({ ok: true, platforms: await importAllAccounts(env, payload.accounts) });
+      }
+
+      if (path === '/api/accounts/enable' && method === 'POST') {
+        const a = await guardAdmin(request, env);
+        if (!a.ok) return a.res;
+        const body = await readBody(request);
+        if (typeof body.enabled !== 'boolean') {
+          return json({ error: '缺少 enabled（true/false）' }, 400);
+        }
+        return json({ ok: true, enabled: body.enabled, platforms: await setAllAccountsEnabled(env, ctx, body.enabled) });
       }
 
       if (path === '/api/run-all' && method === 'POST') {
@@ -10597,6 +11157,11 @@ export const __test = {
   masterKeyCandidates,
   oldMasterKeys,
   _openRecordWithKeys,
+  encryptBackup,
+  decryptBackup,
+  exportAllAccounts,
+  importAllAccounts,
+  backupPassphraseOk,
   pageAssets,
   runPool,
   withKvLock,
