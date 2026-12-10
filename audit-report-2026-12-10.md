@@ -727,16 +727,19 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 | A-20 页面 JS 不可 lint | ✅ 已修复 | `scripts/lint-page.mjs` 落盘后独立 ESLint，拦截重复声明/const 重赋值/重复键 |
 | A-21 旧截图未重拍 | ✅ 已修复 | 用 Miniflare 演示数据重拍 4 张截图，通知弹窗显示占位/掩码，README 图注同步 |
 | QQ helper 心跳 | ✅ 已改进 | 读取网关 `heartbeat_interval`（5~60 秒），不再写死 40 秒；真实网关断线仍未线上验证 |
+| **部署报 Too many subrequests** | ✅ 已修复 | 批量改为每 6 个账号一片的 `/api/run-batch` 自请求，父调用每片只花 1 个子请求；自请求签名在未配 `INTERNAL_SECRET` 时回退 `SESSION_SECRET`/`ADMIN_TOKEN`；本地兜底最多跑一个分片，其余标记 `busy` 留到下一轮 |
+| **WorkBuddy 连签/本期显示“-”** | ✅ 已修复 | 签到后状态回查失败时保留账号原有 `streak/total`，不再用 `null` 覆盖；新增回归用例 |
+| **窄桌面表格压住右侧卡片** | ✅ 已修复 | `.card{min-width:0}` + `.list{overflow-x:auto}`；≤1400px 操作按钮换行，表格不再溢出到登录卡片下方 |
 | stats 整月 JSON 写放大 | 🟢 设计保留 | 月键聚合保证统计读取不放大；锁冲突已用 delta 兜底，分片留作大规模账号的后续优化 |
 
 ### 12.4 最终验证结果
 
 - `npm run test:unit`：**29 passed / 0 failed**。
-- `npm run test:integration`：**51 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
+- `npm run test:integration`：**54 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
 - `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（90,031 字符通过）。
 - `node --check worker.js`：通过。
 - `wrangler deploy --dry-run`：配置解析通过，输出 413.24 KiB / gzip 115.39 KiB，识别 `KV` 与 `LOGIN_LIMITER` 绑定。
-- `npm test` 全量约 61s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区、Trae 无 code 401、并发令牌、HMAC 自请求、边缘限流、统计 delta、run-one 并发锁。
+- `npm test` 全量约 65s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区与元数据保留、Trae 无 code 401、并发令牌、HMAC 自请求、7 账号分片、无 INTERNAL_SECRET 兜底、边缘限流、统计 delta、run-one 并发锁。
 - 真机浏览器验证（`http://127.0.0.1:8799`，Miniflare 预览 + 预置演示账号）：
   1. 登录、四平台列表、Tab 切换：PASS，控制台无错误。
   2. 统计页 KPI/图表/排行、通知弹窗掩码与 Esc 关闭：PASS，控制台无错误。
@@ -744,5 +747,6 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
      `innerWidth=390`、`matchMedia('(max-width:640px)')=true`、`document.documentElement.scrollWidth=390`（无横向溢出）；
      4 行账号全部变为卡片（`tr` 计算样式 `display:block`、`border-radius:14px`、`tbody` 为 `grid`）；
      Tab 切到 Qoder 正常且仍无横向溢出；卡片「⋯」打开账号菜单、Esc 关闭；打开通知弹窗后点退出并确认，`nvModal`/`uiModal` 均关闭且回到登录页；登录后控制台无 error。
-  4. 截图已用演示数据重拍：控制台、Qoder 标签、Trae 扫码卡片、通知弹窗；页面不出现令牌或密钥明文。
+  4. 窄桌面 1280×800 与 1024×768：Qoder 列表与右侧登录卡 `overlapX=-18px`（1280 双栏）/ 单栏堆叠（1024），`#list-qoder` 宽度等于列宽、无溢出；操作按钮自动换行，不再压住列表或卡片。
+  5. 截图已用演示数据重拍：控制台、Qoder 标签、Trae 扫码卡片、通知弹窗；页面不出现令牌或密钥明文。
 - 未验证：真实 Trae/WorkBuddy/Qoder/豆包账号的签到兼容性、真实 Telegram/QQ/Bark/邮件发送、Cloudflare 生产 KV 最终一致性/子请求配额/15 分钟墙钟限制、Trae 服务端日界、QQ 真实网关断线重连。仍以报告第八节“需真实上游确认”为准。

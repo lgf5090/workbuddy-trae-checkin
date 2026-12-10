@@ -187,6 +187,13 @@ function runBudgetMs(env) {
   return Number.isFinite(n) && n >= 5000 ? Math.min(n, 840000) : 240000;
 }
 
+/**
+ * 一次自请求最多处理几个账号。
+ * 每个账号签到会打 2~5 个上游请求，6 个账号仍在免费版 50 子请求以内；
+ * 父调用只为每个分片花 1 个子请求，账号多时不会把父调用的配额打满。
+ */
+const RUN_BATCH_SIZE = 6;
+
 /** 带超时的 fetch：自请求这一跳也要有上限，否则一个账号卡住会拖死整批 */
 async function fetchWithTimeout(url, init = {}, timeoutMs = 30000) {
   const ctrl = new AbortController();
@@ -224,6 +231,18 @@ async function withKvLock(kv, name, fn, ttlMs = 45000) {
       if (raw && JSON.parse(raw).token === token) await kv.delete(key);
     } catch { /* 释放失败等 TTL 过期 */ }
   }
+}
+
+/** 把运行时的英文限流错误翻成用户能看懂的话；其它错误原样返回 */
+function friendlyError(e) {
+  const msg = String((e && e.message) || e || '').trim();
+  if (/Too many subrequests/i.test(msg)) {
+    return 'Worker 子请求数超限（单次调用限制），已停止本次运行；请减少单次账号数或稍后重试';
+  }
+  if (/1102|Worker exceeded resource limits/i.test(msg)) {
+    return 'Worker 资源超限，已停止本次运行；请减少单次账号数或稍后重试';
+  }
+  return msg;
 }
 
 /** 稳定的短哈希：页面/静态资源 ETag 用 */
@@ -559,43 +578,113 @@ function makePlatformKit(spec) {
     return data;
   }
 
-  /** 批量签到：每个账号一次自请求（独立配额），自请求不通就降级到本次调用里直接跑 */
+  /**
+   * 分片自请求：一次最多处理 RUN_BATCH_SIZE 个账号，让子调用各自拥有独立配额。
+   * 父调用只为每个分片花 1 个子请求，账号数再多也不会先把自己的配额打满。
+   */
+  async function selfRunBatch(origin, env, ids, force) {
+    const path = selfPrefix + '/api/run-batch';
+    const token = await signSelfToken(env, 'POST', path);
+    if (!token) throw new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
+    const res = await fetchWithTimeout(
+      origin + path,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
+        body: JSON.stringify({ ids, force, stats: false }),
+      },
+      90000
+    );
+    let data = null;
+    try { data = await res.json(); } catch { console.error('selfRunBatch JSON parse error'); }
+    if (!data) throw new Error('自请求失败 HTTP ' + res.status);
+    if (data.error) throw new Error(data.error);
+    if (!Array.isArray(data.results)) throw new Error('自请求返回格式不正确');
+    return data.results;
+  }
+
+  /** 本地兜底：只在一个分片内执行，避免父调用把所有账号的上游请求都揽下来 */
+  async function runIdsLocally(env, ids, force) {
+    const results = [];
+    for (const id of ids) {
+      let label = id;
+      try {
+        const acct = await getAccount(env, id);
+        if (!acct) {
+          results.push({ id, label, state: 'error', msg: '账号不存在' });
+          continue;
+        }
+        label = acct.label || id;
+        const r = await runSigninLocked(env, acct, { force });
+        await trackFailStreak(env, acct, r.state);
+        r.failStreak = acct.failStreak || 0;
+        results.push(r);
+      } catch (e) {
+        results.push({ id, label, state: 'error', msg: friendlyError(e) });
+      }
+    }
+    return results;
+  }
+
+  /** 内部批量签到：只接受父调用的分片请求，统计由父调用统一记录 */
+  async function handleRunBatch(request, env) {
+    const body = await readBody(request);
+    const ids = (Array.isArray(body.ids) ? body.ids : [])
+      .map((x) => String(x ?? '').trim())
+      .filter(Boolean)
+      .slice(0, RUN_BATCH_SIZE);
+    if (!ids.length) return json({ error: '缺少 ids' }, 400);
+    const force = body.force === true || body.force === 1 || body.force === '1';
+    const results = await runIdsLocally(env, ids, force);
+    if (body.stats !== false) await recordStats(env, results);
+    return json({ results });
+  }
+
+  /** 批量签到：按分片自请求（独立配额），自请求不通时只本地兜底一个分片 */
   async function handleRun(request, env, force) {
     const list = await listAccounts(env);
     const origin = new URL(request.url).origin;
     const deadline = Date.now() + runBudgetMs(env);
-    // 账号之间互不依赖，限并发 4 路：串行太慢，全开又容易打满子请求配额
-    const results = await runPool(list, 4, async (meta) => {
+    const chunks = [];
+    for (let i = 0; i < list.length; i += RUN_BATCH_SIZE) chunks.push(list.slice(i, i + RUN_BATCH_SIZE));
+    let fallbackUsed = false;
+
+    const grouped = await runPool(chunks, 2, async (chunk) => {
       if (Date.now() >= deadline) {
-        return {
+        return chunk.map((meta) => ({
           id: meta.id,
           label: (meta.metadata && meta.metadata.label) || meta.id,
           state: 'busy',
           msg: '本次运行时间预算已到，留到下一轮',
-        };
+        }));
       }
+      const ids = chunk.map((meta) => meta.id);
       try {
-        return await selfRunOne(origin, env, meta.id, force);
+        const got = await selfRunBatch(origin, env, ids, force);
+        const byId = new Map(got.map((r) => [String(r && r.id), r]));
+        return chunk.map((meta) => byId.get(meta.id) || {
+          id: meta.id,
+          label: (meta.metadata && meta.metadata.label) || meta.id,
+          state: 'error',
+          msg: '自请求没有返回这个账号的结果',
+        });
       } catch (e) {
-        // 自请求不通（没有域名 / 子请求被拒 / 口令不匹配）时不能只记一笔 error：
-        // 就地跑一遍，签到结果照样拿到手，别让整批账号一个都不签
-        try {
-          const acct = await getAccount(env, meta.id);
-          if (!acct) throw e;
-          const r = await runSigninLocked(env, acct, { force });
-          await trackFailStreak(env, acct, r.state);
-          r.failStreak = acct.failStreak || 0;
-          return r;
-        } catch (e2) {
-          return {
+        if (fallbackUsed) {
+          // 已经本地跑过一个分片：继续兜底会把父调用的子请求配额吃光，
+          // 剩余分片明确标记为待处理，留到下一轮。
+          return chunk.map((meta) => ({
             id: meta.id,
             label: (meta.metadata && meta.metadata.label) || meta.id,
-            state: 'error',
-            msg: e.message + (e2 && e2.message && e2.message !== e.message ? '；降级也失败：' + e2.message : ''),
-          };
+            state: 'busy',
+            msg: '自请求不可用，本次未执行：' + friendlyError(e),
+          }));
         }
+        fallbackUsed = true;
+        return await runIdsLocally(env, ids, force);
       }
     });
+
+    const results = grouped.flat();
     await recordStats(env, results);
     return json({
       at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
@@ -634,7 +723,7 @@ function makePlatformKit(spec) {
       await trackFailStreak(env, acct, r.state);
     } catch (e) {
       acct.lastState = 'error';
-      acct.lastMsg = e.message || String(e);
+      acct.lastMsg = friendlyError(e) || String(e);
       acct.lastRun = Date.now();
       await trackFailStreak(env, acct, 'error', true);
       r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
@@ -727,35 +816,50 @@ function makePlatformKit(spec) {
     const results = [];
     const origin = env.SELF_ORIGIN || '';
     const deadline = Date.now() + runBudgetMs(env);
-    for (const meta of list) {
+    const chunks = [];
+    for (let i = 0; i < list.length; i += RUN_BATCH_SIZE) chunks.push(list.slice(i, i + RUN_BATCH_SIZE));
+    let fallbackUsed = false;
+
+    for (const chunk of chunks) {
+      const busy = (msg) => chunk.map((meta) => ({
+        id: meta.id,
+        label: (meta.metadata && meta.metadata.label) || meta.id,
+        state: 'busy',
+        msg,
+      }));
       if (Date.now() >= deadline) {
-        results.push({ id: meta.id, label: (meta.metadata && meta.metadata.label) || meta.id, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
+        results.push(...busy('本次运行时间预算已到，留到下一轮'));
         continue;
       }
+      const ids = chunk.map((meta) => meta.id);
       if (origin) {
         try {
-          results.push(await selfRunOne(origin, env, meta.id, false));
+          const got = await selfRunBatch(origin, env, ids, false);
+          const byId = new Map(got.map((r) => [String(r && r.id), r]));
+          results.push(...chunk.map((meta) => byId.get(meta.id) || {
+            id: meta.id,
+            label: (meta.metadata && meta.metadata.label) || meta.id,
+            state: 'error',
+            msg: '自请求没有返回这个账号的结果',
+          }));
+          continue;
         } catch (e) {
-          results.push({ id: meta.id, label: (meta.metadata && meta.metadata.label) || meta.id, state: 'error', msg: e.message });
+          if (fallbackUsed) {
+            results.push(...busy('自请求不可用，本次未执行：' + friendlyError(e)));
+            continue;
+          }
+          fallbackUsed = true;
         }
-        continue;
       }
-      // 还没学到域名（刚部署、没人打开过控制台）就退回直接处理
-      const acct = await getAccount(env, meta.id).catch(() => null);
-      if (!acct) continue;
-      let r;
-      try {
-        r = await runSigninLocked(env, acct, { force: false });
-        await trackFailStreak(env, acct, r.state);
-      } catch (e) {
-        acct.lastState = 'error';
-        acct.lastMsg = e.message || String(e);
-        acct.lastRun = Date.now();
-        await trackFailStreak(env, acct, 'error', true);
-        r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
+      // 没有域名或自请求失败：只本地跑一个分片，避免父调用子请求配额被打满
+      if (!origin) {
+        if (fallbackUsed) {
+          results.push(...busy('没有可用的自请求地址，本次未执行'));
+          continue;
+        }
+        fallbackUsed = true;
       }
-      r.failStreak = acct.failStreak || 0;
-      results.push(r);
+      results.push(...await runIdsLocally(env, ids, false));
     }
     await recordStats(env, results);
     return results;
@@ -776,8 +880,10 @@ function makePlatformKit(spec) {
     runSigninLocked,
     reloadIfRotated,
     selfRunOne,
+    selfRunBatch,
     handleRun,
     handleRunOne,
+    handleRunBatch,
     handleList,
     handleRemove,
     handleRename,
@@ -1241,6 +1347,7 @@ const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
 const handleRun = kit.handleRun;
 const handleRunOne = kit.handleRunOne;
+const handleRunBatch = kit.handleRunBatch;
 
 /* ------------------------------------------------------------------ */
 /* 时间与账号状态辅助                                                   */
@@ -1304,10 +1411,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       }
       const dead = isAuthRefreshError(e);
       acct.lastState = dead ? 'token_dead' : 'error';
-      acct.lastMsg = e.message;
+      acct.lastMsg = friendlyError(e);
       acct.lastRun = now;
       await putAccount(env, acct);
-      return { ...base, state: acct.lastState, msg: e.message };
+      return { ...base, state: acct.lastState, msg: acct.lastMsg };
     }
   }
 
@@ -1350,10 +1457,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       }
       const dead = isAuthRefreshError(e);
       acct.lastState = dead ? 'token_dead' : 'error';
-      acct.lastMsg = e.message;
+      acct.lastMsg = friendlyError(e);
       acct.lastRun = now;
       await putAccount(env, acct);
-      return { ...base, state: acct.lastState, msg: e.message };
+      return { ...base, state: acct.lastState, msg: acct.lastMsg };
     }
   }
 
@@ -2047,6 +2154,7 @@ const __mod = {
       'GET /api/info': handleInfo,
       'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
       'POST /api/run-one': handleRunOne,
+      'POST /api/run-batch': handleRunBatch,
     },
   }),
 
@@ -2125,6 +2233,7 @@ const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
 const handleRun = kit.handleRun;
 const handleRunOne = kit.handleRunOne;
+const handleRunBatch = kit.handleRunBatch;
 
 /* ------------------------------------------------------------------ */
 /* 与 WorkBuddy 服务端交互                                              */
@@ -2394,10 +2503,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
         }
       }
       acct.lastState = e.fatal ? 'token_dead' : 'error';
-      acct.lastMsg = e.message;
+      acct.lastMsg = friendlyError(e);
       acct.lastRun = now;
       await putAccount(env, acct);
-      return { id: acct.id, label: acct.label, state: acct.lastState, msg: e.message };
+      return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
     }
   }
 
@@ -2458,8 +2567,9 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   }
 
   acct.lastRun = now;
-  acct.streak = streak;
-  acct.total = total;
+  // 状态回查失败（例如子请求超限）时保留上一次的连签/本期值，别把列表刷成 “-”
+  acct.streak = streak ?? numOrNull(acct.streak);
+  acct.total = total ?? numOrNull(acct.total);
 
   if (result.state === 'error') {
     acct.lastState = 'error';
@@ -2484,10 +2594,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     label: acct.label,
     state: acct.lastState,
     msg: acct.lastMsg,
-    streak,
-    total,
+    streak: acct.streak,
+    total: acct.total,
     points: result.state === 'checked' ? Number(result.credit) || 0 : 0,
-    credits: total,
+    credits: acct.total,
   };
 }
 
@@ -2626,6 +2736,7 @@ const __mod = {
       'GET /api/info': handleInfo,
       'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
       'POST /api/run-one': handleRunOne,
+      'POST /api/run-batch': handleRunBatch,
     },
   }),
 
@@ -2758,6 +2869,7 @@ const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
 const handleRun = kit.handleRun;
 const handleRunOne = kit.handleRunOne;
+const handleRunBatch = kit.handleRunBatch;
 
 /* ------------------------------------------------------------------ */
 /* 登录会话与设备身份用的键                                             */
@@ -3299,10 +3411,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       }
     }
     acct.lastState = e.fatal ? 'token_dead' : 'error';
-    acct.lastMsg = e.message;
+    acct.lastMsg = friendlyError(e);
     acct.lastRun = now;
     await putAccount(env, acct);
-    return { id: acct.id, label: acct.label, state: acct.lastState, msg: e.message };
+    return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
   }
 
   // 用局部变量判断这次的结果，别沿用上一次运行留下的 lastState
@@ -3703,6 +3815,7 @@ const __mod = {
       'GET /api/inspect': handleInspect,
       'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
       'POST /api/run-one': handleRunOne,
+      'POST /api/run-batch': handleRunBatch,
     },
   }),
 
@@ -3766,6 +3879,7 @@ const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
 const handleRun = kit.handleRun;
 const handleRunOne = kit.handleRunOne;
+const handleRunBatch = kit.handleRunBatch;
 
 /* ---------------- Cookie ---------------- */
 
@@ -4127,7 +4241,7 @@ async function signinOne(env, acct, { force = false } = {}) {
   } catch (e) {
     acct.lastRun = now;
     acct.lastState = e.state || 'error';
-    acct.lastMsg = e.message;
+    acct.lastMsg = friendlyError(e);
     if (e.state === 'rate') acct.cooldownUntil = now + COOLDOWN_MIN * 60000;
     result = { ...base, state: acct.lastState, msg: acct.lastMsg };
   }
@@ -4183,7 +4297,7 @@ async function handleAdd(request, env) {
     } catch (e) {
       if (e.state === 'token_dead') {
         same.lastState = 'token_dead';
-        same.lastMsg = e.message;
+        same.lastMsg = friendlyError(e);
         await putAccount(env, same);
         return json({ error: e.message, code: 'COOKIE_DEAD' }, 422);
       }
@@ -4230,7 +4344,7 @@ async function handleAdd(request, env) {
   } catch (e) {
     if (e.state === 'token_dead') return json({ error: e.message, code: 'COOKIE_DEAD' }, 422);
     acct.lastState = e.state || 'error';
-    acct.lastMsg = e.message;
+    acct.lastMsg = friendlyError(e);
     acct.lastRun = Date.now();
   }
 
@@ -4271,13 +4385,13 @@ async function handleCookie(request, env) {
     } catch (e) {
       if (e.state === 'token_dead') {
         acct.lastState = 'token_dead';
-        acct.lastMsg = e.message;
+        acct.lastMsg = friendlyError(e);
         await putAccount(env, acct);
         deadMsg = e.message;
         return acct;
       }
       acct.lastState = e.state || 'error';
-      acct.lastMsg = e.message;
+      acct.lastMsg = friendlyError(e);
     }
     await putAccount(env, acct);
     return acct;
@@ -4378,6 +4492,7 @@ const __mod = {
       'GET /api/inspect': handleInspect,
       'POST /api/run': (request, env, url) => handleRun(request, env, url.searchParams.get('force') === '1'),
       'POST /api/run-one': handleRunOne,
+      'POST /api/run-batch': handleRunBatch,
     },
   }),
 
@@ -4617,9 +4732,13 @@ function safeEqual(a, b) {
   return diff === 0;
 }
 
-/** 内部自请求用的口令：必须单独配置，不再回退 ADMIN_TOKEN */
+/**
+ * 自请求签名密钥：优先 INTERNAL_SECRET，其次 SESSION_SECRET，最后 ADMIN_TOKEN。
+ * 用 ADMIN_TOKEN 兜底是为了让「没额外配 INTERNAL_SECRET」的部署也能走分片自请求；
+ * 令牌仍然是 60 秒、绑定方法/路径的 HMAC，不再把任何口令明文发到网络上。
+ */
 function internalSecret(env) {
-  return String(env?.INTERNAL_SECRET || '');
+  return String((env && (env.INTERNAL_SECRET || env.SESSION_SECRET || env.ADMIN_TOKEN)) || '');
 }
 
 /**
@@ -6154,7 +6273,7 @@ const PAGE_CSS = `
 
   .grid{display:grid;gap:18px;grid-template-columns:minmax(0,1fr) clamp(400px,32vw,560px);align-items:start}
   .col{display:grid;gap:18px;min-width:0}
-  .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:20px;box-shadow:var(--sh-1)}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:20px;box-shadow:var(--sh-1);min-width:0}
   .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
   .card-head h2{margin:0;font-family:var(--mono);font-size:10.5px;letter-spacing:.16em;
                 text-transform:uppercase;color:var(--dim);font-weight:600}
@@ -6162,6 +6281,7 @@ const PAGE_CSS = `
   .actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
   .actions .err{flex:1 1 100%;margin-top:2px}
 
+  .list{min-width:0;overflow-x:auto}
   .list table{width:100%;border-collapse:separate;border-spacing:0;font-size:13.5px}
   .list td.time{white-space:nowrap;font-variant-numeric:tabular-nums;font-size:12.5px;color:var(--dim)}
   .list th{text-align:left;padding:0 10px 10px;border-bottom:2px solid var(--line-2);color:var(--txt);
@@ -6286,6 +6406,14 @@ const PAGE_CSS = `
   @keyframes rise{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
   .login-card,.topbar,.tabs{animation:rise .55s cubic-bezier(.22,.9,.28,1) both}
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+  @media (max-width:1400px){
+    /* 窄桌面下让操作按钮换行，避免表格被右侧登录卡遮住或把操作列挤出可视区 */
+    .list th,.list td{padding-left:7px;padding-right:7px}
+    .list td.ops{white-space:normal}
+    .list td.ops button{margin:2px 4px 2px 0}
+    .list td.ops button + button{margin-left:0}
+  }
 
   @media (max-width:1080px){
     .grid{grid-template-columns:minmax(0,1fr)}
@@ -9331,8 +9459,8 @@ export default {
       for (const [prefix, sliceLen, mod, envFn] of PLATFORM_FORWARD) {
         if (!path.startsWith(prefix)) continue;
         const subPath = path.slice(sliceLen) || '/';
-        // INTERNAL_SECRET 只允许命中内部自请求使用的 run-one，不暴露给普通管理 API。
-        const allowInternal = subPath === '/api/run-one' && method === 'POST';
+        // 内部令牌只允许命中单账号/分片批量入口，不暴露给普通管理 API。
+        const allowInternal = (subPath === '/api/run-one' || subPath === '/api/run-batch') && method === 'POST';
         const a = await guardAdmin(request, env, { allowInternal });
         if (!a.ok) return a.res;
         let fwd = request;

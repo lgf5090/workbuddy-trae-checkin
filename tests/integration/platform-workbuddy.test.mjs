@@ -126,3 +126,48 @@ test('WorkBuddy 国内版/国际版即使 uid 与 refreshToken 相同也不互�
   assert.equal(list.accounts.length, 2, '两个地区应各自保留一条记录');
   assert.deepEqual(list.accounts.map((a) => a.region).sort(), ['cn', 'intl']);
 });
+
+test('WorkBuddy 签到后状态回查失败时保留原有连签/本期值', async (t) => {
+  let statusCalls = 0;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/v2/billing/meter/checkin-activity-status') {
+        statusCalls++;
+        // 第一次查未签；提交后的回查故意失败，模拟子请求超限
+        if (statusCalls === 1) return jsonResponse({ code: 0, data: { checked_in_today: false } });
+        return jsonResponse({ error: 'Too many subrequests by single Worker invocation.' }, 500);
+      }
+      if (u.pathname === '/v2/billing/meter/daily-checkin') {
+        return jsonResponse({ code: 0, data: { credit: 10 } });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('wb', {
+    id: 'wb-meta',
+    label: 'WB 元数据保留',
+    region: 'cn',
+    accessToken: futureJwt({ sub: 'wbmeta' }),
+    refreshToken: 'rt',
+    streak: 9,
+    total: 900,
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/wb/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'wb-meta' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.streak, 9);
+  assert.equal(data.total, 900);
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].streak, 9);
+  assert.equal(list.accounts[0].total, 900);
+});

@@ -217,3 +217,46 @@ test('Trae 批量签到通过 HMAC 自请求完成（含 run-one 鉴权）', asy
   assert.equal(data.checked, 1);
   assert.equal(data.results[0].state, 'checked');
 });
+
+test('Trae 账号超过单批上限时会分片自请求，且全部完成', async (t) => {
+  const h = await createHarness({ outbound: traeMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  for (let i = 0; i < 7; i++) {
+    await h.seedAccount('trae', {
+      id: 'trae-many-' + i,
+      label: 'Trae 分片 ' + i,
+      deviceId: '123456789012345',
+      accessToken: futureJwt({ sub: 'm' + i }),
+      refreshToken: 'rt-' + i,
+      lastState: 'new',
+    });
+  }
+
+  const res = await h.fetch('/trae/api/run', { method: 'POST', headers: cookieHeader(cookie) });
+  const data = await res.json();
+  assert.equal(data.accounts, 7);
+  // mock 的状态计数会让第一账号真正提交，其余账号看到“已签”走 already
+  assert.equal(data.checked + data.already, 7);
+  assert.equal(data.failed, 0);
+  assert.equal(data.skipped, 0);
+});
+
+test('未配置 INTERNAL_SECRET 时仍能用 ADMIN_TOKEN 签发自请求令牌', async (t) => {
+  const h = await createHarness({ outbound: traeMock(), bindings: { INTERNAL_SECRET: '' } });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('trae', {
+    id: 'trae-no-internal',
+    label: 'Trae 无内部密钥',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'noint' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/trae/api/run', { method: 'POST', headers: cookieHeader(cookie) });
+  const data = await res.json();
+  assert.equal(data.checked, 1);
+  assert.equal(data.results[0].state, 'checked');
+});

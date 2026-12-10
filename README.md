@@ -32,7 +32,7 @@
 | Secret          | `MASTER_KEY`  | 32 字节随机值的 base64，用来加密所有令牌                    |
 | Secret          | `ADMIN_TOKEN` | 你自己定的**页面登录密码**；只在 `/api/ping` 接受，登录后改用 HttpOnly 会话 Cookie |
 | Secret          | `CRON_SECRET` | `/cron` 专用口令，**必填**（不再回退 `ADMIN_TOKEN`）        |
-| Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求口令，**只用于 `/<platform>/api/run-one`**；Worker 用它签发 60 秒、绑定方法/路径的 HMAC 令牌，网络上不再传口令明文。不配时批量签到降级为单次调用直接执行，账号多时可能触达子请求上限 |
+| Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求口令，**只用于 `/<platform>/api/run-one` 与 `/api/run-batch`**；Worker 用它签发 60 秒、绑定方法/路径的 HMAC 令牌，网络上不再传口令明文。不配时自动改用 `SESSION_SECRET` / `ADMIN_TOKEN` 签名，仍会走分片自请求 |
 | Secret          | `SESSION_SECRET` | （可选）会话 Cookie 签名密钥；不配时用 `ADMIN_TOKEN`，换密码即让所有旧会话失效 |
 | Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求优先用它，未配置时登录成功会自动学习 origin |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
@@ -314,6 +314,7 @@ UI 保存的配置优先于环境变量；密钥类字段在 UI 中只显示“�
 | 一直没动静                                  | 检查 cron 是否配了，注意填的是 UTC                    |
 | 令牌失效                                   | 改过密码或在别处登出，删掉账号重新添加                       |
 | 统计页是空的                                 | 统计从这一版才开始记，之前的签到补不回来；跑一次签到就有数据            |
+| 批量签到报 `Too many subrequests`             | 本版已按 6 个账号一片分片自请求；确认登录过控制台或配置 `WORKER_URL`，免费版单次 50 子请求，账号很多时升级套餐或分多轮跑 |
 | 国际版账号一直「无可领」                           | 国际版活动按账号灰度开放，接口返回空就是没活动，不是脚本失败            |
 | 点「签到」提示今日已完成                           | 正常，智能模式会跳过已签账号；要重新提交就点同一行的「重签」            |
 
@@ -323,7 +324,7 @@ UI 保存的配置优先于环境变量；密钥类字段在 UI 中只显示“�
 
 ## 七、说明
 
-**安全**：KV 里存的是 AES-256-GCM 密文（每条记录独立 salt + IV，密钥由 `MASTER_KEY` 经 HKDF 派生）；账号记录从 v2 起把记录所在的 KV key 作为 AAD 绑进密文，旧 v1 记录仍可读，下次写回自动升级。接口不返回任何令牌；登录密码、Cron 口令、内部自请求口令三者分离（`ADMIN_TOKEN` / `CRON_SECRET` / `INTERNAL_SECRET`）。控制台登录成功后服务端只下发 12 小时 `HttpOnly; Secure; SameSite=Strict` 会话 Cookie，前端不保存任何令牌；`ADMIN_TOKEN` 只在 `/api/ping` 接受，普通管理接口只认会话 Cookie，`INTERNAL_SECRET` 只允许 `/<platform>/api/run-one`；退出登录需要有效会话，会写全局吊销水位（KV 最终一致，跨边缘节点可能有最多约 60 秒延迟）。边界是：令牌在 Worker 内存里必然有一刻是明文，云端能看到什么取决于你是否信任它——介意就部署到自己账号下。
+**安全**：KV 里存的是 AES-256-GCM 密文（每条记录独立 salt + IV，密钥由 `MASTER_KEY` 经 HKDF 派生）；账号记录从 v2 起把记录所在的 KV key 作为 AAD 绑进密文，旧 v1 记录仍可读，下次写回自动升级。接口不返回任何令牌；登录密码、Cron 口令、内部自请求口令三者分离（`ADMIN_TOKEN` / `CRON_SECRET` / `INTERNAL_SECRET`）。控制台登录成功后服务端只下发 12 小时 `HttpOnly; Secure; SameSite=Strict` 会话 Cookie，前端不保存任何令牌；`ADMIN_TOKEN` 只在 `/api/ping` 接受，普通管理接口只认会话 Cookie，`INTERNAL_SECRET` 只用于签发 `/<platform>/api/run-one` 与 `/api/run-batch` 的短时 HMAC 令牌；退出登录需要有效会话，会写全局吊销水位（KV 最终一致，跨边缘节点可能有最多约 60 秒延迟）。边界是：令牌在 Worker 内存里必然有一刻是明文，云端能看到什么取决于你是否信任它——介意就部署到自己账号下。
 
 > 用 curl / 脚本调用管理接口时，先 `POST /api/ping`，body 为 `{"password":"你的ADMIN_TOKEN"}` 并保存返回的 Cookie（`curl -c cookies.txt`），后续请求带 `-b cookies.txt`。`ADMIN_TOKEN` 不再直接用于其它接口。
 
@@ -356,9 +357,9 @@ npm run dev               # wrangler dev（需要先准备 .dev.vars）
 
 四个平台的账号存储、列表摘要、改名删除、单账号自请求、批量执行、每日统计和模块路由都由同一个 `makePlatformKit` 提供，平台只描述自己的差异项（KV 绑定、HKDF info、签到函数、对外字段）。所以改一次并发/锁/鉴权逻辑，四个平台同时生效，不用再改四遍。
 
-控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到每个平台用 4 路并发自请求，单账号入口带 KV 锁，降低并发轮换令牌的概率。
+控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到按 6 个账号一片发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；单账号入口带 KV 锁，降低并发轮换令牌的概率。
 
-`/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 只认会话 Cookie；`INTERNAL_SECRET` 只用于签发 `/<platform>/api/run-one` 的短时 HMAC 令牌。
+`/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 只认会话 Cookie；内部 HMAC 令牌只用于 `/<platform>/api/run-one` 与 `/<platform>/api/run-batch`。
 
 ---
 
@@ -380,10 +381,11 @@ npm run dev               # wrangler dev（需要先准备 .dev.vars）
 | `/cron` | POST | `X-Cron-Secret` |
 | `/{platform}/api/list`、`rename`、`run` | GET/POST | 会话 |
 | `/{platform}/api/remove` | POST | 会话（Trae 为 `/trae/api/accounts/remove`） |
-| `/{platform}/api/run-one` | POST | 会话，或 `INTERNAL_SECRET`（仅此路径） |
+| `/{platform}/api/run-one` | POST | 会话，或内部 HMAC 令牌（仅此路径） |
+| `/{platform}/api/run-batch` | POST | 内部 HMAC 令牌（父调用分片用；会话也可调用） |
 | `/{platform}/api/add`、`cookie`、`mode`、`login/*`、`machine*`、`inspect` | GET/POST | 会话 |
 
-`platform` 取 `trae` / `wb` / `qoder` / `doubao`。除 `/health`、`/qq/openid-helper.mjs`、静态资源和 `/cron` 外，所有接口都不接受 `INTERNAL_SECRET`。
+`platform` 取 `trae` / `wb` / `qoder` / `doubao`。除 `/health`、`/qq/openid-helper.mjs`、静态资源和 `/cron` 外，所有接口都不接受 `INTERNAL_SECRET` 明文；只有 run-one / run-batch 接受内部 HMAC 令牌。
 
 ---
 
