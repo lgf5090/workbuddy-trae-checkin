@@ -181,6 +181,12 @@ async function runPool(items, limit, worker) {
   return out;
 }
 
+/** 单次批量运行的时间预算：到点不再启动新账号，已启动的跑完，剩余留给下一轮 */
+function runBudgetMs(env) {
+  const n = Number(env && env.RUN_BUDGET_MS);
+  return Number.isFinite(n) && n >= 5000 ? Math.min(n, 840000) : 240000;
+}
+
 /** 带超时的 fetch：自请求这一跳也要有上限，否则一个账号卡住会拖死整批 */
 async function fetchWithTimeout(url, init = {}, timeoutMs = 30000) {
   const ctrl = new AbortController();
@@ -444,7 +450,8 @@ function makePlatformKit(spec) {
    * 一个月一条键，读统计最多翻 3~4 个键，不会把 KV 读配额打满。
    */
   async function recordStats(env, results, day = bjDay()) {
-    const rows = (results || []).filter((r) => r && r.id);
+    // busy 只是「这轮没轮到」，不能覆盖当天已有的签到状态
+    const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy');
     if (!rows.length) return;
     const key = 'stat:' + day.slice(0, 7);
     // 整月数据是「读整块 → 合并 → 写回」，多轮并发会互相覆盖，用 KV 锁串行化
@@ -515,14 +522,16 @@ function makePlatformKit(spec) {
    * 每个账号发一次真正的 HTTP 自请求回本 Worker 的 /api/run-one，
    * 就各自拿到独立的子请求配额；本次调用里每个账号只占 1 个子请求。
    */
-  async function selfRunOne(origin, adminToken, id, force) {
-    if (!adminToken) throw new Error('未配置 INTERNAL_SECRET，改用本地执行');
+  async function selfRunOne(origin, env, id, force) {
+    const path = selfPrefix + '/api/run-one';
+    const token = await signSelfToken(env, 'POST', path);
+    if (!token) throw new Error('未配置 INTERNAL_SECRET，改用本地执行');
     // 自请求这一跳也要有上限，否则一个账号卡住会把整批拖到超时
     const res = await fetchWithTimeout(
-      origin + selfPrefix + '/api/run-one',
+      origin + path,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
+        headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
         body: JSON.stringify({ id, force, stats: false }),
       },
       60000
@@ -538,11 +547,19 @@ function makePlatformKit(spec) {
   async function handleRun(request, env, force) {
     const list = await listAccounts(env);
     const origin = new URL(request.url).origin;
-    const adminToken = internalSecret(env);
+    const deadline = Date.now() + runBudgetMs(env);
     // 账号之间互不依赖，限并发 4 路：串行太慢，全开又容易打满子请求配额
     const results = await runPool(list, 4, async (meta) => {
+      if (Date.now() >= deadline) {
+        return {
+          id: meta.id,
+          label: (meta.metadata && meta.metadata.label) || meta.id,
+          state: 'busy',
+          msg: '本次运行时间预算已到，留到下一轮',
+        };
+      }
       try {
-        return await selfRunOne(origin, adminToken, meta.id, force);
+        return await selfRunOne(origin, env, meta.id, force);
       } catch (e) {
         // 自请求不通（没有域名 / 子请求被拒 / 口令不匹配）时不能只记一笔 error：
         // 就地跑一遍，签到结果照样拿到手，别让整批账号一个都不签
@@ -572,6 +589,7 @@ function makePlatformKit(spec) {
       already: results.filter((r) => r.state === 'already' || r.state === 'skipped').length,
       failed: results.filter((r) => FAIL_STATES.has(String(r.state || ''))).length,
       cooling: results.filter((r) => ['rate', 'cooldown', 'pending'].includes(r.state)).length,
+      skipped: results.filter((r) => r.state === 'busy').length,
       results,
     });
   }
@@ -692,11 +710,15 @@ function makePlatformKit(spec) {
     const list = await listAccounts(env);
     const results = [];
     const origin = env.SELF_ORIGIN || '';
-    const adminToken = internalSecret(env);
+    const deadline = Date.now() + runBudgetMs(env);
     for (const meta of list) {
+      if (Date.now() >= deadline) {
+        results.push({ id: meta.id, label: (meta.metadata && meta.metadata.label) || meta.id, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
+        continue;
+      }
       if (origin) {
         try {
-          results.push(await selfRunOne(origin, adminToken, meta.id, false));
+          results.push(await selfRunOne(origin, env, meta.id, false));
         } catch (e) {
           results.push({ id: meta.id, label: (meta.metadata && meta.metadata.label) || meta.id, state: 'error', msg: e.message });
         }
@@ -4584,6 +4606,36 @@ function internalSecret(env) {
   return String(env?.INTERNAL_SECRET || '');
 }
 
+/**
+ * 自请求令牌：不再把 INTERNAL_SECRET 明文发到网络上。
+ * 令牌绑定「方法 + 路径 + 过期时间」，有效期 60 秒且不能跨路径复用；
+ * 即使 WORKER_URL 配错、请求被转发到别处，泄露的也只是一枚很快失效的签名。
+ */
+async function signSelfToken(env, method, path, ttlMs = 60000) {
+  const secret = internalSecret(env);
+  if (!secret) return '';
+  const exp = Date.now() + Math.max(5000, Math.min(Number(ttlMs) || 60000, 300000));
+  const msg = 'v1|' + exp + '|' + String(method).toUpperCase() + '|' + String(path);
+  const key = await crypto.subtle.importKey('raw', _enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, _enc.encode(msg)));
+  return 'v1.' + exp + '.' + b64urlEncode(sig);
+}
+
+async function verifySelfToken(env, request) {
+  const secret = internalSecret(env);
+  if (!secret) return false;
+  const raw = String(request.headers.get('X-Internal-Token') || '').trim();
+  const parts = raw.split('.');
+  if (parts.length !== 3 || parts[0] !== 'v1') return false;
+  const exp = Number(parts[1]);
+  if (!Number.isFinite(exp) || exp <= Date.now() - 5000 || exp > Date.now() + 300000) return false;
+  const url = new URL(request.url);
+  const msg = 'v1|' + parts[1] + '|' + String(request.method || 'GET').toUpperCase() + '|' + url.pathname;
+  const key = await crypto.subtle.importKey('raw', _enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, _enc.encode(msg)));
+  return safeEqual(b64urlEncode(sig), parts[2]);
+}
+
 /* ---------------- 短期会话令牌 ---------------- */
 const SESSION_TTL = 12 * 3600; // 12 小时
 const _sessionKeyCache = new Map();
@@ -4706,9 +4758,8 @@ async function checkAdmin(request, env, { allowPassword = false, allowInternal =
   if (allowPassword && env.ADMIN_TOKEN && safeEqual(given, env.ADMIN_TOKEN)) {
     return { ok: true, via: 'password' };
   }
-  // INTERNAL_SECRET 只允许在明确的内部自请求路径上使用（例如 run-one），
-  // 不能作为通用管理 API 凭证。
-  if (allowInternal && env.INTERNAL_SECRET && safeEqual(given, env.INTERNAL_SECRET)) {
+  // 内部自请求不再传 INTERNAL_SECRET 明文，只接受绑定方法/路径/短时效的 HMAC 令牌。
+  if (allowInternal && (await verifySelfToken(env, request))) {
     return { ok: true, via: 'internal' };
   }
   if (given && (await verifySession(env, given))) return { ok: true, via: 'session' };
@@ -9227,6 +9278,8 @@ export const __test = {
   verifySession,
   revokeSessions,
   hashHex,
+  sanitizeInspect,
+  runBudgetMs,
   pageAssets,
   runPool,
   withKvLock,

@@ -29,3 +29,11 @@ test('withKvLock 同一 key 并发时第二个返回 busy', async () => {
   const done = await first;
   assert.equal(done.value, 'first');
 });
+
+test('runBudgetMs 读取环境变量并限制在安全区间', () => {
+  assert.equal(__test.runBudgetMs({}), 240000);
+  assert.equal(__test.runBudgetMs({ RUN_BUDGET_MS: '9000' }), 9000);
+  assert.equal(__test.runBudgetMs({ RUN_BUDGET_MS: '1' }), 240000);
+  assert.equal(__test.runBudgetMs({ RUN_BUDGET_MS: '9999999' }), 840000);
+  assert.equal(__test.runBudgetMs({ RUN_BUDGET_MS: 'abc' }), 240000);
+});

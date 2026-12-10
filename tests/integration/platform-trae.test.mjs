@@ -193,3 +193,27 @@ test('Trae 账户信息刷新失败时采用并发写入的新令牌', async (t)
   assert.equal(data.credits, 120);
   assert.equal(data.checkedToday, true);
 });
+
+test('Trae 批量签到通过 HMAC 自请求完成（含 run-one 鉴权）', async (t) => {
+  const h = await createHarness({ outbound: traeMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('trae', {
+    id: 'trae-batch',
+    label: 'Trae 批量号',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'batch' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/trae/api/run', {
+    method: 'POST',
+    headers: cookieHeader(cookie),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.accounts, 1);
+  assert.equal(data.checked, 1);
+  assert.equal(data.results[0].state, 'checked');
+});
