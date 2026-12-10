@@ -856,12 +856,28 @@ function makePlatformKit(spec) {
     const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object' || m.metadata.v !== META_VER);
     const loaded = new Map();
     const brokenIds = [];
+    const needMigrate = [];
     if (need.length) {
       const settled = await Promise.allSettled(need.map((m) => getAccount(env, m.id)));
       settled.forEach((s, i) => {
-        if (s.status === 'fulfilled' && s.value) loaded.set(need[i].id, publicAccount(s.value, now, today));
-        else brokenIds.push(need[i].id);
+        if (s.status === 'fulfilled' && s.value) {
+          loaded.set(need[i].id, publicAccount(s.value, now, today));
+          needMigrate.push(need[i].id);
+        } else {
+          brokenIds.push(need[i].id);
+        }
       });
+    }
+
+    // 渐进迁移旧记录：旧 metadata 补全 + v1 密文重写为带 AAD 的 v2。
+    // 必须在账号锁内重读后再写，避免列表快照覆盖并发签到刚更新的令牌；
+    // 每次最多处理 10 条，剩下的下次打开列表继续。
+    if (needMigrate.length) {
+      await Promise.allSettled(needMigrate.slice(0, 10).map((id) =>
+        withAccountLock(env, id, async (fresh) => {
+          if (fresh) await putAccount(env, fresh);
+        })
+      ));
     }
 
     const extra = listHooks && listHooks.extra ? await listHooks.extra(env, { now, today }) : null;

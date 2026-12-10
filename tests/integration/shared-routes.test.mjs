@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ADMIN_TOKEN, INFO, createHarness, cookieHeader } from './helpers.mjs';
+import { ADMIN_TOKEN, INFO, MASTER_KEY, createHarness, cookieHeader } from './helpers.mjs';
+import { __test } from '../../worker.js';
 
 const LIST = { trae: '/trae/api/list', wb: '/wb/api/list', qoder: '/qoder/api/list', doubao: '/doubao/api/list' };
 const RENAME = { trae: '/trae/api/rename', wb: '/wb/api/rename', qoder: '/qoder/api/rename', doubao: '/doubao/api/rename' };
@@ -113,6 +114,26 @@ test('run-batch 超过分片上限时返回 ignoredIds，不静默丢账号', as
   const data = await res.json();
   assert.equal(data.results.length, 6);
   assert.deepEqual(data.ignoredIds, ['missing-6']);
+});
+
+test('旧 v1 记录首次列表读取后会迁移为 v2 并补 metadata', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const acct = { id: 'trae-old', label: '旧记录', lastState: 'checked', lastOkDate: '2026-12-01' };
+  // 不带 AAD 的旧格式（v1）
+  const v1 = await __test._sealRecord(MASTER_KEY, INFO.trae, acct);
+  assert.match(v1, /"v":1/);
+  await h.kv.put('trae:acct:trae-old', v1);
+
+  const list = await (await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.count, 1);
+  assert.equal(list.accounts[0].label, '旧记录');
+
+  const after = await h.kv.get('trae:acct:trae-old');
+  assert.match(after, /"v":2/, '列表读取后应渐进迁移为 v2');
+  const opened = await __test._openRecord(MASTER_KEY, INFO.trae, after, 'acct:trae-old');
+  assert.equal(opened.label, '旧记录');
 });
 
 test('每个平台都带 INFO 配置，坏记录不会串平台', async (t) => {
