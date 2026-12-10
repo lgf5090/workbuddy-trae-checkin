@@ -359,3 +359,49 @@ test('豆包请求使用当前全局 clientVersion，忽略账号里的旧值', 
   assert.equal(res.status, 200);
   assert.equal(seenVersion, '2.33.5', '应使用当前 UPSTREAM_VERSIONS，而不是账号旧值');
 });
+
+test('豆包重复添加先回退再走索引合并，删除账号会清理索引', async (t) => {
+  const h = await createHarness({ outbound: doubaoMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('doubao', {
+    id: 'doubao-dedup',
+    label: '去重号',
+    kind: 'doubao',
+    cookie: 'sessionid=dedup-session',
+    autoClaim: false,
+    lastState: 'new',
+    noClaimDate: '',
+  });
+
+  const add = () =>
+    h.fetch('/doubao/api/add', {
+      method: 'POST',
+      headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+      body: JSON.stringify({ cookie: 'sessionid=dedup-session', label: '去重号' }),
+    });
+
+  // 第一次：老记录没有索引，回退全表扫描命中后合并，并补写索引
+  const r1 = await (await add()).json();
+  assert.equal(r1.account.id, 'doubao-dedup');
+  assert.equal((await h.kv.list({ prefix: 'doubao:idx:' })).keys.length, 1);
+
+  // 第二次：索引命中，仍然合并到同一条记录
+  const r2 = await (await add()).json();
+  assert.equal(r2.account.id, 'doubao-dedup');
+  const list = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.count, 1);
+
+  // 删除账号必须同时清理索引，否则下次添加会被指向已删除的 id
+  const del = await h.fetch('/doubao/api/remove', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'doubao-dedup' }),
+  });
+  assert.equal(del.status, 200);
+  assert.equal((await h.kv.list({ prefix: 'doubao:idx:' })).keys.length, 0);
+
+  // 索引清理后再添加同样的 Cookie 会建成新账号，而不是复活旧 id
+  const r3 = await (await add()).json();
+  assert.notEqual(r3.account.id, 'doubao-dedup');
+});

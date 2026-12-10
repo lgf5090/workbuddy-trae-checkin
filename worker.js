@@ -20,7 +20,8 @@
  * 签到策略：
  *   默认「先查后签」——本地记着今天已签、或服务端状态已是 checked，就直接跳过，
  *   不再提交 claim；只有「强制重签」才会忽略这些判断重新提交一次。
- *   每次运行的结果会按天写进 stat:YYYY-MM，统计页只读这份记录，不额外打平台接口。
+ *   每次运行的结果会按天写进 stat:YYYY-MM-DD（旧版整月键继续兼容读取），
+ *   统计页只读这份记录，不额外打平台接口。
  *
  * 环境绑定（四个平台共用一个 KV，按 trae: / wb: / qoder: / doubao: 前缀隔离）：
  *
@@ -449,6 +450,7 @@ function mergeFailStreak(target, state, patch) {
  */
 function makePlatformKit(spec) {
   const { kv, masterKey, info, selfPrefix, signin, fields, listHooks } = spec;
+  const indexOf = spec.indexOf || null;
   const acctKey = (id) => `acct:${id}`;
   const deletedKey = (id) => `deleted:${id}`;
   const ACCT_PREFIX = acctKey('');
@@ -457,6 +459,34 @@ function makePlatformKit(spec) {
   // 解密允许历史密钥：轮换 MASTER_KEY 后，旧记录仍能读，写入继续用当前密钥
   const openRecord = async (env, text, aad) =>
     (await _openRecordWithKeys([masterKey(env), ...oldMasterKeys(env)], info, text, aad)).obj;
+
+  /* 去重索引：把稳定标识（uid / sessionid）哈希后映射到账号 id。
+     新增/更新账号时维护；查重先查索引，未命中再回退全量解密（兼容老数据）。 */
+  async function indexKey(kind, value) {
+    const digest = await crypto.subtle.digest('SHA-256', _enc.encode(String(value)));
+    return 'idx:' + kind + ':' + b64urlEncode(digest).slice(0, 32);
+  }
+  async function indexPut(env, kind, value, id) {
+    if (!value) return;
+    try {
+      const key = await indexKey(kind, value);
+      // 索引已经指向同一个账号就不重复写：签到会多次 putAccount，
+      // 每次都写索引会让 KV 日写入配额成倍放大（免费版 1000 次/天）。
+      if ((await kv(env).get(key)) === String(id)) return;
+      await kv(env).put(key, String(id));
+    } catch { /* 索引是旁路，失败不影响账号本身 */ }
+  }
+  async function indexDelete(env, kind, value) {
+    if (!value) return;
+    await kv(env).delete(await indexKey(kind, value)).catch(() => null);
+  }
+  async function findByIndex(env, kind, value) {
+    if (!value) return null;
+    const id = await kv(env).get(await indexKey(kind, value)).catch(() => null);
+    if (!id) return null;
+    const acct = await getAccount(env, id).catch(() => null);
+    return acct;
+  }
 
   /** 以 KV.list 为准：索引键在并发写入下会丢账号，账号键本身不会 */
   async function listAccounts(env) {
@@ -577,9 +607,8 @@ function makePlatformKit(spec) {
   }
 
   /**
-   * 从 stat:YYYY-MM 里算每个账号的连续签到天数（只读 KV，不打平台接口）。
-   * 统计键本来就按天按账号存状态，顺手给列表/信息弹窗补「连签」，
-   * 这样没有平台连签字段的 Trae/Qoder 也能显示真实天数。
+   * 连续签到天数：旧格式读 3 个月的整月明细，新格式读月度成功位图。
+   * 位图一个月一个键，recordStats 只改成功那一位，不再重写整月明细。
    */
   async function statStreaks(env, now = Date.now()) {
     const today = bjDay(now);
@@ -590,8 +619,26 @@ function makePlatformKit(spec) {
       cur.setUTCDate(1);
       cur.setUTCMonth(cur.getUTCMonth() - 1);
     }
-    const boxes = await Promise.all(months.map((m) => kv(env).get('stat:' + m).catch(() => null)));
+    const [boxes, bitmaps, todayBox] = await Promise.all([
+      Promise.all(months.map((m) => kv(env).get('stat:' + m).catch(() => null))),
+      Promise.all(months.map((m) => kv(env).get('statok:' + m).catch(() => null))),
+      // 今天的日键是最新明细：位图写失败或尚未传播时用它兜底
+      kv(env).get('stat:' + today).catch(() => null),
+    ]);
     const okDays = new Map(); // id -> Set(YYYY-MM-DD)
+    const mark = (id, day) => {
+      let set = okDays.get(id);
+      if (!set) okDays.set(id, (set = new Set()));
+      set.add(day);
+    };
+    const markBox = (box, day) => {
+      for (const [id, v] of Object.entries(box)) {
+        if (id === '__at') continue;
+        const st = String((Array.isArray(v) ? v[0] : '') || '');
+        if (STAT_OK_STATES.has(st)) mark(id, day);
+      }
+    };
+    // 旧格式：stat:YYYY-MM = { [day]: { [id]: [state, ...] } }
     for (const raw of boxes) {
       if (!raw) continue;
       let box;
@@ -602,14 +649,30 @@ function makePlatformKit(spec) {
       }
       for (const [day, bucket] of Object.entries(box)) {
         if (!bucket || typeof bucket !== 'object') continue;
-        for (const [id, v] of Object.entries(bucket)) {
-          const st = String((Array.isArray(v) ? v[0] : '') || '');
-          if (!STAT_OK_STATES.has(st)) continue;
-          let set = okDays.get(id);
-          if (!set) okDays.set(id, (set = new Set()));
-          set.add(day);
+        markBox(bucket, day);
+      }
+    }
+    // 新格式：statok:YYYY-MM = { [id]: '0101...' }，下标 0 是 1 号
+    bitmaps.forEach((raw, i) => {
+      if (!raw) return;
+      let box;
+      try {
+        box = JSON.parse(raw) || {};
+      } catch {
+        return;
+      }
+      for (const [id, bits] of Object.entries(box)) {
+        if (id === '__at') continue;
+        const s = String(bits || '');
+        for (let d = 0; d < s.length && d < 31; d++) {
+          if (s[d] === '1') mark(id, `${months[i]}-${String(d + 1).padStart(2, '0')}`);
         }
       }
+    });
+    if (todayBox) {
+      try {
+        markBox(JSON.parse(todayBox) || {}, today);
+      } catch { /* 坏数据忽略 */ }
     }
     const out = new Map();
     for (const [id, set] of okDays) {
@@ -639,41 +702,91 @@ function makePlatformKit(spec) {
     if (size() > 1000) meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
     if (size() > 1000) meta = { ...meta, lastMsg: '' };
     await kv(env).put(key, text, { metadata: meta });
+    // 维护去重索引：令牌轮换不影响稳定 uid / sessionid；失败不影响账号本身
+    if (indexOf) {
+      try {
+        for (const it of indexOf(acct) || []) await indexPut(env, it.kind, it.value, acct.id);
+      } catch { /* 索引是旁路 */ }
+    }
     return true;
   }
 
   /**
-   * 每日统计埋点：只记结果不记令牌，一条 stat:YYYY-MM 里按天按账号存
-   *   [状态, 当日到账, 余额, 备注]
-   * 只有 Trae 拿得到真实余额（usage_summary），其它平台第 3 列留空，
-   * 别把「本期累计 / 累计领取」当成余额写进来。
-   * 一个月一条键，读统计最多翻 3~4 个键，不会把 KV 读配额打满。
+   * 月度成功位图：只给连签用，记录「这一天成功过」。
+   * 值形如 { [id]: '0101...' }（下标 0 是 1 号），一个月一个键，
+   * 不会随着月份里的明细增长而变大。
    */
-  async function recordStats(env, results, day = bjDay()) {
-    // busy 只是「这轮没轮到」，不能覆盖当天已有的签到状态
-    const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy');
-    if (!rows.length) return;
-    const key = 'stat:' + day.slice(0, 7);
-    // 整月数据是「读整块 → 合并 → 写回」，多轮并发会互相覆盖，用 KV 锁串行化
+  async function recordStatOk(env, day, rows) {
+    const ids = Array.from(
+      new Set(
+        rows
+          .filter((r) => STAT_OK_STATES.has(String(r.state || '')))
+          .map((r) => String(r.id))
+      )
+    );
+    if (!ids.length) return;
+    const index = Number(day.slice(8, 10)) - 1;
+    if (!(index >= 0 && index <= 30)) return;
+    const key = 'statok:' + day.slice(0, 7);
     const apply = async () => {
       let box = {};
       const raw = await kv(env).get(key);
       if (raw) {
         try { box = JSON.parse(raw) || {}; } catch { box = {}; }
       }
-      const bucket = box[day] || (box[day] = {});
+      let changed = false;
+      for (const id of ids) {
+        let bits = String(box[id] || '');
+        if (bits.length < 31) bits = bits.padEnd(31, '0');
+        if (bits[index] === '1') continue;
+        box[id] = bits.slice(0, index) + '1' + bits.slice(index + 1);
+        changed = true;
+      }
+      if (!changed) return;
+      box.__at = Date.now();
+      await kv(env).put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
+    };
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await new Promise((r) => setTimeout(r, 200 * attempt));
+        const locked = await withKvLock(kv(env), key, apply, 15000);
+        if (!locked.busy) return;
+      }
+      // 位图抢不到锁也没关系：statStreaks 会直接读今天的日键兜底。
+    } catch { /* 连签是旁路 */ }
+  }
+
+  /**
+   * 每日统计埋点：只记结果不记令牌。
+   * 新格式按天一条 stat:YYYY-MM-DD，值为 { [id]: [状态, 当日到账, 余额, 备注] }，
+   * 写入只影响当天，不再重写整月明细；旧格式 stat:YYYY-MM 仍能读取。
+   * 只有 Trae 拿得到真实余额（usage_summary），其它平台第 3 列留空，
+   * 别把「本期累计 / 累计领取」当成余额写进来。
+   */
+  async function recordStats(env, results, day = bjDay()) {
+    // busy 只是「这轮没轮到」，不能覆盖当天已有的签到状态
+    const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy');
+    if (!rows.length) return;
+    const key = 'stat:' + day;
+    // 只读改写当天：账号多时也只是一天的数据，不会随月份增长
+    const apply = async () => {
+      let box = {};
+      const raw = await kv(env).get(key);
+      if (raw) {
+        try { box = JSON.parse(raw) || {}; } catch { box = {}; }
+      }
       for (const r of rows) {
         const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
         // 余额缺失（例如这一轮只是「已签跳过」）别当 0 记：Number(null) 会变成 0
         const bal = r.credits == null ? NaN : Number(r.credits);
         const label = String(r.label || '').slice(0, 40);
-        const prev = bucket[r.id];
+        const prev = box[r.id];
         const prevPt = prev ? Number(prev[1]) || 0 : 0;
         const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
         const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
         // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
         // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
-        bucket[r.id] = [
+        box[r.id] = [
           mergeStatState(prev ? prev[0] : '', r.state),
           Math.max(prevPt, pt),
           balNow == null ? prevBal : balNow,
@@ -690,8 +803,11 @@ function makePlatformKit(spec) {
         locked = await withKvLock(kv(env), key, apply, 15000);
         if (!locked.busy) break;
       }
-      if (!locked.busy) return;
-      // 抢不到整月锁时不再直接丢弃：写一条按天的小 delta，由统计读取时合并。
+      if (!locked.busy) {
+        await recordStatOk(env, day, rows);
+        return;
+      }
+      // 抢不到当天锁时不再直接丢弃：写一条按天的小 delta，由统计读取时合并。
       // 这样极端并发下最多多几个键，不会丢当天结果；delta 8 天后自动过期。
       const at = Date.now();
       const lines = rows.map((r) => {
@@ -708,6 +824,7 @@ function makePlatformKit(spec) {
       await kv(env).put('statd:' + day + ':' + at.toString(36) + '-' + randomHex(3), JSON.stringify({ at, day, rows: lines }), {
         expirationTtl: 8 * 86400,
       });
+      await recordStatOk(env, day, rows);
     } catch {
       /* 统计是旁路，坏了不影响签到 */
     }
@@ -970,9 +1087,15 @@ function makePlatformKit(spec) {
     const body = await readBody(request);
     const id = String(body.id ?? '').trim();
     if (!id) return json({ error: '缺少 id' }, 400);
+    // 删除前先读旧记录：去重索引要靠它清理，否则下次用同一 uid 添加会被索引误导。
+    // 解不开或损坏也照常删除，清索引失败只是旁路。
+    const old = await getAccount(env, id).catch(() => null);
     // 先写短 TTL tombstone，再删记录；正在跑的签到写回时会被 putAccount 拒绝。
     await kv(env).put(deletedKey(id), '1', { expirationTtl: 86400 });
     await kv(env).delete(acctKey(id));
+    if (indexOf && old) {
+      for (const it of indexOf(old) || []) await indexDelete(env, it.kind, it.value);
+    }
     return json({ ok: true, removed: id });
   }
 
@@ -1048,8 +1171,10 @@ function makePlatformKit(spec) {
     listEnabledAccounts,
     getAccount,
     putAccount,
+    findByIndex,
     publicAccount,
     recordStats,
+    statStreaks,
     trackFailStreak,
     withAccountLock,
     runSigninLocked,
@@ -1529,6 +1654,8 @@ const kit = makePlatformKit({
   info: TRAE_INFO,
   selfPrefix: '/trae',
   signin: (env, acct, opts) => signinOne(env, acct, opts),
+  // 稳定用户 id：重复扫码先查索引，未命中再回退全量解密（兼容没写索引的老记录）
+  indexOf: (a) => [{ kind: 'uid', value: a.uid }],
   fields: (a) => ({
     lastCredit: a.lastCredit ?? null,
     // 只有用余额差额（或旧版 claim points）记下的到账才算可信；
@@ -1548,6 +1675,7 @@ const openRecord = kit.openRecord;
 const listAccounts = kit.listAccounts;
 const getAccount = kit.getAccount;
 const putAccount = kit.putAccount;
+const findByIndex = kit.findByIndex;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
@@ -2186,12 +2314,27 @@ async function saveScannedAccount(env, { label, refreshToken, accessToken, devic
   // 同一个账号重复扫码时不要再建一条：按 refreshToken 里的稳定用户 id（老记录没有该字段
   // 就跳过）或完全相同的 refreshToken 判定为同一个账号，只把令牌和设备字段刷新一遍。
   const uid = traeUidFromJwt(rt);
-  for (const meta of await listAccounts(env)) {
-    const old = await getAccount(env, meta.id).catch(() => null);
-    if (!old) continue;
-    const sameUid = !!(uid && old.uid && String(old.uid) === uid);
-    const sameToken = String(old.refreshToken || '') === rt;
-    if (!sameUid && !sameToken) continue;
+  // 先查去重索引（O(1)）；索引可能因并发删除变成过期映射，命中后还要核对 uid。
+  let target = null;
+  if (uid) {
+    const hit = await findByIndex(env, 'uid', uid);
+    if (hit && String(hit.uid || '') === uid) target = hit;
+  }
+  if (!target) {
+    // 老记录没有索引、或只能靠完全相同的 refreshToken 判定：回退全量扫描一次，
+    // 命中后 putAccount 会顺手补上索引，之后再扫码就不用再扫全表。
+    for (const meta of await listAccounts(env)) {
+      const old = await getAccount(env, meta.id).catch(() => null);
+      if (!old) continue;
+      const sameUid = !!(uid && old.uid && String(old.uid) === uid);
+      const sameToken = String(old.refreshToken || '') === rt;
+      if (!sameUid && !sameToken) continue;
+      target = old;
+      break;
+    }
+  }
+  if (target) {
+    const old = target;
     old.refreshToken = rt;
     if (at) old.accessToken = at;
     old.uid = uid || old.uid || '';
@@ -2509,6 +2652,8 @@ const kit = makePlatformKit({
   info: WB_INFO,
   selfPrefix: '/wb',
   signin: (env, acct, opts) => signinOne(env, acct, opts),
+  // 用户 id 只在同地区内视为同一账号（国内版 / 国际版账号互不相通）
+  indexOf: (a) => [{ kind: 'uid:' + regionOf(a.region).key, value: accountUid(a) }],
   fields: (a) => {
     const reg = regionOf(a.region);
     return {
@@ -2526,6 +2671,7 @@ const kit = makePlatformKit({
 const listAccounts = kit.listAccounts;
 const getAccount = kit.getAccount;
 const putAccount = kit.putAccount;
+const findByIndex = kit.findByIndex;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
@@ -2696,15 +2842,27 @@ async function persistAccount(env, { refreshToken, label, accessToken, region = 
   if (!name) name = `${reg.key === 'intl' ? 'WB Intl' : '账号'}-${id.slice(0, 4)}`;
 
   // 同一个人重复扫码不该变成两条记录：accessToken 里的用户标识相同、或 refreshToken 一模一样，
-  // 就认定是老账号，只把令牌换新。
+  // 就认定是老账号，只把令牌换新。先查索引（O(1)），未命中再回退全表（老记录）。
   const uid = accountUid({ accessToken });
-  for (const meta of await listAccounts(env)) {
-    const old = await getAccount(env, meta.id).catch(() => null);
-    if (!old) continue;
-    const sameRegion = regionOf(old.region).key === reg.key;
-    const sameRt = !!refreshToken && old.refreshToken === refreshToken && sameRegion;
-    const sameUser = !!uid && accountUid(old) === uid && sameRegion;
-    if (!sameRt && !sameUser) continue;
+  let target = null;
+  if (uid) {
+    const hit = await findByIndex(env, 'uid:' + reg.key, uid);
+    if (hit && regionOf(hit.region).key === reg.key && accountUid(hit) === uid) target = hit;
+  }
+  if (!target) {
+    for (const meta of await listAccounts(env)) {
+      const old = await getAccount(env, meta.id).catch(() => null);
+      if (!old) continue;
+      const sameRegion = regionOf(old.region).key === reg.key;
+      const sameRt = !!refreshToken && old.refreshToken === refreshToken && sameRegion;
+      const sameUser = !!uid && accountUid(old) === uid && sameRegion;
+      if (!sameRt && !sameUser) continue;
+      target = old;
+      break;
+    }
+  }
+  if (target) {
+    const old = target;
     old.refreshToken = refreshToken;
     if (accessToken) old.accessToken = accessToken;
     if (uid) old.uid = uid;
@@ -3196,6 +3354,8 @@ const kit = makePlatformKit({
   info: QODER_INFO,
   selfPrefix: '/qoder',
   signin: (env, acct, opts) => signinOne(env, acct, opts),
+  // 同一 userId 只在同地区内视为同一账号（国内版 / 国际版各自授权）
+  indexOf: (a) => [{ kind: 'uid:' + regionOf(a.region).key, value: a.userId }],
   fields: (a) => {
     const reg = regionOf(a.region);
     // 账号自带的设备身份只报「有没有配」，不回传 token / type 的值
@@ -3230,6 +3390,7 @@ const openRecord = kit.openRecord;
 const listAccounts = kit.listAccounts;
 const getAccount = kit.getAccount;
 const putAccount = kit.putAccount;
+const findByIndex = kit.findByIndex;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
@@ -3558,15 +3719,31 @@ async function persistAccount(env, { accessToken, refreshToken, userId, email, m
   const uid = String(userId || claims.sub || claims.uid || claims.userId || '').trim();
 
   // 同一个账号重新授权不该多出一条记录：userId + region 相同就只更新令牌。
+  // 先查索引（O(1)），未命中再回退全表（老记录 / 只能靠 refreshToken 判定）。
   if (uid || refreshToken) {
-    for (const meta of await listAccounts(env)) {
-      const old = await getAccount(env, meta.id).catch(() => null);
-      if (!old || regionOf(old.region).key !== reg.key) continue;
-      const oldUid = String(old.userId || jwtClaims(old.accessToken).sub || jwtClaims(old.accessToken).uid || '').trim();
-      // 令牌不是 JWT / 缺少 uid 时，用完全相同的 refreshToken 兜底，避免重复授权建重复账号
-      const sameUid = !!(uid && oldUid === uid);
-      const sameRt = !!(refreshToken && String(old.refreshToken || '') === String(refreshToken));
-      if (!sameUid && !sameRt) continue;
+    let target = null;
+    if (uid) {
+      const hit = await findByIndex(env, 'uid:' + reg.key, uid);
+      if (hit && regionOf(hit.region).key === reg.key) {
+        const hitUid = String(hit.userId || jwtClaims(hit.accessToken).sub || jwtClaims(hit.accessToken).uid || '').trim();
+        if (hitUid === uid) target = hit;
+      }
+    }
+    if (!target) {
+      for (const meta of await listAccounts(env)) {
+        const old = await getAccount(env, meta.id).catch(() => null);
+        if (!old || regionOf(old.region).key !== reg.key) continue;
+        const oldUid = String(old.userId || jwtClaims(old.accessToken).sub || jwtClaims(old.accessToken).uid || '').trim();
+        // 令牌不是 JWT / 缺少 uid 时，用完全相同的 refreshToken 兜底，避免重复授权建重复账号
+        const sameUid = !!(uid && oldUid === uid);
+        const sameRt = !!(refreshToken && String(old.refreshToken || '') === String(refreshToken));
+        if (!sameUid && !sameRt) continue;
+        target = old;
+        break;
+      }
+    }
+    if (target) {
+      const old = target;
       old.accessToken = String(accessToken || '');
       if (refreshToken) old.refreshToken = String(refreshToken || '');
       if (machineId) old.machineId = String(machineId || '');
@@ -4234,6 +4411,14 @@ const kit = makePlatformKit({
   info: DOUBAO_INFO,
   selfPrefix: '/doubao',
   signin: (env, acct, opts) => signinOne(env, acct, opts),
+  // Cookie 里的稳定会话 id；两个字段都建索引，查重时先查索引再回退全表
+  indexOf: (a) => {
+    const p = parseCookie(a.cookie).pairs;
+    return [
+      { kind: 'sid', value: p.sessionid },
+      { kind: 'sid_ss', value: p.sessionid_ss },
+    ];
+  },
   fields: (a) => ({
     kind: a.kind || 'doubao',
     kindName: a.kind === 'work' ? '豆包工作' : '豆包',
@@ -4250,6 +4435,7 @@ const listAccounts = kit.listAccounts;
 const getAccount = kit.getAccount;
 const putAccount = kit.putAccount;
 const publicAccount = kit.publicAccount;
+const findByIndex = kit.findByIndex;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
 const handleRename = kit.handleRename;
@@ -4652,15 +4838,28 @@ async function handleAdd(request, env) {
     String(body.label || '').trim().slice(0, 40) ||
     (kind === 'work' ? '豆包工作-' : '豆包-') + Math.random().toString(16).slice(2, 6);
 
-  // 同一个登录态重复添加时更新旧记录，避免同一账号出现两条（会被重复签到/统计）
-  const existing = (await Promise.all((await listAccounts(env)).map((m) => getAccount(env, m.id).catch(() => null)))).filter(Boolean);
-  const same = existing.find((a) => {
-    const p = parseCookie(a.cookie).pairs;
-    return (
-      (pairs.sessionid && p.sessionid === pairs.sessionid) ||
-      (pairs.sessionid_ss && p.sessionid_ss === pairs.sessionid_ss)
-    );
-  });
+  // 同一个登录态重复添加时更新旧记录，避免同一账号出现两条（会被重复签到/统计）。
+  // 先按 sessionid / sessionid_ss 查去重索引（O(1)），命中后核对当前 Cookie 仍匹配；
+  // 未命中或索引已过期再回退全表扫描（兼容没写索引的老记录）。
+  let same = null;
+  if (pairs.sessionid) {
+    const hit = await findByIndex(env, 'sid', pairs.sessionid);
+    if (hit && parseCookie(hit.cookie).pairs.sessionid === pairs.sessionid) same = hit;
+  }
+  if (!same && pairs.sessionid_ss) {
+    const hit = await findByIndex(env, 'sid_ss', pairs.sessionid_ss);
+    if (hit && parseCookie(hit.cookie).pairs.sessionid_ss === pairs.sessionid_ss) same = hit;
+  }
+  if (!same) {
+    const existing = (await Promise.all((await listAccounts(env)).map((m) => getAccount(env, m.id).catch(() => null)))).filter(Boolean);
+    same = existing.find((a) => {
+      const p = parseCookie(a.cookie).pairs;
+      return (
+        (pairs.sessionid && p.sessionid === pairs.sessionid) ||
+        (pairs.sessionid_ss && p.sessionid_ss === pairs.sessionid_ss)
+      );
+    });
+  }
   if (same) {
     // 先在一份副本上验证新 Cookie：校验失败（token_dead）不能覆盖掉原本有效的登录态，
     // 否则一次误粘贴就会让账号直接变成失效，旧 Cookie 还找不回来。
@@ -6638,7 +6837,7 @@ async function notifyManualFailure(env, platform, res) {
 /* ------------------------------------------------------------------ */
 /* 积分统计                                                            */
 /*                                                                     */
-/* 数据来自各模块签到后写的 stat:YYYY-MM（按天、按账号），这里只做聚合， */
+/* 数据来自各模块签到后写的按天统计键（旧版整月键继续兼容），这里只做聚合， */
 /* 不再回查平台接口，所以打开统计页不会消耗任何签到配额。                */
 /* ------------------------------------------------------------------ */
 
@@ -6669,6 +6868,17 @@ async function readStatMonth(env, platform, month) {
   } catch (e) {
     // 统计是旁路，读坏了不能把整页拖垮；但留一条告警，便于发现 KV 数据损坏
     console.warn('[stats] 读取失败', platform, month, String((e && e.message) || e));
+    return {};
+  }
+}
+
+/** 新格式：stat:YYYY-MM-DD = { [id]: [state, points, balance, label], __at } */
+async function readStatDay(env, platform, day) {
+  try {
+    const raw = await env.KV.get(`${platform}:stat:${day}`);
+    return raw ? JSON.parse(raw) || {} : {};
+  } catch (e) {
+    console.warn('[stats] 读取失败', platform, day, String((e && e.message) || e));
     return {};
   }
 }
@@ -6728,6 +6938,40 @@ async function buildStats(env, days) {
   }
   await Promise.all(jobs);
 
+  // 新格式按天一个键：只读请求区间内的日期；旧的整月键继续兼容。
+  // 日键写入时间按天记下来，后面 delta 判断新旧时用它，别被同月其它天的写入带偏。
+  const dayAt = {};
+  const dayTasks = [];
+  for (const p of STAT_PLATFORMS) {
+    dayAt[p.key] = {};
+    for (const d of list) dayTasks.push({ platform: p.key, day: d });
+  }
+  await runPool(dayTasks, 16, async ({ platform, day }) => {
+    const bucket = await readStatDay(env, platform, day);
+    const ids = Object.keys(bucket).filter((k) => k !== '__at');
+    if (!ids.length) return;
+    const month = day.slice(0, 7);
+    const box = boxes[platform][month] || (boxes[platform][month] = {});
+    const target = box[day] || (box[day] = {});
+    for (const id of ids) {
+      const row = bucket[id];
+      if (!Array.isArray(row)) continue;
+      const prev = target[id];
+      const prevPt = prev ? Number(prev[1]) || 0 : 0;
+      const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
+      const balNow = row[2] == null ? null : Number(row[2]);
+      // 日键比整月快照更新：成功状态不降级，积分取最大，余额/备注以新值为准
+      target[id] = [
+        mergeStatState(prev ? prev[0] : '', row[0]),
+        Math.max(prevPt, Number(row[1]) || 0),
+        Number.isFinite(balNow) ? balNow : prevBal,
+        String(row[3] || '') || (prev ? prev[3] || '' : ''),
+      ];
+    }
+    const at = Number(bucket.__at) || 0;
+    if (at) (dayAt[platform][month] || (dayAt[platform][month] = {}))[day] = at;
+  });
+
   // 合并锁冲突时留下的 delta：积分取最大、余额缺失保留旧值、状态按时间后写覆盖
   await Promise.all(STAT_PLATFORMS.map(async (p) => {
     const deltas = await readStatDeltas(env, p.key, new Set(list));
@@ -6737,7 +6981,9 @@ async function buildStats(env, days) {
       const month = day.slice(0, 7);
       if (!boxes[p.key][month]) boxes[p.key][month] = {};
       const bucket = boxes[p.key][month][day] || (boxes[p.key][month][day] = {});
-      const mainAt = Number(boxes[p.key][month].__at) || 0;
+      const monthAt = Number(boxes[p.key][month].__at) || 0;
+      const dayMainAt = (dayAt[p.key][month] || {})[day] || 0;
+      const mainAt = Math.max(monthAt, dayMainAt);
       const newer = (Number(delta.at) || 0) >= mainAt;
       for (const row of delta.rows) {
         if (!Array.isArray(row) || row.length < 2) continue;
@@ -7996,52 +8242,63 @@ function startRename(el){
   input.addEventListener('blur', function(){ finish(true); });
 }
 
+/* 行内事件统一委托到 document：列表重渲染不再逐行重新绑定，账号多时也不会积累监听器 */
+let _delegatedClicks = false;
 function bindDel(){
-  document.querySelectorAll('[data-del]').forEach(function(b){
-    b.onclick = function(){
-      const parts = b.dataset.del.split('|');
+  if(_delegatedClicks) return;
+  _delegatedClicks = true;
+
+  document.addEventListener('click', function(ev){
+    const t = ev.target;
+    if(!t || !t.closest) return;
+
+    const del = t.closest('[data-del]');
+    if(del){
+      const parts = del.dataset.del.split('|');
       const p = parts[0], id = parts[1];
       uiConfirm('删除这个账号？删除后不可恢复。', function(){
-        const url = API_URL.remove[p];
-        api(url, { method:'POST', body: JSON.stringify({ id:id }) })
+        api(API_URL.remove[p], { method:'POST', body: JSON.stringify({ id:id }) })
           .then(function(){ return load(p); })
           .catch(function(e){ showErr(p, e); });
       });
-    };
-  });
+      return;
+    }
 
-  document.querySelectorAll('[data-more]').forEach(function(b){
-    b.onclick = function(ev){
+    const more = t.closest('[data-more]');
+    if(more){
       ev.stopPropagation();
-      if(window.openRowMenu) window.openRowMenu(b);
-    };
-  });
+      if(window.openRowMenu) window.openRowMenu(more);
+      return;
+    }
 
-  document.querySelectorAll('[data-one]').forEach(function(b){
-    b.onclick = function(){
-      const parts = b.dataset.one.split('|');
+    const one = t.closest('[data-one]');
+    if(one){
+      const parts = one.dataset.one.split('|');
       runAccount(parts[0], parts[1], parts[2] === '1');
-    };
-  });
+      return;
+    }
 
-  document.querySelectorAll('[data-rename]').forEach(function(el){
-    el.onclick = function(ev){ ev.stopPropagation(); startRename(el); };
-  });
+    const ren = t.closest('[data-rename]');
+    if(ren){
+      ev.stopPropagation();
+      startRename(ren);
+      return;
+    }
 
-  document.querySelectorAll('[data-toggle]').forEach(function(cb){
-    cb.onchange = function(){
-      const parts = cb.dataset.toggle.split('|');
-      toggleAccount(parts[0], parts[1], cb.checked, cb);
-    };
-  });
-
-  document.querySelectorAll('[data-page]').forEach(function(b){
-    b.onclick = function(){
-      const parts = b.dataset.page.split('|');
+    const page = t.closest('[data-page]');
+    if(page){
+      const parts = page.dataset.page.split('|');
       const p = parts[0];
       listPage[p] = Number(parts[1]) || 1;
       if(state.data[p]) renderPlatform(p, state.data[p]);
-    };
+    }
+  });
+
+  document.addEventListener('change', function(ev){
+    const cb = ev.target && ev.target.closest && ev.target.closest('[data-toggle]');
+    if(!cb) return;
+    const parts = cb.dataset.toggle.split('|');
+    toggleAccount(parts[0], parts[1], cb.checked, cb);
   });
 
   bindInfo();
@@ -8084,12 +8341,15 @@ function setAllPlatformsEnabled(enabled){
 }
 
 /* 行内「查余额」：只读查询平台最新余额/累计，服务端会顺手写回记录，刷新页面也还在 */
+let _balanceDelegated = false;
 function bindBalance(){
-  document.querySelectorAll('[data-bal]').forEach(function(b){
-    b.onclick = function(){
-      const parts = b.dataset.bal.split('|');
-      refreshBalance(parts[0], parts[1]);
-    };
+  if(_balanceDelegated) return;
+  _balanceDelegated = true;
+  document.addEventListener('click', function(ev){
+    const b = ev.target && ev.target.closest && ev.target.closest('[data-bal]');
+    if(!b) return;
+    const parts = b.dataset.bal.split('|');
+    refreshBalance(parts[0], parts[1]);
   });
 }
 function refreshBalance(p, id){
@@ -8228,20 +8488,24 @@ function bindSort(box, accounts, platform){
 
 /* 「账户信息」弹层：直接用已经拉到本地的 state.data，不额外打接口、不消耗签到配额 */
 const PLATFORM_NAME = { trae:'Trae', wb:'WorkBuddy', qoder:'Qoder', doubao:'豆包' };
+let _infoDelegated = false;
 function bindInfo(){
-  document.querySelectorAll('[data-info]').forEach(function(b){
-    b.onclick = function(){
-      const parts = b.dataset.info.split('|');
-      const p = parts[0], id = parts[1];
-      showAccountInfo(p, id);
-    };
+  if(_infoDelegated) return;
+  _infoDelegated = true;
+  document.addEventListener('click', function(ev){
+    const b = ev.target && ev.target.closest && ev.target.closest('[data-info]');
+    if(!b) return;
+    const parts = b.dataset.info.split('|');
+    showAccountInfo(parts[0], parts[1]);
   });
 }
+let _machineDelegated = false;
 function bindMachine(){
-  document.querySelectorAll('[data-machine]').forEach(function(b){
-    b.onclick = function(){
-      if(window.openMachineModal) window.openMachineModal(b.dataset.machine);
-    };
+  if(_machineDelegated) return;
+  _machineDelegated = true;
+  document.addEventListener('click', function(ev){
+    const b = ev.target && ev.target.closest && ev.target.closest('[data-machine]');
+    if(b && window.openMachineModal) window.openMachineModal(b.dataset.machine);
   });
 }
 function showAccountInfo(p, id){
@@ -8371,10 +8635,17 @@ function refreshAccountInfo(p, id){
     .catch(function(e){ if (msg) msg.textContent = '查询失败：' + (e.message || e); });
 }
 
+let _doubaoOpsDelegated = false;
 function bindDoubaoOps(){
-  document.querySelectorAll('[data-cookie]').forEach(function(b){
-    b.onclick = function(){
-      const id = b.dataset.cookie;
+  if(_doubaoOpsDelegated){ bindInfo(); return; }
+  _doubaoOpsDelegated = true;
+  document.addEventListener('click', function(ev){
+    const t = ev.target;
+    if(!t || !t.closest) return;
+
+    const cookieBtn = t.closest('[data-cookie]');
+    if(cookieBtn){
+      const id = cookieBtn.dataset.cookie;
       uiModal({
         title: '更新豆包 Cookie',
         text: '粘贴新的 Cookie（必须包含 sessionid 或 sessionid_ss）。',
@@ -8387,12 +8658,13 @@ function bindDoubaoOps(){
             .catch(function(e){ showErr('doubao', e); });
         },
       });
-    };
-  });
-  document.querySelectorAll('[data-mode]').forEach(function(b){
-    b.onclick = function(){
-      const id = b.dataset.mode;
-      const on = b.dataset.on === '1';
+      return;
+    }
+
+    const modeBtn = t.closest('[data-mode]');
+    if(modeBtn){
+      const id = modeBtn.dataset.mode;
+      const on = modeBtn.dataset.on === '1';
       const saveMode = function(){
         api('/doubao/api/mode', { method:'POST', body: JSON.stringify({ id:id, autoClaim:!on }) })
           .then(function(){ toast('自动领取已' + (on ? '关闭' : '开启')); return load('doubao'); })
@@ -8403,7 +8675,7 @@ function bindDoubaoOps(){
       } else {
         saveMode();
       }
-    };
+    }
   });
   bindInfo();
 }
@@ -10024,7 +10296,9 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
   let ctxTarget = null;
 
   let ctxTimer = 0;
-  function hideCtx(){
+  function hideCtx(ev){
+    // 事件已委托到 document：点「⋯」时先让它打开菜单，不要被同一次点击立刻关掉
+    if(ev && ev.target && ev.target.closest && ev.target.closest('[data-more]')) return;
     menu.classList.remove('show');
     clearTimeout(ctxTimer);
     ctxTimer = setTimeout(function(){ menu.hidden = true; }, 130);
@@ -11165,4 +11439,5 @@ export const __test = {
   pageAssets,
   runPool,
   withKvLock,
+  makePlatformKit,
 };

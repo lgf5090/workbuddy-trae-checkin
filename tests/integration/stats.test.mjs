@@ -77,3 +77,29 @@ test('/api/stats 会合并抢锁失败时留下的按天 delta', async (t) => {
   assert.equal(trae.ok, 2);
   assert.equal(trae.fail, 0, '成功日不能被后续失败降级');
 });
+
+test('/api/stats 同时兼容旧整月键与新按天键', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+
+  const base = Date.parse(today + 'T00:00:00Z');
+  const yesterday = new Date(base - 86400e3).toISOString().slice(0, 10);
+  // 旧格式：按天嵌在整月键里
+  await h.kv.put(`trae:stat:${yesterday.slice(0, 7)}`, JSON.stringify({
+    [yesterday]: { a1: ['checked', 10, 120, 'A'] },
+  }));
+  // 新格式：当天一条独立日键
+  await h.kv.put(`trae:stat:${today}`, JSON.stringify({
+    a1: ['checked', 5, 110, 'A'],
+    __at: Date.now(),
+  }));
+  await h.kv.put('trae:acct:a1', 'x');
+
+  const { cookie } = await h.login();
+  const data = await (await h.fetch('/api/stats?days=2', { headers: cookieHeader(cookie) })).json();
+  assert.equal(data.summary.today, 5);
+  const trae = data.platforms.find((p) => p.key === 'trae');
+  assert.equal(trae.points, 15);
+  assert.equal(trae.ok, 2);
+  assert.equal(data.accounts[0].points, 15);
+});
