@@ -433,13 +433,13 @@ function makePlatformKit(spec) {
       await kv(env).put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
     };
     try {
-      let locked = await withKvLock(kv(env), key, apply, 15000);
-      if (locked.busy) {
-        // 另一轮签到正在写同一条统计：稍等再抢一次
-        await new Promise((r) => setTimeout(r, 500));
+      let locked = { busy: true };
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await new Promise((r) => setTimeout(r, 300 * attempt));
         locked = await withKvLock(kv(env), key, apply, 15000);
+        if (!locked.busy) break;
       }
-      // 两轮都没抢到锁就放弃本次统计：统计是旁路，绝不能因此报错或拖慢签到
+      // 多轮都没抢到锁就放弃本次统计：统计是旁路，绝不能因此报错或拖慢签到
       if (locked.busy) return;
     } catch {
       /* 统计是旁路，坏了不影响签到 */
@@ -1278,8 +1278,15 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 
   acct.lastRun = now;
 
-  // 4) 限流：换个假设备号也没用，9074 会原样返回，按账号冷却等下轮
-  if (res.code === CODE_RATE || res.status === 429 || res.status >= 500) {
+  // 4) 限流：9074/429 才按账号长冷却；5xx 是上游故障，不能伪装成限流 55 分钟
+  if (res.status >= 500) {
+    acct.cooldownUntil = now + 10 * 60000;
+    acct.lastState = 'error';
+    acct.lastMsg = `上游 5xx（HTTP ${res.status}），10 分钟后重试`;
+    await putAccount(env, acct);
+    return { ...base, state: 'error', msg: acct.lastMsg };
+  }
+  if (res.code === CODE_RATE || res.status === 429) {
     const mins = cooldownMinutes();
     acct.cooldownUntil = now + mins * 60000;
     acct.lastState = 'rate';
@@ -4528,6 +4535,7 @@ function sessionCookie(token, { maxAge = SESSION_TTL, secure = true, clear = fal
 async function _sessionKey(env) {
   // 换 ADMIN_TOKEN 即可让所有旧会话失效；SESSION_SECRET 可单独轮换
   const raw = String(env.SESSION_SECRET || env.ADMIN_TOKEN || env.MASTER_KEY || '');
+  if (!raw) throw new Error('未配置 SESSION_SECRET / ADMIN_TOKEN / MASTER_KEY，无法签发或校验会话');
   const cached = _sessionKeyCache.get(raw);
   if (cached) return cached;
   const digest = await crypto.subtle.digest('SHA-256', _enc.encode(raw));
@@ -4770,7 +4778,7 @@ const QQ_OPENID_HELPER = `#!/usr/bin/env node
  * 连上后用 intents(1<<25) 订阅「私聊 / 群里 @」事件，你给机器人发一条消息，
  * 脚本从事件里取出 author.user_openid 打印出来，然后自己退出。
  *
- * 只依赖 Node 18+（内置 fetch 和 WebSocket）。
+ * 只依赖 Node 22+（内置 fetch 和默认启用的全局 WebSocket）。Node 18/20 需自行安装 ws/undici。
  */
 import readline from 'node:readline';
 
@@ -5477,8 +5485,11 @@ function summarizeResult(result) {
 
 /** 兼容旧调用：只要文本 */
 
-async function notifyRun(env, result) {
+async function notifyRun(env, result, only = null) {
   const ch = await notifyChannels(env);
+  if (only && only.length) {
+    for (const k of Object.keys(ch)) if (!only.includes(k)) delete ch[k];
+  }
   if (!ch.telegram && !ch.qq && !ch.bark && !ch.email) return { skipped: true };
 
   const summary = summarizeResult(result);
@@ -6352,10 +6363,13 @@ function login(password){
 }
 
 let traeWatch = null;
+let traeWin = null;
 let wbWin = null, qoderWin = null;
 
 function logout(msg, notifyServer){
   if(traeWatch){ clearInterval(traeWatch); traeWatch = null; }
+  try { if(traeWin && !traeWin.closed) traeWin.close(); } catch(e){}
+  traeWin = null;
   try { if(wbWin && !wbWin.closed) wbWin.close(); } catch(e){}
   try { if(qoderWin && !qoderWin.closed) qoderWin.close(); } catch(e){}
   wbWin = null; qoderWin = null;
@@ -7169,7 +7183,7 @@ function renderStats(d){
   const ps = d.platforms || [];
   const rows = d.days || [];
   const accs = d.accounts || [];
-  if(!rows.length){ box.innerHTML = '<div class="empty">还没有统计数据</div>'; return; }
+  if(!rows.length){ box.innerHTML = '<div class="empty">还没有统计数据</div>'; $('#cntStats').textContent = '0'; return; }
 
   // 按平台筛选（点图例切换）重算图表用的每日行、饼图用的平台列表/总量、排行用的账号列表
   const shownKeys = ['trae','wb','qoder','doubao'].filter(function(k){ return !statHidden[k]; });
@@ -7497,6 +7511,8 @@ function startTraeQr(){
   $('#traeQrErr').textContent = '';
   // 先同步开空窗口，避免接口返回后再 window.open 被浏览器拦截。
   const w = window.open('about:blank', 'trae-login', 'width=520,height=820');
+  traeWin = w || null;
+  try { if(w) w.opener = null; } catch(e){}
   return api('/trae/api/login/start', { method:'POST', body: '{}' })
     .then(function(d){
       let opened = false;
@@ -7512,6 +7528,7 @@ function startTraeQr(){
           if(!w || w.closed){
             clearInterval(traeWatch);
             traeWatch = null;
+            traeWin = null;
             $('#traeQrUrl').focus();
           }
         }, 1200);
@@ -7581,6 +7598,7 @@ $('#wbQr').onclick = function(){
   /* 先同步开一个空窗口：官方登录页禁止被内嵌，只能整页打开；
      又因为后面要等接口返回，异步里再开窗会被弹窗拦截 */
   const win = wbWin = window.open('about:blank', 'wb-login', 'width=640,height=880');
+  try { if(win) win.opener = null; } catch(e){}
 
   api('/wb/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
     .then(function(d){
@@ -7643,6 +7661,7 @@ function bindQoderAdd(sel, region, regionName){
 
     /* 同步先开空窗口，避免接口返回后再开被拦截 */
     const win = qoderWin = window.open('about:blank', 'qoder-login', 'width=640,height=880');
+    try { if(win) win.opener = null; } catch(e){}
 
     api('/qoder/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
       .then(function(d){
@@ -7729,7 +7748,7 @@ bindDoubaoAdd();
 /* ---------------- 事件绑定 ---------------- */
 
 $('#loginbtn').onclick = function(){ login($('#pwd').value); };
-$('#pwd').onkeydown = function(e){ if(e.key === 'Enter') login($('#pwd').value); };
+$('#pwd').onkeydown = function(e){ if(e.key === 'Enter' && !$('#loginbtn').disabled) login($('#pwd').value); };
 $('#logout').onclick = function(){ uiConfirm('退出登录？', function(){ logout(''); }); };
 /* ---------------- 通用弹窗：确认 / 长文本输入 ---------------- */
 let uiModalCleanup = null;
@@ -8063,7 +8082,7 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
     testBtn.disabled = true;
     document.getElementById('nvMsg').textContent = '发送中…';
     nvSave()
-      .then(function(){ return api('/api/notify/test', { method:'POST', body:'{}' }); })
+      .then(function(){ return api('/api/notify/test?channel=' + encodeURIComponent(prefix), { method:'POST', body:'{}' }); })
       .then(function(d){
         document.getElementById('nvMsg').textContent = d.errors && d.errors.length
           ? '部分失败：' + d.errors.join('；')
@@ -8998,6 +9017,10 @@ export default {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         const ch = await notifyChannels(env);
+        const only = String(new URL(request.url).searchParams.get('channel') || '').trim();
+        if (only && !ch[only]) {
+          return json({ error: '指定渠道未配置：' + only }, 400);
+        }
         if (!Object.keys(ch).length) {
           return json({ error: '还没有配置通知渠道：先在页面里把 Telegram、QQ 机器人、Bark 或邮箱填好' }, 400);
         }
@@ -9011,8 +9034,8 @@ export default {
           ] },
           doubao: { results: [{ label: '示例豆包', state: 'checked', msg: '领取成功 +200 额度' }] },
         };
-        const r = await notifyRun(env, demo);
-        return json({ ...r, channels: Object.keys(ch) });
+        const r = await notifyRun(env, demo, only ? [only] : null);
+        return json({ ...r, channels: only ? [only] : Object.keys(ch) });
       }
 
       // 平台命名空间：/trae/api/* → 模块内的 /api/*

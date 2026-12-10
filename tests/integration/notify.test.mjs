@@ -96,6 +96,21 @@ test('/api/notify/test 会真实调用已配置渠道的 outbound fetch', async 
   assert.equal(data.errors, undefined);
 });
 
+test('/api/notify/test?channel=bark 只测试指定渠道', async (t) => {
+  const h = await createHarness({ outbound: notifyOutbound });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  assert.equal((await saveConfig(h, cookie, FULL)).status, 200);
+
+  const res = await h.fetch('/api/notify/test?channel=bark', {
+    method: 'POST',
+    headers: cookieHeader(cookie),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.deepEqual(data.channels, ['bark']);
+});
+
 test('/api/notify 拒绝内网 Bark 服务器', async (t) => {
   const h = await createHarness({ outbound: notifyOutbound });
   t.after(() => h.dispose());

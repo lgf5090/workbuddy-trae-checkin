@@ -33,11 +33,12 @@ function defaultOutbound(request) {
   });
 }
 
-export async function createHarness({ bindings = {}, outbound = defaultOutbound } = {}) {
+export async function createHarness({ bindings = {}, outbound = defaultOutbound, origin = 'https://worker.test' } = {}) {
   let mf;
+  const selfHost = new URL(origin).hostname;
   const outboundService = async (request) => {
     const url = new URL(request.url);
-    if (url.hostname === 'worker.test') {
+    if (url.hostname === selfHost) {
       // 让 Worker 对自身 origin 的 fetch 回到同一个 Miniflare 实例，
       // 这样可以真实验证 /api/run 的自请求路径，而不是只测本地降级。
       return mf.dispatchFetch(request.url, request);
@@ -59,7 +60,7 @@ export async function createHarness({ bindings = {}, outbound = defaultOutbound 
   const env = await mf.getBindings();
 
   async function fetch(pathname, init = {}) {
-    return mf.dispatchFetch('https://worker.test' + pathname, init);
+    return mf.dispatchFetch(origin + pathname, init);
   }
 
   async function login(password = ADMIN_TOKEN) {

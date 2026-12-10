@@ -77,7 +77,7 @@ test('Trae 已签状态查询会跳过 claim', async (t) => {
   assert.equal(data.state, 'already');
 });
 
-test('Trae 上游 5xx 进入冷却而不是 token_dead', async (t) => {
+test('Trae 上游 5xx 记为可重试错误而不是 token_dead', async (t) => {
   const h = await createHarness({ outbound: traeMock({ claimStatus: 500 }) });
   t.after(() => h.dispose());
   const { cookie } = await h.login();
@@ -97,5 +97,6 @@ test('Trae 上游 5xx 进入冷却而不是 token_dead', async (t) => {
   });
   assert.equal(res.status, 200);
   const data = await res.json();
-  assert.equal(data.state, 'rate');
+  assert.equal(data.state, 'error');
+  assert.match(data.msg, /5xx|上游/);
 });
