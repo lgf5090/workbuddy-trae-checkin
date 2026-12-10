@@ -55,8 +55,60 @@ test('WorkBuddy 单账号签到：状态查询 + daily-checkin + 回查', async 
   assert.equal(list.accounts[0].total, 30);
 });
 
-test('WorkBuddy 429 应进入冷却而不是普通 error', async (t) => {
+test('WorkBuddy 上游没返回到账金额时记「未知」而不是 +0', async (t) => {
+  let checked = false;
   const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/v2/billing/meter/checkin-activity-status') {
+        return jsonResponse({
+          code: 0,
+          data: { checked_in_today: checked, streak_days: 4, total_credits: 40 },
+        });
+      }
+      if (u.pathname === '/v2/billing/meter/daily-checkin') {
+        checked = true;
+        // 真实场景里字段可能缺席：不能把「没返回」当成「到账 0」
+        return jsonResponse({ code: 0, data: {} });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('wb', {
+    id: 'wb-nocredit',
+    label: 'WB 无金额',
+    region: 'cn',
+    accessToken: futureJwt({ sub: 'wb3' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/wb/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'wb-nocredit' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, null);
+  assert.match(data.msg, /未返回到账金额/);
+  assert.equal(data.total, 40);
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, true);
+  assert.equal(list.accounts[0].lastCredit, null, '缺字段不能写成 0');
+
+  // 实时查询只更新连签/本期，不返回假的余额
+  const info = await (await h.fetch('/wb/api/info?id=wb-nocredit', { headers: cookieHeader(cookie) })).json();
+  assert.equal(info.ok, true);
+  assert.equal(info.streak, 4);
+  assert.equal(info.total, 40);
+  assert.equal(info.credits, undefined);
+});
+
+test('WorkBuddy 429 应进入冷却而不是普通 error', async (t) => {  const h = await createHarness({
     outbound: async (request) => {
       const u = new URL(request.url);
       if (u.pathname === '/v2/billing/meter/checkin-activity-status') {

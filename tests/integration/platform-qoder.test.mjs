@@ -114,6 +114,42 @@ test('Qoder claim 响应包在 data 里也能确认成功', async (t) => {
   assert.equal(data.points, 100);
 });
 
+test('Qoder 上游没返回到账额度时记「未知」而不是 +0', async (t) => {
+  const h = await createHarness({
+    outbound: qoderMock({ claimBody: { status: 'CLAIMED' }, rowExtra: { benefit: null } }),
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, null);
+  assert.match(data.msg, /未返回到账额度/);
+
+  const list = await (await h.fetch('/qoder/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, true);
+  assert.equal(list.accounts[0].lastCredit, null, '缺字段不能写成 0');
+  assert.equal(list.accounts[0].totalCredit, 0, '累计领取不能被 0 额度改动');
+});
+
+test('Qoder inspect 用和签到相同的口径判定今日已领', async (t) => {
+  const h = await createHarness({ outbound: qoderMock({ campaignStatus: 'CLAIMED' }) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/inspect?id=qoder-1', { headers: cookieHeader(cookie) });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.checkedToday, true);
+});
+
 test('Qoder claim 的 BLOCKED 包在 data 里仍按拦截处理', async (t) => {
   const h = await createHarness({
     outbound: qoderMock({

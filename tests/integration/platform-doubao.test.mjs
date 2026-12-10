@@ -69,6 +69,54 @@ test('豆包开启自动领取后签到成功', async (t) => {
   assert.equal(list.accounts[0].lastCredit, 20);
 });
 
+test('豆包上游没返回到账额度时记「未知」而不是 +0', async (t) => {
+  let claimed = false;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/alice/user/launch') {
+        return jsonResponse({ code: 0, data: { ug_campaign_info: { campaign_group_code: 'g1' } } });
+      }
+      if (u.pathname.endsWith('/landing/checkin')) {
+        claimed = true;
+        // 回执没有 reward_amount，活动详情也没有 reward 字段
+        return jsonResponse({ code: 0, data: { checked_in: true } });
+      }
+      if (u.pathname.startsWith('/alice/ug/campaign/')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            campaigns: [{
+              campaign_code: 't1',
+              campaign_group_code: 'g1',
+              daily_checkin: { checked_in_today: claimed, continuous_days: 1 },
+            }],
+          },
+        });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedDoubao(h);
+
+  const res = await h.fetch('/doubao/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'doubao-1' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, null);
+  assert.match(data.msg, /未返回到账额度/);
+
+  const list = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, true);
+  assert.equal(list.accounts[0].lastCredit, null, '缺字段不能写成 0');
+  assert.equal(list.accounts[0].totalCredit, 0, '累计领取不能被未知额度改动');
+});
+
 test('豆包未开启自动领取时只查询，不提交 claim', async (t) => {
   const h = await createHarness({ outbound: doubaoMock() });
   t.after(() => h.dispose());

@@ -734,14 +734,29 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 | **Trae「本次」全为“—”、余额口径错误** | ✅ 已修复 | 按真实接口契约拆分：`本次 = status.credits + status.extra_credits`（每日奖励额度），`余额 = usage_summary.total_amount - consumed_amount`（`pay/ide_user_ent_usage`，失败回退 entitlement 包求和）；`claim` 成功响应只有 `code/message`，不再读不存在的 `data.points`。老记录（`lastOkDate=今天`、`lastCredit` 为空）在跳过分支补查一次并落盘，余额按 `balanceAt` 每 6 小时校准；页面加载时对这类记录自动补查一次（只读 status/余额，不会重复 claim） |
 | stats 整月 JSON 写放大 | 🟢 设计保留 | 月键聚合保证统计读取不放大；锁冲突已用 delta 兜底，分片留作大规模账号的后续优化 |
 
-### 12.4 最终验证结果
+### 12.4 其他模块同类问题复查（2026-12-10）
+
+按 Trae「本次/余额」同一口径复查 WorkBuddy / Qoder / 豆包 / 共用前端，确认并修复：
+
+| 模块 | 同类问题 | 状态 | 落地方式 |
+|---|---|---|---|
+| WorkBuddy | `daily-checkin` 没回 `data.credit` 时被 `Number(...) || 0` 记成「+0 积分」 | ✅ 已修复 | 缺失解析为 `null`，提示「签到成功（上游未返回到账金额）」；`lastCredit` 不被 0 覆盖；`/wb/api/info` 补返 `streak/total` |
+| Qoder | claim 与活动行都没给额度时记「领取成功 +0 credits」 | ✅ 已修复 | 缺失解析为 `null`，累计领取不增加；`/qoder/api/inspect` 新增 `checkedToday`（与签到同口径，营销卡不算） |
+| 豆包 | 活动/回执都没有 `reward_amount` 时按「+0 额度」 | ✅ 已修复 | `collectTasks` 与 claim 都区分「缺失」与「0」；未开自动领取时弹窗显示「待领额度」而非「本次到账」 |
+| 共用 UI | 账户信息弹窗把 Qoder 累计领取 / WB 本期累计写成「余额/积分」 | ✅ 已修复 | 按平台拆标签：Trae 余额、WB 本期累计、Qoder 累计领取、豆包 活动余额 + 累计领取 |
+| 共用 UI | 运行结果把累计/本期写进 `a.credits`，列表与弹窗短暂错位 | ✅ 已修复 | `applyLiveNumbers` 只让 Trae 的 `credits` 进 `a.credits`；Qoder/豆包改用 `totalCredit` |
+| 统计 | `recordStats` 第 3 列叫「余额」，但 WB/Qoder/豆包上报的是本期/累计 | ✅ 已修复 | 运行结果不再把累计当余额上报；该列现在只有 Trae 有值（统计页本来就没有渲染这一列） |
+| 保留 | Trae `claim` 仍兼容读 `data.points` | 🟢 保留 | 仅作为旧版本 fallback，优先用 `status.reward` |
+| 保留 | 豆包 `available` 会把待领额度写进 `lastCredit` | 🟢 保留 | UI 已按「待领额度」标注，不当作已到账 |
+
+### 12.5 最终验证结果
 
 - `npm run test:unit`：**29 passed / 0 failed**。
-- `npm run test:integration`：**55 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
-- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（94,022 字符通过）。
+- `npm run test:integration`：**59 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
+- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（94,780 字符通过）。
 - `node --check worker.js`：通过。
 - `wrangler deploy --dry-run`：配置解析通过，输出 413.24 KiB / gzip 115.39 KiB，识别 `KV` 与 `LOGIN_LIMITER` 绑定。
-- `npm test` 全量约 80s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区与元数据保留、Trae 无 code 401、并发令牌、HMAC 自请求、7 账号分片、无 INTERNAL_SECRET 兜底、边缘限流、统计 delta、run-one 并发锁、Trae 真实积分契约（claim 无 points / status 为每日额度 / balance 取 usage_summary）。
+- `npm test` 全量约 85s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区与元数据保留、Trae 无 code 401、并发令牌、HMAC 自请求、7 账号分片、无 INTERNAL_SECRET 兜底、边缘限流、统计 delta、run-one 并发锁、Trae 真实积分契约（claim 无 points / status 为每日额度 / balance 取 usage_summary）、WB/Qoder/豆包「上游未返回到账额度」不记成 +0、Qoder inspect 已领判定。
 - 真机浏览器验证（`http://127.0.0.1:8799`，Miniflare 预览 + 预置演示账号）：
   1. 登录、四平台列表、Tab 切换：PASS，控制台无错误。
   2. 统计页 KPI/图表/排行、通知弹窗掩码与 Esc 关闭：PASS，控制台无错误。
@@ -755,4 +770,9 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
   7. Trae「本次/余额」真机验证（Miniflare 预览 + mock 上游走真实契约：status `150+50`、claim 只回 `code/message`、balance `1100-800=300`）：
      - 老记录（今天已签、`lastCredit` 为空、余额残留旧值 449.29）：打开页面即自动补查，行显示「已签 / +200 / 300」，按钮保持灰色不再重复签到。
      - 新账号「Trae 待签」：点击签到后 150ms 内按钮变灰，状态「已签 +200 积分」，「本次 +200」「余额 300」，列表刷新后保持一致。
+  8. 四平台账户信息弹窗字段口径真机验证（同一预览环境）：
+     - Trae：「余额 300 / 本次到账 200」，不再出现「余额/积分」混称。
+     - WorkBuddy：「本期累计 66 / 连签 5 天」；点「实时查询最新」后更新为「本期累计 1200 / 连签 12 天」，页脚显示已刷新时间。
+     - Qoder：「累计领取 600 / 本次到账 100」，不再把累计写成余额。
+     - 豆包（未开自动领取）：「累计领取 88 / 待领额度 20」，不再写成「本次到账」。
 - 未验证：真实 Trae/WorkBuddy/Qoder/豆包账号的签到兼容性、真实 Telegram/QQ/Bark/邮件发送、Cloudflare 生产 KV 最终一致性/子请求配额/15 分钟墙钟限制、Trae 服务端日界、QQ 真实网关断线重连。仍以报告第八节“需真实上游确认”为准。

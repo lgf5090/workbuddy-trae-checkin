@@ -466,6 +466,8 @@ function makePlatformKit(spec) {
   /**
    * 每日统计埋点：只记结果不记令牌，一条 stat:YYYY-MM 里按天按账号存
    *   [状态, 当日到账, 余额, 备注]
+   * 只有 Trae 拿得到真实余额（usage_summary），其它平台第 3 列留空，
+   * 别把「本期累计 / 累计领取」当成余额写进来。
    * 一个月一条键，读统计最多翻 3~4 个键，不会把 KV 读配额打满。
    */
   async function recordStats(env, results, day = bjDay()) {
@@ -2280,7 +2282,13 @@ const kit = makePlatformKit({
   signin: (env, acct, opts) => signinOne(env, acct, opts),
   fields: (a) => {
     const reg = regionOf(a.region);
-    return { region: reg.key, regionName: reg.name, streak: a.streak ?? null, total: a.total ?? null };
+    return {
+      region: reg.key,
+      regionName: reg.name,
+      streak: a.streak ?? null,
+      total: a.total ?? null,
+      lastCredit: a.lastCredit ?? null,
+    };
   },
 });
 
@@ -2514,10 +2522,14 @@ async function doCheckin(at, region = REGIONS.cn) {
     return { state: 'rate', code: json?.code, msg: json?.msg || '请求过于频繁' };
   }
   if (json?.code === 0) {
-    return { state: 'checked', credit: Number(json.data?.credit) || 0, raw: json.data };
+    // 上游没回传到账金额时给 null：0 是「到账 0」，缺字段是「不知道」，不能混成一个数
+    const raw = json.data?.credit;
+    const n = Number(raw);
+    const credit = raw == null || raw === '' || !Number.isFinite(n) ? null : n;
+    return { state: 'checked', credit, raw: json.data };
   }
   if (json?.code === 10001) {
-    return { state: 'already', credit: 0 };
+    return { state: 'already', credit: null };
   }
   return { state: 'error', code: json?.code, msg: json?.msg };
 }
@@ -2590,7 +2602,6 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
           streak: acct.streak,
           total: acct.total,
           points: 0,
-          credits: acct.total,
         };
       }
     } catch {
@@ -2639,10 +2650,12 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     acct.lastMsg = '签到被限流（HTTP 429），30 分钟后重试';
   } else {
     acct.lastState = result.state; // 'checked' | 'already'
-    acct.lastMsg = result.state === 'checked' ? `+${result.credit} 积分` : '今日已签';
+    acct.lastMsg = result.state === 'checked'
+      ? (result.credit != null ? `+${result.credit} 积分` : '签到成功（上游未返回到账金额）')
+      : '今日已签';
     acct.lastOkDate = today;
     if (result.state === 'checked') {
-      acct.lastCredit = result.credit;
+      if (result.credit != null) acct.lastCredit = result.credit;
       acct.totalSigned = (acct.totalSigned ?? 0) + 1;
     }
   }
@@ -2655,8 +2668,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     msg: acct.lastMsg,
     streak: acct.streak,
     total: acct.total,
-    points: result.state === 'checked' ? Number(result.credit) || 0 : 0,
-    credits: acct.total,
+    points: result.state === 'checked' ? (result.credit ?? null) : 0,
   };
 }
 
@@ -2770,6 +2782,10 @@ async function handleInfo(request, env) {
       id,
       label: acct.label,
       checkedToday: !!(st.ok && st.data && st.data.checked_in_today === true),
+      // 活动状态接口里的 total_credits 是「本期累计」，streak_days 是连签天数；
+      // WB 没有单独的余额接口，实时查询只更新这两个字段。
+      streak: st.ok ? numOrNull(st.data.streak_days) : null,
+      total: st.ok ? numOrNull(st.data.total_credits) : null,
       raw: st.ok ? sanitizeInspect(st.data) : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     });
@@ -3582,7 +3598,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     const pick = (o) => (o && typeof o === 'object' ? o : {});
     const b1 = pick(body.benefit).amount ?? pick(body.reward).amount ?? body.credits ?? body.creditAmount;
     const b2 = pick(target.benefit).amount ?? pick(target.reward).amount ?? target.credits ?? target.creditAmount;
-    const amount = Number(b1 ?? b2 ?? 0) || 0;
+    const rawAmount = b1 ?? b2;
+    const numAmount = Number(rawAmount);
+    // 上游没给额度时保持 null：别用 0 冒充「本次到账 0 credits」
+    const amount = rawAmount == null || rawAmount === '' || !Number.isFinite(numAmount) ? null : numAmount;
     const typeTag = String(target.actionType || '') !== 'CLAIM_BENEFIT'
       ? '（' + String(target.actionType || '未知类型') + '）'
       : '';
@@ -3594,10 +3613,12 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     } else {
       acct.lastState = 'checked';
       acct.lastOkDate = today;
-      acct.lastCredit = amount;
-      acct.totalCredit = Number(acct.totalCredit || 0) + amount;
+      if (amount != null) {
+        acct.lastCredit = amount;
+        acct.totalCredit = Number(acct.totalCredit || 0) + amount;
+      }
       acct.totalSigned = Number(acct.totalSigned || 0) + 1;
-      acct.lastMsg = '领取成功 +' + amount + ' credits' + typeTag;
+      acct.lastMsg = (amount != null ? '领取成功 +' + amount + ' credits' : '领取成功（上游未返回到账额度）') + typeTag;
     }
   } else if (claim.status === 429) {
     acct.lastState = 'error';
@@ -3626,8 +3647,8 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     label: acct.label,
     state: acct.lastState,
     msg: acct.lastMsg,
-    points: acct.lastState === 'checked' ? Number(acct.lastCredit) || 0 : 0,
-    credits: acct.totalCredit ?? null,
+    points: acct.lastState === 'checked' ? (acct.lastCredit ?? null) : 0,
+    totalCredit: acct.totalCredit ?? null,
   };
 }
 
@@ -3817,6 +3838,9 @@ async function handleInspect(request, env) {
   const rh = await riskHeaders(acct, env);
   const sent = Object.keys(authHeaders(at, region, rh)).filter((k) => k !== 'authorization');
   const idf = await machineIdentityFor(acct, env);
+  // 和签到判定同一口径：只有权益类活动是 CLAIMED 才算今日已领，营销卡不算
+  const claimed = rows.some((row) => isClaimedStatus(row.claimStatus));
+  const hasBenefitRow = rows.some((row) => /^(CLAIM_BENEFIT|DAILY_CHECKIN|SIGN_IN)$/i.test(String(row?.actionType || '')));
   return json({
     label: acct.label,
     region: region.key,
@@ -3824,6 +3848,7 @@ async function handleInspect(request, env) {
     httpStatus: r.status,
     count: rows.length,
     claimable: rows.filter(isClaimableRow).length,
+    checkedToday: claimed && hasBenefitRow,
     digest: digestCampaigns(r.json),
     sentHeaders: sent,
     machineIdentity: {
@@ -4099,12 +4124,10 @@ function collectTasks(value, group, out = [], depth = 0) {
       const checked = daily && info.checked_in_today === true;
       const reward = daily && info.reward && typeof info.reward === 'object' ? info.reward : null;
       const summaries = Array.isArray(row.reward_summaries) ? row.reward_summaries[0] : null;
-      const points =
-        Number(
-          (reward && reward.reward_amount) ??
-            (summaries && summaries.reward_amount) ??
-            0
-        ) || 0;
+      const rawPoints = (reward && reward.reward_amount) ?? (summaries && summaries.reward_amount) ?? null;
+      const nPoints = Number(rawPoints);
+      // 缺字段是「不知道」，0 是「到账 0」，别混成一个数
+      const points = rawPoints == null || rawPoints === '' || !Number.isFinite(nPoints) ? null : nPoints;
       const streak = daily ? Number(info.continuous_days ?? 0) || 0 : 0;
       const task = {
         key: item,
@@ -4168,7 +4191,9 @@ async function probeAccount(acct) {
     state: task.checked ? 'already' : 'available',
     msg: task.checked
       ? '今日已签' + (task.streak ? '（连续 ' + task.streak + ' 天）' : '')
-      : '今日可领取 +' + task.points + ' 额度',
+      : (task.points != null
+          ? '今日可领取 +' + task.points + ' 额度'
+          : '今日可领取（上游未返回到账额度）'),
     group: launch.group,
     task,
     tasks,
@@ -4266,20 +4291,25 @@ async function signinOne(env, acct, { force = false } = {}) {
             /* 回查失败就按待确认处理 */
           }
         }
-        const amount = Number(receipt.reward_amount ?? probe.task.points) || probe.task.points || 0;
+        const rawAmount = receipt.reward_amount ?? probe.task.points;
+        const numAmount = Number(rawAmount);
+        const amount = rawAmount == null || rawAmount === '' || !Number.isFinite(numAmount) ? null : numAmount;
         if (confirmed) {
           const streak = confirmedTask && confirmedTask.streak ? confirmedTask.streak : probe.task.streak;
           acct.lastState = 'checked';
           acct.lastOkDate = today;
-          acct.lastCredit = amount;
           acct.lastStreak = streak;
-          acct.totalCredit = Number(acct.totalCredit || 0) + amount;
+          if (amount != null) {
+            acct.lastCredit = amount;
+            acct.totalCredit = Number(acct.totalCredit || 0) + amount;
+          }
           acct.totalSigned = Number(acct.totalSigned || 0) + 1;
-          acct.lastMsg = '领取成功 +' + amount + ' 额度' + (streak ? '（连续 ' + streak + ' 天）' : '');
+          acct.lastMsg = (amount != null ? '领取成功 +' + amount + ' 额度' : '领取成功（上游未返回到账额度）')
+            + (streak ? '（连续 ' + streak + ' 天）' : '');
           acct.noClaimDate = '';
           acct.noClaimState = '';
           acct.noClaimMsg = '';
-          result = { ...base, state: 'checked', msg: acct.lastMsg, points: amount, credits: acct.totalCredit };
+          result = { ...base, state: 'checked', msg: acct.lastMsg, points: amount, totalCredit: acct.totalCredit };
         } else {
           acct.noClaimDate = today;
           acct.noClaimState = 'confirming';
@@ -7219,19 +7249,25 @@ function showAccountInfo(p, id){
   document.getElementById('infoModal').hidden = false;
 }
 function renderAccountInfoRows(p, a, extraNote){
+  // 各平台的「数值」含义不同：只有 Trae 有账户余额，其它平台给的是本期/累计，别统一叫「余额」
+  const amountRows = p === 'doubao'
+    ? [
+        ...(a.credits != null ? [['活动余额', fmt(a.credits)]] : []),
+        ['累计领取', fmt(a.totalCredit)],
+        // 豆包「可领取但未开自动领取」时 lastCredit 是待领额度，不是已到账
+        [a.lastState === 'available' ? '待领额度' : '本次到账', fmt(a.lastCredit)],
+      ]
+    : p === 'qoder'
+      ? [['累计领取', fmt(a.totalCredit)], ['本次到账', fmt(a.lastCredit)]]
+      : p === 'wb'
+        ? [['本期累计', fmt(a.total)]]
+        : [['余额', fmt(a.credits)], ['本次到账', fmt(a.lastCredit)]];
   const rows = [
     ['备注', esc(a.label)],
     ['平台', PLATFORM_NAME[p] + (a.regionName ? ' · ' + esc(a.regionName) : '')],
     ['状态', esc(a.lastState || '—')],
     ['说明', esc(a.lastMsg || '—')],
-    // 豆包的 totalCredit 是「累计领取」不是余额，别混成一个「余额/积分」
-    ...(p === 'doubao'
-      ? [
-          ...(a.credits != null ? [['活动余额', fmt(a.credits)]] : []),
-          ['累计领取', fmt(a.totalCredit)],
-        ]
-      : [['余额/积分', fmt(a.credits != null ? a.credits : a.totalCredit)]]),
-    ['本次到账', fmt(a.lastCredit)],
+    ...amountRows,
     ['连签天数', a.streak != null ? esc(a.streak) + ' 天' : (a.lastStreak != null ? esc(a.lastStreak) + ' 天' : '—')],
     ['累计签到次数', fmt(a.totalSigned)],
     ['上次运行', esc(a.lastRun || '—')],
@@ -7260,18 +7296,29 @@ function refreshAccountInfo(p, id){
       const list = (state.data[p] && state.data[p].accounts) || [];
       const a = list.find(function(x){ return x.id === id; }) || { id:id, label:'(未知)' };
       const raw = d.raw && typeof d.raw === 'object' ? d.raw : {};
-      const credits = d.credits != null ? d.credits
-        : (d.total_credits ?? d.totalCredits ?? raw.total_credits ?? raw.totalCredits ?? raw.credits);
-      const checked = d.checkedToday != null ? d.checkedToday
-        : (raw.checked_in_today != null ? raw.checked_in_today : a.signedToday);
-      const merged = Object.assign({}, a, {
-        credits: credits != null ? credits : a.credits,
-        lastCredit: d.todayCredit != null ? d.todayCredit : a.lastCredit,
-        signedToday: checked,
-      });
-      const hasLive = d.credits != null || d.checkedToday != null || d.todayCredit != null
-        || raw.total_credits != null || raw.totalCredits != null
-        || raw.checked_in_today != null || raw.credits != null;
+      const num = function(v){
+        const n = Number(v);
+        return v == null || v === '' || !Number.isFinite(n) ? null : n;
+      };
+      // 每个平台只合并它自己真实存在的字段：Trae 是余额+当日额度，WB 是连签+本期，
+      // 豆包只有活动真带余额时才更新，Qoder 没有余额接口。
+      const merged = Object.assign({}, a);
+      let hasLive = false;
+      if(d.checkedToday != null || raw.checked_in_today != null){
+        merged.signedToday = d.checkedToday != null ? d.checkedToday : raw.checked_in_today;
+        hasLive = true;
+      }
+      if(p === 'trae'){
+        if(d.credits != null){ merged.credits = d.credits; hasLive = true; }
+        if(d.todayCredit != null){ merged.lastCredit = d.todayCredit; hasLive = true; }
+      } else if(p === 'wb'){
+        const st = num(d.streak != null ? d.streak : raw.streak_days);
+        const tt = num(d.total != null ? d.total : raw.total_credits);
+        if(st != null){ merged.streak = st; hasLive = true; }
+        if(tt != null){ merged.total = tt; hasLive = true; }
+      } else if(p === 'doubao'){
+        if(d.credits != null){ merged.credits = d.credits; hasLive = true; }
+      }
       renderAccountInfoRows(p, merged, hasLive
         ? '已刷新 · ' + (d.fetchedAt || bjToday())
         : '已刷新 · 该平台未返回余额/签到字段');
@@ -7733,6 +7780,7 @@ function noteRunResult(p, r){
     streak: r.streak,
     total: r.total,
     credits: r.credits,
+    totalCredit: r.totalCredit,
     msg: r.msg,
     at: at,
     lastRun: new Date(at + 8*3600e3).toISOString().replace('Z', ' +08:00'),
@@ -7741,10 +7789,10 @@ function noteRunResult(p, r){
 function applyLiveNumbers(p, a, r){
   if(r.streak != null) a.streak = r.streak;
   if(r.total != null) a.total = r.total;
-  if(r.credits != null){
-    a.credits = r.credits;
-    if(p === 'qoder') a.totalCredit = r.credits;
-  }
+  // 只有 Trae 的 credits 是账户余额；Qoder/豆包的 totalCredit 是累计领取，
+  // 写进 a.credits 会让「余额」列短暂显示成累计值
+  if(p === 'trae' && r.credits != null) a.credits = r.credits;
+  if(r.totalCredit != null) a.totalCredit = r.totalCredit;
 }
 function mergeRecentSigns(p, d){
   if(!d || !Array.isArray(d.accounts)) return;
