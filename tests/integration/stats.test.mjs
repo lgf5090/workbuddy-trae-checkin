@@ -52,3 +52,26 @@ test('/api/stats 需要会话，days 会被限制在 180 以内', async (t) => {
   const data = await res.json();
   assert.equal(data.range.days, 180);
 });
+
+test('/api/stats 会合并抢锁失败时留下的按天 delta', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+
+  await h.kv.put(`trae:stat:${month}`, JSON.stringify({
+    [today]: { a1: ['checked', 10, 120, 'A'] },
+  }));
+  await h.kv.put('trae:acct:a1', 'x');
+  // 模拟 recordStats 抢不到整月锁时写的 delta：状态更新为失败，但积分保留最大值
+  await h.kv.put(`trae:statd:${today}:x1`, JSON.stringify({
+    at: Date.now(),
+    day: today,
+    rows: [['a1', 'error', 0, null, 'A']],
+  }));
+
+  const { cookie } = await h.login();
+  const data = await (await h.fetch('/api/stats?days=1', { headers: cookieHeader(cookie) })).json();
+  const trae = data.platforms.find((p) => p.key === 'trae');
+  assert.equal(trae.points, 10);
+  assert.equal(trae.ok, 0);
+  assert.equal(trae.fail, 1);
+});

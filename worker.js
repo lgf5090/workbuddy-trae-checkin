@@ -487,8 +487,24 @@ function makePlatformKit(spec) {
         locked = await withKvLock(kv(env), key, apply, 15000);
         if (!locked.busy) break;
       }
-      // 多轮都没抢到锁就放弃本次统计：统计是旁路，绝不能因此报错或拖慢签到
-      if (locked.busy) return;
+      if (!locked.busy) return;
+      // 抢不到整月锁时不再直接丢弃：写一条按天的小 delta，由统计读取时合并。
+      // 这样极端并发下最多多几个键，不会丢当天结果；delta 8 天后自动过期。
+      const at = Date.now();
+      const lines = rows.map((r) => {
+        const pt = Math.max(0, Number(r.points ?? r.lastCredit ?? 0) || 0);
+        const bal = r.credits == null ? null : Number(r.credits);
+        return [
+          String(r.id),
+          String(r.state || ''),
+          pt,
+          Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null,
+          String(r.label || '').slice(0, 40),
+        ];
+      });
+      await kv(env).put('statd:' + day + ':' + at.toString(36) + '-' + randomHex(3), JSON.stringify({ at, day, rows: lines }), {
+        expirationTtl: 8 * 86400,
+      });
     } catch {
       /* 统计是旁路，坏了不影响签到 */
     }
@@ -5722,6 +5738,38 @@ async function readStatMonth(env, platform, month) {
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
+/**
+ * 统计写入抢不到整月锁时留下的按天 delta。
+ * 正常路径不会产生这些键；只有并发冲突才会写，读取时按时间先后合并回来。
+ */
+async function readStatDeltas(env, platform, days) {
+  const prefix = platform + ':statd:';
+  const keys = [];
+  try {
+    let cursor;
+    do {
+      const r = await env.KV.list({ prefix, cursor });
+      for (const k of r.keys) {
+        const rest = String(k.name).slice(prefix.length);
+        const day = rest.split(':')[0];
+        if (days.has(day)) keys.push(k.name);
+      }
+      cursor = r.list_complete ? null : r.cursor;
+    } while (cursor);
+  } catch {
+    return [];
+  }
+  if (!keys.length) return [];
+  const vals = await Promise.all(keys.map((k) => env.KV.get(k).catch(() => null)));
+  return vals
+    .filter(Boolean)
+    .map((raw) => {
+      try { return JSON.parse(raw); } catch { return null; }
+    })
+    .filter((x) => x && Array.isArray(x.rows))
+    .sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
+}
+
 async function buildStats(env, days) {
   if (!env.KV) throw new Error('未绑定 KV：统计需要 KV 命名空间');
   const n = Math.min(Math.max(Number(days) || 30, 1), 180);
@@ -5742,6 +5790,33 @@ async function buildStats(env, days) {
     }
   }
   await Promise.all(jobs);
+
+  // 合并锁冲突时留下的 delta：积分取最大、余额缺失保留旧值、状态按时间后写覆盖
+  await Promise.all(STAT_PLATFORMS.map(async (p) => {
+    const deltas = await readStatDeltas(env, p.key, new Set(list));
+    for (const delta of deltas) {
+      const day = String(delta.day || '');
+      if (!list.includes(day)) continue;
+      const month = day.slice(0, 7);
+      if (!boxes[p.key][month]) boxes[p.key][month] = {};
+      const bucket = boxes[p.key][month][day] || (boxes[p.key][month][day] = {});
+      for (const row of delta.rows) {
+        if (!Array.isArray(row) || row.length < 2) continue;
+        const [id, state, pts, bal, label] = row;
+        if (!id) continue;
+        const prev = bucket[id];
+        const prevPt = prev ? Number(prev[1]) || 0 : 0;
+        const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
+        const balNow = bal == null ? null : Number(bal);
+        bucket[id] = [
+          String(state || ''),
+          Math.max(prevPt, Number(pts) || 0),
+          Number.isFinite(balNow) ? balNow : prevBal,
+          String(label || (prev ? prev[3] || '' : '')),
+        ];
+      }
+    }
+  }));
 
   // 排行只展示当前仍存在的账号：删除账号后历史记录还留在 stat 里，但不再出现在排行
   const currentIds = {};
@@ -7636,18 +7711,37 @@ window.addEventListener('resize', function(){
 $('#statExport').onclick = function(){
   const d = state.data.stats;
   if(!d || !d.days || !d.days.length){ toast('还没有可导出的数据'); return; }
-  const lines = ['日期,Trae,WorkBuddy,Qoder,豆包,合计,成功,失败,Trae失败,WorkBuddy失败,Qoder失败,豆包失败'];
+  const allKeys = ['trae','wb','qoder','doubao'];
+  const names = { trae:'Trae', wb:'WorkBuddy', qoder:'Qoder', doubao:'豆包' };
+  // 跟随图例筛选导出；全部隐藏时退回全量，避免导出空表
+  const shown = allKeys.filter(function(k){ return !statHidden[k]; });
+  const keys = shown.length ? shown : allKeys;
+  const lines = [[
+    '日期',
+    ...keys.map(function(k){ return names[k]; }),
+    '合计', '成功', '失败',
+    ...keys.map(function(k){ return names[k] + '失败'; }),
+  ].join(',')];
   const csvCell = function(v){ return '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"'; };
   d.days.forEach(function(r){
+    let total = 0, ok = 0, fail = 0;
+    keys.forEach(function(k){
+      total += Number(r[k]) || 0;
+      ok += Number(r[k + '_ok']) || 0;
+      fail += Number(r[k + '_fail']) || 0;
+    });
     lines.push([
-      r.d, r.trae, r.wb, r.qoder, r.doubao, r.total, r.ok, r.fail,
-      r.trae_fail || 0, r.wb_fail || 0, r.qoder_fail || 0, r.doubao_fail || 0,
+      r.d,
+      ...keys.map(function(k){ return r[k]; }),
+      round1(total), ok, fail,
+      ...keys.map(function(k){ return r[k + '_fail'] || 0; }),
     ].map(csvCell).join(','));
   });
   const blob = new Blob(['\\ufeff' + lines.join('\\r\\n')], { type:'text/csv;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'checkin-' + d.range.from + '_' + d.range.to + '.csv';
+  const suffix = keys.length < allKeys.length ? '-' + keys.join('_') : '';
+  a.download = 'checkin-' + d.range.from + '_' + d.range.to + suffix + '.csv';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
