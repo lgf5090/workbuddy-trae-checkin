@@ -1250,7 +1250,8 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   // 3) 提交签到（鉴权类错误刷新一次再试）
   let res = await claim(token, acct);
 
-  if (AUTH_FAIL_CODES.includes(res.code)) {
+  // 业务 code 缺失时，HTTP 401/403 本身也足以判定凭证失效（上游偶发只回状态码）。
+  if (AUTH_FAIL_CODES.includes(res.code) || res.status === 401 || res.status === 403) {
     try {
       rtBefore = String(acct.refreshToken || '');
       const t = await refreshTokens(acct);
@@ -2204,8 +2205,9 @@ async function persistAccount(env, { refreshToken, label, accessToken, region = 
   for (const meta of await listAccounts(env)) {
     const old = await getAccount(env, meta.id).catch(() => null);
     if (!old) continue;
-    const sameRt = !!refreshToken && old.refreshToken === refreshToken;
-    const sameUser = !!uid && accountUid(old) === uid && regionOf(old.region).key === reg.key;
+    const sameRegion = regionOf(old.region).key === reg.key;
+    const sameRt = !!refreshToken && old.refreshToken === refreshToken && sameRegion;
+    const sameUser = !!uid && accountUid(old) === uid && sameRegion;
     if (!sameRt && !sameUser) continue;
     old.refreshToken = refreshToken;
     if (accessToken) old.accessToken = accessToken;
@@ -3096,10 +3098,29 @@ function campaignRows(payload) {
  */
 const isClaimable = (s) => /^(CLAIMABLE|UNCLAIMED|UN_CLAIMED|AVAILABLE|PENDING_CLAIM)$/i.test(String(s || ''));
 const isClaimedStatus = (s) => /^(CLAIMED|ALREADY_CLAIMED|RECEIVED|GRANTED|DONE)$/i.test(String(s || ''));
+/** 明确不可领的状态：未知枚举可以尝试，这些就不要浪费一次 claim */
+const isDeadStatus = (s) => /^(EXPIRED|BLOCKED|UNAVAILABLE|SOLD_OUT|ENDED|INVALID|DISABLED)$/i.test(String(s || ''));
+/** 营销/查看类活动不是签到权益，不能自动领取后记成“今日已签”。 */
+const isMarketingAction = (t) => /^(VIEW_DETAILS|MARKETING|AD)$/i.test(String(t || ''));
+
+/**
+ * 是否值得提交领取：
+ *   1. 营销卡永远不领；
+ *   2. 明确已领/不可领的跳过；
+ *   3. 枚举认识就按枚举判断；
+ *   4. 枚举不认识时，只有明确的权益类动作才尝试——避免把 VIEW_DETAILS 之类的新枚举误领。
+ */
+function isClaimableRow(row) {
+  if (!row || isMarketingAction(row.actionType)) return false;
+  const st = row.claimStatus;
+  if (isClaimedStatus(st) || isDeadStatus(st)) return false;
+  if (isClaimable(st)) return true;
+  return /^(CLAIM_BENEFIT|DAILY_CHECKIN|SIGN_IN)$/i.test(String(row.actionType || ''));
+}
 
 /**
  * 领取优先级：先领明确的「权益下发」，再领「查看详情」类任务，最后才是其它类型。
- * 类型不认识也照样尝试：服务端的枚举会变，硬编码白名单反而容易漏。
+ * 未知类型只有在 claimStatus 明确可领时才进入候选（见 isClaimableRow）。
  */
 const ACTION_PRIORITY = ['CLAIM_BENEFIT', 'DAILY_CHECKIN', 'SIGN_IN', 'VIEW_DETAILS'];
 const actionRank = (t) => {
@@ -3107,8 +3128,6 @@ const actionRank = (t) => {
   const i = ACTION_PRIORITY.findIndex((x) => x.toLowerCase() === s);
   return i < 0 ? ACTION_PRIORITY.length : i;
 };
-/** 营销/查看类活动不是签到权益，不能自动领取后记成“今日已签”。 */
-const isMarketingAction = (t) => /^(VIEW_DETAILS|MARKETING|AD)$/i.test(String(t || ''));
 
 /** 一行活动压成一句话，用于诊断 */
 function describeRow(row) {
@@ -3218,7 +3237,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   // 不按 actionType 硬过滤：只认 CLAIM_BENEFIT 会把其它类型整排跳过，连「已领」都判不出来。
   const claimed = rows.some((row) => row && isClaimedStatus(row.claimStatus));
   const target = rows
-    .filter((row) => row && isClaimable(row.claimStatus) && !isMarketingAction(row.actionType))
+    .filter(isClaimableRow)
     .sort((a, b) => actionRank(a.actionType) - actionRank(b.actionType))[0] || null;
 
   acct.lastRun = now;
@@ -3272,7 +3291,11 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
   }
 
-  const body = claim.json && typeof claim.json === 'object' ? claim.json : null;
+  // 领取响应可能像活动列表一样包一层 data，两种形状都认。
+  const claimJson = claim.json && typeof claim.json === 'object' ? claim.json : null;
+  const body = claimJson && claimJson.data && typeof claimJson.data === 'object'
+    ? claimJson.data
+    : claimJson;
   const already = claim.status === 409 || (body && (body.result === 'ALREADY_CLAIMED' || body.replayed === true));
   // 国际版按设备限额：同一台机器当天已被别的账号领过时，claim 返回 200 但 status=BLOCKED
   const failureCode = String(body?.failureCode || body?.failure_code || '').trim();
@@ -3520,7 +3543,7 @@ async function handleInspect(request, env) {
     api: region.api,
     httpStatus: r.status,
     count: rows.length,
-    claimable: rows.filter((x) => x && isClaimable(x.claimStatus)).length,
+    claimable: rows.filter(isClaimableRow).length,
     digest: digestCampaigns(r.json),
     sentHeaders: sent,
     machineIdentity: {
@@ -3536,7 +3559,7 @@ async function handleInspect(request, env) {
     variants,
     willClaim: (() => {
       const t = rows
-        .filter((x) => x && isClaimable(x.claimStatus))
+        .filter(isClaimableRow)
         .sort((a, b) => actionRank(a.actionType) - actionRank(b.actionType))[0];
       if (!t) return null;
       return {

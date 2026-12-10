@@ -88,3 +88,41 @@ test('WorkBuddy 429 应进入冷却而不是普通 error', async (t) => {
   const data = await res.json();
   assert.ok(['rate', 'cooldown'].includes(data.state), 'state=' + data.state);
 });
+
+test('WorkBuddy 国内版/国际版即使 uid 与 refreshToken 相同也不互相覆盖', async (t) => {
+  const sharedAccess = futureJwt({ sub: 'same-user' });
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/v2/plugin/auth/state') {
+        return jsonResponse({ code: 0, data: { state: 'st-' + u.hostname, authUrl: 'https://login.example/' } });
+      }
+      if (u.pathname === '/v2/plugin/auth/token') {
+        return jsonResponse({ code: 0, data: { accessToken: sharedAccess, refreshToken: 'rt-shared' } });
+      }
+      if (u.pathname === '/v2/accounts') {
+        return jsonResponse({ code: 0, data: { accounts: [{ nickname: '同名号' }] } });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.hostname + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
+
+  for (const region of ['cn', 'intl']) {
+    const started = await (await h.fetch('/wb/api/login/start', {
+      method: 'POST', headers, body: JSON.stringify({ region }),
+    })).json();
+    assert.equal(started.ok, true);
+    const polled = await h.fetch('/wb/api/login/poll?state=' + encodeURIComponent(started.state), {
+      headers: cookieHeader(cookie),
+    });
+    assert.equal(polled.status, 200);
+    assert.equal((await polled.json()).status, 'ok');
+  }
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts.length, 2, '两个地区应各自保留一条记录');
+  assert.deepEqual(list.accounts.map((a) => a.region).sort(), ['cn', 'intl']);
+});

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHarness, cookieHeader, futureJwt, jsonResponse } from './helpers.mjs';
 
-function qoderMock({ actionType = 'CLAIM_BENEFIT', claimBody = { status: 'CLAIMED', benefit: { amount: 100 } }, claimStatus = 200 } = {}) {
+function qoderMock({ actionType = 'CLAIM_BENEFIT', claimBody = { status: 'CLAIMED', benefit: { amount: 100 } }, claimStatus = 200, campaignStatus = 'CLAIMABLE' } = {}) {
   return async (request) => {
     const u = new URL(request.url);
     if (u.hostname !== 'openapi.qoder.com.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
@@ -11,7 +11,7 @@ function qoderMock({ actionType = 'CLAIM_BENEFIT', claimBody = { status: 'CLAIME
         campaigns: [{
           campaignId: 'c1',
           actionType,
-          claimStatus: 'CLAIMABLE',
+          claimStatus: campaignStatus,
           benefit: { amount: 100 },
         }],
       });
@@ -93,4 +93,78 @@ test('Qoder claim 返回 200 非 JSON 时不能假成功', async (t) => {
 
   const list = await (await h.fetch('/qoder/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.accounts[0].signedToday, false);
+});
+
+test('Qoder claim 响应包在 data 里也能确认成功', async (t) => {
+  const h = await createHarness({
+    outbound: qoderMock({ claimBody: { data: { status: 'CLAIMED', benefit: { amount: 100 } } } }),
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, 100);
+});
+
+test('Qoder claim 的 BLOCKED 包在 data 里仍按拦截处理', async (t) => {
+  const h = await createHarness({
+    outbound: qoderMock({
+      claimBody: { data: { status: 'BLOCKED', failureCode: 'SAME_PERSON_ALREADY_CLAIMED' } },
+    }),
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'blocked');
+
+  const list = await (await h.fetch('/qoder/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, false);
+  assert.ok(list.accounts[0].cooldownUntil > Date.now());
+});
+
+test('Qoder 未知 claimStatus 的权益行仍会尝试领取', async (t) => {
+  const h = await createHarness({ outbound: qoderMock({ campaignStatus: 'READY_TO_CLAIM' }) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, 100);
+});
+
+test('Qoder 未知 claimStatus 的营销行不会被领取', async (t) => {
+  const h = await createHarness({
+    outbound: qoderMock({ actionType: 'VIEW_DETAILS', campaignStatus: 'READY_TO_CLAIM' }),
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  const data = await res.json();
+  assert.notEqual(data.state, 'checked');
 });

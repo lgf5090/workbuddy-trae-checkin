@@ -100,3 +100,52 @@ test('Trae 上游 5xx 记为可重试错误而不是 token_dead', async (t) => {
   assert.equal(data.state, 'error');
   assert.match(data.msg, /5xx|上游/);
 });
+
+test('Trae claim 只有 HTTP 401 没有业务 code 时也会刷新令牌重试', async (t) => {
+  let claims = 0;
+  let statusReads = 0;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.hostname === 'api.trae.com.cn') {
+        return jsonResponse({ Result: { Token: 'new-access', RefreshToken: 'rt-new' } });
+      }
+      if (u.hostname !== 'api.trae.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
+      if (u.pathname.endsWith('/checkin_credits/status')) {
+        statusReads++;
+        return jsonResponse({ code: 0, checked_in: statusReads > 1, credits: 110 });
+      }
+      if (u.pathname.endsWith('/checkin_credits/claim')) {
+        claims++;
+        // 第一次故意只回状态码，不带 code 字段
+        return claims === 1
+          ? jsonResponse({ message: 'unauthorized' }, 401)
+          : jsonResponse({ code: 0, data: { points: 10 } });
+      }
+      if (u.pathname.endsWith('/user_current_entitlement_list')) {
+        return jsonResponse({ data: { usage_summary: { total_amount: 200, consumed_amount: 90 } } });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('trae', {
+    id: 'trae-4',
+    label: 'Trae 401 无 code',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'u4' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/trae/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'trae-4' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, 10);
+  assert.equal(claims, 2, '应当刷新后重试一次 claim');
+});
