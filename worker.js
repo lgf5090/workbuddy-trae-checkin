@@ -1353,14 +1353,13 @@ async function statusOf(token, acct) {
   if (r.status >= 400) return { ok: false, code: r.json.code ?? -1, raw: String(r.text).slice(0, 160) };
   const base = Number(r.json.credits);
   const extra = Number(r.json.extra_credits);
-  const reward = (Number.isFinite(base) ? base : 0) + (Number.isFinite(extra) ? extra : 0);
   return {
     ok: true,
     checked: r.json.checked_in === true,
-    // status 里的 credits/extra_credits 是「每日签到奖励额度」，不能当账户余额
+    // status 里的 credits/extra_credits 是「活动奖励额度」的展示值，不一定是本账号
+    // 实际到账（免费号 100、会员 200，实测这个字段不随套餐变化），只做诊断，不拿来记账。
     credits: Number.isFinite(base) ? base : null,
     extraCredits: Number.isFinite(extra) ? extra : null,
-    reward: reward > 0 ? reward : null,
     enable: r.json.enable ?? null,
     code: r.json.code ?? -1,
   };
@@ -1391,7 +1390,7 @@ function balanceFrom(json) {
 }
 
 /** 查可用积分余额：优先客户端同源的 ide_user_ent_usage，失败再退回 entitlement 列表 */
-async function creditsOf(token, acct) {
+async function creditsOf(token, acct, { fallback = true } = {}) {
   try {
     const r = await traeFetch(EP.balance, {
       headers: ugHeaders(token, acct),
@@ -1402,8 +1401,18 @@ async function creditsOf(token, acct) {
   } catch {
     /* 新接口失败时走旧接口兜底 */
   }
+  // 算「今日到账差额」时只认同源余额接口：退回 entitlement 求和会掩盖接口失败，
+  // 还可能把多个包的额度混进来，所以调用方可以要求不兜底。
+  if (!fallback) return null;
   const r = await traeFetch(EP.entitle, { headers: ugHeaders(token, acct), body: '{"require_usage": true}' });
   return balanceFrom(r.json);
+}
+
+/** 余额差额 = 本次实际到账；超出 0~500 的差额按异常处理，不记账 */
+function creditedFrom(before, after) {
+  if (before == null || after == null) return null;
+  const d = Math.round((Number(after) - Number(before)) * 100) / 100;
+  return d > 0 && d <= 500 ? d : null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1422,6 +1431,10 @@ const kit = makePlatformKit({
   signin: (env, acct, opts) => signinOne(env, acct, opts),
   fields: (a) => ({
     lastCredit: a.lastCredit ?? null,
+    // 只有用余额差额（或旧版 claim points）记下的到账才算可信；
+    // 旧版本按 status 推算的 200 要显示成「待核对」，不能当真。
+    creditVerified: ['balance', 'claim'].includes(String(a.creditSource || '')),
+    plan: a.plan === 'member' || a.plan === 'free' ? a.plan : null,
     credits: typeof a.credits === 'number' ? Math.round(a.credits * 100) / 100 : null,
     totalCredit: a.totalCredit ?? 0,
     // 私钥只报"有没有配"这个布尔，内容永不出门
@@ -1467,18 +1480,18 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 
   if (!force && acct.lastOkDate === today) {
     let changed = false;
-    // claim 不返 points，老记录可能只记了“已签”没有本次到账；
-    // 这里补查一次 status 把当日奖励额度补回，补到后下一轮才真正零请求跳过。
-    if (acct.lastCredit == null && acct.accessToken) {
-      const st = await statusOf(String(acct.accessToken), acct).catch(() => null);
-      if (st?.reward != null) {
-        acct.lastCredit = st.reward;
-        // 老版本 claim 不返 points，累计一直没加上今天的额度；补到当日额度时
-        // 至少让「累计」不小于今天这一笔，避免列表出现「本次 +200 / 累计 0」
-        if (Number(acct.totalCredit || 0) < st.reward) acct.totalCredit = st.reward;
-        acct.lastMsg = '+' + st.reward + ' 积分';
-        changed = true;
+    // 旧版本把 status.credits + extra_credits（150+50）当成「本次到账」，
+    // 但那是活动展示值，免费号实际只到账 100。没有余额差额凭证的旧值一律作废，
+    // 累计里如果加过这一笔也一起退回，避免把会员额度算到免费号头上。
+    if (acct.lastCredit != null && !['balance', 'claim'].includes(String(acct.creditSource || ''))) {
+      const old = Number(acct.lastCredit) || 0;
+      if (old > 0 && Number(acct.totalCredit || 0) >= old) {
+        acct.totalCredit = Math.max(0, Math.round((Number(acct.totalCredit) - old) * 100) / 100);
       }
+      acct.lastCredit = null;
+      acct.lastMsg = '今日已完成';
+      acct.creditSource = 'unknown';
+      changed = true;
     }
     // 余额每 6 小时最多校准一次，避免老版本把 status.credits 当余额写错后一直不纠正
     if (!acct.balanceAt || now - Number(acct.balanceAt) > 6 * 3600e3) {
@@ -1547,8 +1560,11 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       acct.lastMsg = '今日已签（状态查询确认）';
       acct.lastOkDate = today;
       acct.cooldownUntil = 0;
-      // status.credits 是当日奖励额度，不是余额；余额单独查
-      if (acct.lastCredit == null && st0.reward != null) acct.lastCredit = st0.reward;
+      // status 的 credits 不能当到账金额：这里没有余额差额凭证，不猜数字
+      if (acct.lastCredit != null && !['balance', 'claim'].includes(String(acct.creditSource || ''))) {
+        acct.lastCredit = null;
+        acct.creditSource = 'unknown';
+      }
       const bal = await creditsOf(token, acct).catch(() => null);
       if (bal != null) { acct.credits = bal; acct.balanceAt = now; }
       acct.lastRun = now;
@@ -1558,6 +1574,9 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   }
 
   // 3) 提交签到（鉴权类错误刷新一次再试）
+  // 先记下签到前余额：签完用差额算「本次实际到账」。status 里的 150+50 只是活动
+  // 展示值（免费号实际 100、会员 200），不能拿来记账。
+  const balBefore = await creditsOf(token, acct, { fallback: false }).catch(() => null);
   let res = await claim(token, acct);
 
   // 业务 code 缺失时，HTTP 401/403 本身也足以判定凭证失效（上游偶发只回状态码）。
@@ -1612,8 +1631,11 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     acct.lastMsg = '今日已签';
     acct.lastOkDate = today;
     acct.cooldownUntil = 0;
-    const st = await statusOf(token, acct).catch(() => null);
-    if (acct.lastCredit == null && st?.reward != null) acct.lastCredit = st.reward;
+    // 没有余额差额凭证时不要用 status 的展示值补数字
+    if (acct.lastCredit != null && !['balance', 'claim'].includes(String(acct.creditSource || ''))) {
+      acct.lastCredit = null;
+      acct.creditSource = 'unknown';
+    }
     const bal = await creditsOf(token, acct).catch(() => null);
     if (bal != null) { acct.credits = bal; acct.balanceAt = now; }
     await putAccount(env, acct);
@@ -1628,17 +1650,13 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     return { ...base, state: 'error', msg: acct.lastMsg };
   }
 
-  // 7) code=0 未必真到账：用同一 deviceId 回查 checked_in 是否翻转。
-  //    claim 成功响应只有 code/message，没有 points；当日到账要从 status 的
-  //    credits + extra_credits 取（这是奖励额度，不是余额）。
+  // 7) code=0 未必真到账：回查 checked_in 翻转，并用「签到前后余额差额」算实际到账。
+  //    status 里的 credits + extra_credits 是活动展示值（免费号 100、会员 200），
+  //    实测不随套餐变化，不能拿来记账。
   let confirmed = false;
-  let reward = null;
   try {
     const st = await statusOf(token, acct);
-    if (st.ok) {
-      confirmed = st.checked === true;
-      reward = st.reward;
-    }
+    if (st.ok) confirmed = st.checked === true;
   } catch {
     /* 回查失败按未确认处理，交给下轮 cron */
   }
@@ -1654,17 +1672,39 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     return { ...base, state: 'pending', msg: acct.lastMsg, credits: acct.credits ?? null };
   }
 
-  // 极少数版本 claim 会带回 points；优先用 status 的当日额度，缺失时才兼容旧字段
-  const fallbackPoints = Number(res.points);
-  const amount = reward != null ? reward : (Number.isFinite(fallbackPoints) ? fallbackPoints : null);
-  const bal = await creditsOf(token, acct).catch(() => null);
+  let bal = null;
+  let amount = null;
+  let source = '';
+  if (balBefore != null) {
+    bal = await creditsOf(token, acct, { fallback: false }).catch(() => null);
+    amount = creditedFrom(balBefore, bal);
+    if (amount == null) {
+      // 余额更新可能比 checked_in 晚一拍，等 1.2 秒再补一次
+      await new Promise((r) => setTimeout(r, 1200));
+      const b2 = await creditsOf(token, acct, { fallback: false }).catch(() => null);
+      if (b2 != null) bal = b2;
+      amount = creditedFrom(balBefore, bal);
+    }
+    if (amount != null) source = 'balance';
+  }
+  // 极少数版本 claim 会带回 points；有就兼容，但标记来源，不和余额差额混淆
+  if (amount == null) {
+    const fp = Number(res.points);
+    if (Number.isFinite(fp) && fp > 0) {
+      amount = fp;
+      source = 'claim';
+    }
+  }
   acct.lastState = 'checked';
-  acct.lastMsg = amount != null ? `+${amount} 积分` : '签到成功（上游未返回到账金额）';
+  acct.lastMsg = amount != null ? `+${amount} 积分` : '签到成功（未能确认到账金额）';
   acct.lastOkDate = today;
   acct.lastCredit = amount;
+  acct.creditSource = source || 'unknown';
+  // 按实际到账推断套餐：200 及以上按会员，100/150 按免费
+  if (amount != null) acct.plan = amount >= 200 ? 'member' : 'free';
   acct.totalCredit = (acct.totalCredit ?? 0) + (Number(amount) || 0);
   acct.totalSigned = (acct.totalSigned ?? 0) + 1;
-  acct.credits = bal ?? acct.credits ?? null;
+  acct.credits = bal ?? balBefore ?? acct.credits ?? null;
   if (bal != null) acct.balanceAt = now;
   acct.cooldownUntil = 0;
   await putAccount(env, acct);
@@ -1675,6 +1715,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     msg: acct.lastMsg,
     credits: acct.credits ?? null,
     points: amount,
+    plan: acct.plan ?? null,
   };
 }
 
@@ -1747,7 +1788,12 @@ async function handleInfo(request, env) {
       // 状态查询失败时给 null（未知），前端不要把它当成「今日未签」
       checkedToday: st && st.ok ? st.checked === true : null,
       credits: bal ?? acct.credits ?? null,
-      todayCredit: st && st.reward != null ? st.reward : null,
+      // 当日到账只能由「签到前后余额差额」得到，status 不提供；这里不回显估算值
+      todayCredit: acct.lastOkDate === bjDay() && ['balance', 'claim'].includes(String(acct.creditSource || ''))
+        ? (acct.lastCredit ?? null)
+        : null,
+      plan: acct.plan ?? null,
+      creditVerified: ['balance', 'claim'].includes(String(acct.creditSource || '')),
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     });
   } catch (e) {
@@ -6656,6 +6702,7 @@ const PAGE_CSS = `
   .list .rgn{display:inline-block;margin-left:7px;padding:1px 7px;border-radius:7px;
        font-size:10.5px;font-weight:600;letter-spacing:.02em;vertical-align:2px;
        background:var(--idle-bg);color:var(--dim)}
+  .list .rgn.vip{background:var(--warn-bg);color:var(--warn)}
   /* 设备身份来源小标 */
   .list .mid{display:inline-block;margin-left:5px;padding:1px 7px;border-radius:7px;
        font-size:10.5px;font-weight:600;letter-spacing:.02em;vertical-align:2px;
@@ -7155,9 +7202,18 @@ function renderTrae(d){
     + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         const m = msgTrae(a);
-        const gain = (a.signedToday && a.lastState==='checked' && a.lastCredit!=null) ? '+' + esc(a.lastCredit) : '—';
+        const gain = a.signedToday && a.lastState==='checked'
+          ? (a.lastCredit != null && a.creditVerified
+              ? '+' + esc(a.lastCredit)
+              : '<span class="na" title="旧版本按 status 展示值推算，免费号实际可能只有 100；下次签到会按余额差额重新计算">待核对</span>')
+          : '—';
+        const planTag = a.plan === 'member'
+          ? '<span class="rgn vip" title="按最近一次签到实际到账推断（≥200 积分）">会员</span>'
+          : a.plan === 'free'
+            ? '<span class="rgn" title="按最近一次签到实际到账推断（100/150 积分）">免费</span>'
+            : '';
         return '<tr data-id="' + esc(a.id) + '">'
-          + '<td class="labcell" data-label="备注">' + labCellHtml('trae', a.id, a.label) + '</td>'
+          + '<td class="labcell" data-label="备注">' + labCellHtml('trae', a.id, a.label, planTag) + '</td>'
           + '<td class="st" data-label="状态">' + tagTrae(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
@@ -7557,11 +7613,21 @@ function renderAccountInfoRows(p, a, extraNote){
             ['累计', fmt(a.total)],
             ['本次到账', fmt(a.lastCredit)],
           ]
-        : [['累计领取', fmt(a.totalCredit)], ['余额', fmt(a.credits)], ['本次到账', fmt(a.lastCredit)]];
+        : [
+            ['累计领取', fmt(a.totalCredit)],
+            ['余额', fmt(a.credits)],
+            ['本次到账', a.signedToday && a.lastState === 'checked' && (a.lastCredit == null || a.creditVerified === false)
+              ? '<span class="na" title="旧版本按 status 展示值推算，免费号实际可能只有 100；下次签到会按余额差额重新计算">待核对</span>'
+              : fmt(a.lastCredit)],
+          ];
+  const planRow = p === 'trae'
+    ? [['账户类型', a.plan === 'member' ? '会员（按到账推断）' : a.plan === 'free' ? '免费（按到账推断）' : '未知（等下一次签到）']]
+    : [];
   const streak = a.streak != null ? a.streak : (a.lastStreak != null ? a.lastStreak : a.statStreak);
   const rows = [
     ['备注', esc(a.label)],
     ['平台', PLATFORM_NAME[p] + (a.regionName ? ' · ' + esc(a.regionName) : '')],
+    ...planRow,
     ['状态', esc(STATE_ZH[a.lastState] || a.lastState || '—')],
     ['说明', esc(a.lastMsg || STATE_HINT[a.lastState] || '—')],
     ...amountRows,
@@ -7608,6 +7674,8 @@ function refreshAccountInfo(p, id){
       if(p === 'trae'){
         if(d.credits != null){ merged.credits = d.credits; hasLive = true; }
         if(d.todayCredit != null){ merged.lastCredit = d.todayCredit; hasLive = true; }
+        if(d.creditVerified != null) merged.creditVerified = !!d.creditVerified;
+        if(d.plan != null) merged.plan = d.plan;
       } else if(p === 'wb'){
         const st = num(d.streak != null ? d.streak : raw.streak_days);
         const tt = num(d.total != null ? d.total : raw.total_credits);
@@ -8147,17 +8215,22 @@ function applyRunResultLocal(p, r){
   renderStat();
 }
 
-/* Trae 的 claim 不返到账金额，旧记录可能出现「今天已签但本次为空」。
-   打开页面时对这类记录补查一次（只读 status + 余额，不会重复签到），
-   每个账号本次会话只试一次，避免反复打上游接口。 */
+/* 旧版本把 status.credits + extra_credits 当成到账金额，免费号会被写成 200。
+   打开页面时对这类「没有余额差额凭证」的记录触发一次服务端迁移（跳过分支会
+   把 lastCredit/totalCredit 回退），然后重新拉列表，避免继续显示错数。
+   每个账号本次会话只试一次。 */
 const traeBackfilled = new Set();
 function backfillTraeRows(d){
   if(!d || !Array.isArray(d.accounts)) return;
   const targets = d.accounts.filter(function(a){
-    return a.signedToday && a.lastCredit == null && !traeBackfilled.has(a.id);
+    return a.signedToday && a.lastCredit != null && a.creditVerified === false && !traeBackfilled.has(a.id);
   });
   if(!targets.length) return;
-  let i = 0;
+  let i = 0, done = 0;
+  const finish = function(){
+    done++;
+    if(done === targets.length) load('trae');
+  };
   const next = function(){
     const a = targets[i++];
     if(!a) return;
@@ -8165,7 +8238,7 @@ function backfillTraeRows(d){
     api(API_URL.runOne.trae, { method:'POST', body: JSON.stringify({ id:a.id, force:false }) })
       .then(function(r){ if(r && r.id) applyRunResultLocal('trae', r); })
       .catch(function(){ /* 补显示失败不影响页面 */ })
-      .then(function(){ setTimeout(next, 120); });
+      .then(function(){ setTimeout(function(){ finish(); next(); }, 120); });
   };
   next(); next(); // 两路并发即可，别一次把上游打满
 }

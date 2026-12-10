@@ -761,6 +761,9 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 | 信息弹窗大量「-」 | ✅ 已完成 | 状态码中文化、说明为空时用状态说明兜底、连签天数在没有平台连签字段时从 `stat:YYYY-MM` 统计键计算（Trae/Qoder/豆包），WB 补回「本次到账」并把「本期累计」改为「累计」 |
 | 表头排序三态图标 | ✅ 已完成 | 升序只显示向上箭头、降序只显示向下箭头、还原显示双箭头；点击顺序仍是 升序 → 降序 → 还原，排序后重新渲染会恢复上次状态 |
 | 连签来源 | ✅ 已完成 | `makePlatformKit` 新增 `statStreaks()`，读当前及前两个月的统计键，按 `checked/already/skipped` 计算连续天数，失败不影响列表 |
+| **Trae「本次」把会员额度当成免费到账** | ✅ 已修复 | 根因：`status.credits + extra_credits`（150+50=200）是活动展示值，实测不随套餐变化，免费号实际只到账 100。改为**签到前后余额差额**（`ide_user_ent_usage`）计算实际到账，差额异常时不猜数字、显示「待核对」 |
+| **区分会员/免费** | ✅ 已支持 | 按最近一次实际到账推断：≥200 记 `plan=member`，100/150 记 `plan=free`，列表账号名后显示「会员 / 免费」小标（title 注明是推断）；信息弹窗同步显示「账户类型」 |
+| **旧版本推算的 200 作废** | ✅ 已修复 | 记录新增 `creditSource`（`balance`/`claim`/`unknown`）；没有凭证的旧值在列表显示「待核对」，页面打开时自动触发一次迁移（回退 `lastCredit`，并从 `totalCredit` 扣掉多加的那笔），不再继续显示错数 |
 
 ### 12.6 失败通知与自动重试（2026-12-10）
 
@@ -776,8 +779,8 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 ### 12.7 最终验证结果
 
 - `npm run test:unit`：**29 passed / 0 failed**。
-- `npm run test:integration`：**66 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
-- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（98,952 字符通过）。
+- `npm run test:integration`：**67 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
+- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（100,130 字符通过）。
 - `node --check worker.js`：通过。
 - `wrangler deploy --dry-run`：配置解析通过，输出 413.24 KiB / gzip 115.39 KiB，识别 `KV` 与 `LOGIN_LIMITER` 绑定。
 - `npm test` 全量约 100s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区与元数据保留、Trae 无 code 401、并发令牌、HMAC 自请求、7 账号分片、无 INTERNAL_SECRET 兜底、边缘限流、统计 delta、run-one 并发锁、Trae 真实积分契约（claim 无 points / status 为每日额度 / balance 取 usage_summary）、WB/Qoder/豆包「上游未返回到账额度」不记成 +0、Qoder inspect 已领判定、列表连签来自统计键、info 查询写回余额/连签、手动单账号/单平台/cron 失败均触发 Bark 且同账号当天只推一次、旧 metadata 缺 `lastCredit` 时解密补全、WB 活动带余额字段时写回。
@@ -817,4 +820,9 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
        「WorkBuddy：已更新 累计 1200 / 连签 12 天（该平台没有余额接口）」。
      - 操作列按钮高度统一 32px、同一行 `top` 完全一致（400/400/400、437/437/437），SVG 不再把按钮撑歪。
      - 信息弹窗显示「累计 1200 / 本次到账 100 / 连签 12 天」，不再出现「本期累计」。
+  12. Trae 到账金额与会员标识真机验证（1440 视口）：
+     - mock 上游签到前余额 300、签到后 400；点击新账号「签到」后行显示「本次 +100 / 累计 100 / 余额 400」，
+       账号名后出现「免费」小标（按实际到账推断），toast「+100 积分」。
+     - 旧记录（`lastCredit=200` 且无 `creditSource`）显示「待核对」，页面打开时自动迁移：
+       `lastCredit` 清空、累计从 1200 回退到 1000（扣掉多加的 200）、余额校准为 300。
 - 未验证：真实 Trae/WorkBuddy/Qoder/豆包账号的签到兼容性、真实 Telegram/QQ/Bark/邮件发送、Cloudflare 生产 KV 最终一致性/子请求配额/15 分钟墙钟限制、Trae 服务端日界、QQ 真实网关断线重连。仍以报告第八节“需真实上游确认”为准。

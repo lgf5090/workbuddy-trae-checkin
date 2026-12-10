@@ -3,24 +3,24 @@ import assert from 'node:assert/strict';
 import { createHarness, cookieHeader, futureJwt, jsonResponse } from './helpers.mjs';
 
 function traeMock({ checked = false, claimStatus = 200 } = {}) {
-  let statusReads = 0;
+  let claimed = false;
   return async (request) => {
     const u = new URL(request.url);
     if (u.hostname !== 'api.trae.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
     if (u.pathname.endsWith('/checkin_credits/status')) {
-      statusReads++;
-      const after = checked || statusReads > 1;
-      // 真实契约：credits/extra_credits 是当日奖励额度，不是余额
-      return jsonResponse({ code: 0, checked_in: after, credits: 150, extra_credits: 50, message: 'success' });
+      // 真实契约：credits/extra_credits 是活动展示值（150+50），不是本账号实际到账
+      return jsonResponse({ code: 0, checked_in: checked || claimed, credits: 150, extra_credits: 50, message: 'success' });
     }
     if (u.pathname.endsWith('/checkin_credits/claim')) {
       // 真实契约：claim 成功只有 code/message，没有 points
+      if (claimStatus === 200) claimed = true;
       return jsonResponse(claimStatus === 200
         ? { code: 0, message: 'success' }
         : { code: 9074, message: 'rate limited' }, claimStatus);
     }
     if (u.pathname.endsWith('/pay/ide_user_ent_usage')) {
-      return jsonResponse({ data: { usage_summary: { total_amount: 1100, consumed_amount: 800 } } });
+      // 签到前余额 300，签到后 400 → 差额 100 才是「本次到账」
+      return jsonResponse({ data: { usage_summary: { total_amount: claimed ? 1200 : 1100, consumed_amount: 800 } } });
     }
     if (u.pathname.endsWith('/user_current_entitlement_list')) {
       return jsonResponse({ data: { usage_summary: { total_amount: 1100, consumed_amount: 800 } } });
@@ -50,14 +50,17 @@ test('Trae 单账号签到：真实路由 + 真实 KV + mock 上游', async (t) 
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.equal(data.state, 'checked');
-  assert.equal(data.points, 200); // status.credits 150 + extra_credits 50
-  assert.equal(data.credits, 300); // usage_summary 1100 - 800
+  assert.equal(data.points, 100); // 签到前后余额差额 400-300，不是 status 的 150+50
+  assert.equal(data.credits, 400); // usage_summary 1200 - 800
+  assert.equal(data.plan, 'free');
 
   const list = await (await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.accounts[0].signedToday, true);
-  assert.equal(list.accounts[0].lastCredit, 200);
-  assert.equal(list.accounts[0].credits, 300);
-  assert.equal(list.accounts[0].totalCredit, 200);
+  assert.equal(list.accounts[0].lastCredit, 100);
+  assert.equal(list.accounts[0].creditVerified, true);
+  assert.equal(list.accounts[0].plan, 'free');
+  assert.equal(list.accounts[0].credits, 400);
+  assert.equal(list.accounts[0].totalCredit, 100);
 });
 
 test('Trae 已签状态查询会跳过 claim', async (t) => {
@@ -107,7 +110,7 @@ test('Trae 上游 5xx 记为可重试错误而不是 token_dead', async (t) => {
   assert.match(data.msg, /5xx|上游/);
 });
 
-test('Trae 已签但没有本次到账时补查当日额度与余额，且只补一次', async (t) => {
+test('Trae 旧版本推算的到账金额会被作废，不会伪造数字', async (t) => {
   const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
   let statusCalls = 0;
   let balanceCalls = 0;
@@ -129,13 +132,15 @@ test('Trae 已签但没有本次到账时补查当日额度与余额，且只补
   const { cookie } = await h.login();
   await h.seedAccount('trae', {
     id: 'trae-backfill',
-    label: 'Trae 补数据',
+    label: 'Trae 旧数值',
     deviceId: '123456789012345',
     accessToken: futureJwt({ sub: 'backfill' }),
     refreshToken: 'rt',
     lastState: 'checked',
     lastOkDate: today,
-    lastCredit: null,
+    // 旧版本按 status.credits+extra 推算出来的 200，没有 creditSource
+    lastCredit: 200,
+    totalCredit: 200,
     credits: 150,
     balanceAt: 0,
   });
@@ -147,22 +152,22 @@ test('Trae 已签但没有本次到账时补查当日额度与余额，且只补
   });
   const first = await (await post()).json();
   assert.equal(first.state, 'skipped');
-  assert.equal(statusCalls, 1);
+  assert.equal(statusCalls, 0, '跳过分支不再用 status 猜金额');
   assert.equal(balanceCalls, 1);
 
   const list = await (await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) })).json();
-  assert.equal(list.accounts[0].lastCredit, 200);
+  assert.equal(list.accounts[0].lastCredit, null, '没有余额差额凭证的旧值必须作废');
+  assert.equal(list.accounts[0].creditVerified, false);
+  assert.equal(list.accounts[0].totalCredit, 0, '累计里加过的错误额度也要退回');
   assert.equal(list.accounts[0].credits, 300);
 
   const second = await (await post()).json();
   assert.equal(second.state, 'skipped');
-  assert.equal(statusCalls, 1, '补到后不应再查 status');
   assert.equal(balanceCalls, 1, '6 小时内不应重复查余额');
 });
 
 test('Trae claim 只有 HTTP 401 没有业务 code 时也会刷新令牌重试', async (t) => {
   let claims = 0;
-  let statusReads = 0;
   const h = await createHarness({
     outbound: async (request) => {
       const u = new URL(request.url);
@@ -171,8 +176,7 @@ test('Trae claim 只有 HTTP 401 没有业务 code 时也会刷新令牌重试',
       }
       if (u.hostname !== 'api.trae.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
       if (u.pathname.endsWith('/checkin_credits/status')) {
-        statusReads++;
-        return jsonResponse({ code: 0, checked_in: statusReads > 1, credits: 150, extra_credits: 50, message: 'success' });
+        return jsonResponse({ code: 0, checked_in: claims > 1, credits: 150, extra_credits: 50, message: 'success' });
       }
       if (u.pathname.endsWith('/checkin_credits/claim')) {
         claims++;
@@ -182,7 +186,8 @@ test('Trae claim 只有 HTTP 401 没有业务 code 时也会刷新令牌重试',
           : jsonResponse({ code: 0, message: 'success' });
       }
       if (u.pathname.endsWith('/pay/ide_user_ent_usage')) {
-        return jsonResponse({ data: { usage_summary: { total_amount: 300, consumed_amount: 0 } } });
+        // 第一次 claim 前 300，重试成功后 400 → 差额 100
+        return jsonResponse({ data: { usage_summary: { total_amount: claims > 1 ? 400 : 300, consumed_amount: 0 } } });
       }
       if (u.pathname.endsWith('/user_current_entitlement_list')) {
         return jsonResponse({ data: { usage_summary: { total_amount: 300, consumed_amount: 0 } } });
@@ -208,8 +213,8 @@ test('Trae claim 只有 HTTP 401 没有业务 code 时也会刷新令牌重试',
   });
   const data = await res.json();
   assert.equal(data.state, 'checked');
-  assert.equal(data.points, 200);
-  assert.equal(data.credits, 300);
+  assert.equal(data.points, 100);
+  assert.equal(data.credits, 400);
   assert.equal(claims, 2, '应当刷新后重试一次 claim');
 });
 
@@ -257,8 +262,38 @@ test('Trae 账户信息刷新失败时采用并发写入的新令牌', async (t)
   const data = await res.json();
   assert.equal(data.ok, true);
   assert.equal(data.credits, 120);
-  assert.equal(data.todayCredit, 200);
+  assert.equal(data.todayCredit, null, 'status 不提供当日到账，不能拿 150+50 顶上');
   assert.equal(data.checkedToday, true);
+});
+
+test('Trae 账户信息只回显可信的当日到账与套餐', async (t) => {
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  const h = await createHarness({ outbound: traeMock({ checked: true }) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('trae', {
+    id: 'trae-plan',
+    label: 'Trae 免费号',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'plan' }),
+    refreshToken: 'rt',
+    lastState: 'checked',
+    lastOkDate: today,
+    lastCredit: 100,
+    creditSource: 'balance',
+    plan: 'free',
+    totalCredit: 100,
+  });
+
+  const info = await (await h.fetch('/trae/api/info?id=trae-plan', { headers: cookieHeader(cookie) })).json();
+  assert.equal(info.ok, true);
+  assert.equal(info.todayCredit, 100);
+  assert.equal(info.creditVerified, true);
+  assert.equal(info.plan, 'free');
+
+  const list = await (await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].creditVerified, true);
+  assert.equal(list.accounts[0].plan, 'free');
 });
 
 test('Trae 批量签到通过 HMAC 自请求完成（含 run-one 鉴权）', async (t) => {
