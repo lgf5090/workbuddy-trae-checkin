@@ -32,10 +32,12 @@
 | Secret          | `MASTER_KEY`  | 32 字节随机值的 base64，用来加密所有令牌                    |
 | Secret          | `ADMIN_TOKEN` | 你自己定的**页面登录密码**；只在 `/api/ping` 接受，登录后改用 HttpOnly 会话 Cookie |
 | Secret          | `CRON_SECRET` | `/cron` 专用口令，**必填**（不再回退 `ADMIN_TOKEN`）        |
-| Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求的独立口令；不配时批量签到降级为单次调用直接执行，账号多时可能触达子请求上限，且网络上不会再传 `ADMIN_TOKEN` |
+| Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求口令，**只允许 `/<platform>/api/run-one`**；不再作为通用管理 API 凭证。不配时批量签到降级为单次调用直接执行，账号多时可能触达子请求上限 |
 | Secret          | `SESSION_SECRET` | （可选）会话 Cookie 签名密钥；不配时用 `ADMIN_TOKEN`，换密码即让所有旧会话失效 |
-| Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求用它，避免从 KV 学 origin |
+| Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求优先用它，未配置时登录成功会自动学习 origin |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
+
+> 当前仓库还提供 `wrangler.jsonc` / `.dev.vars.example`：本地开发执行 `cp .dev.vars.example .dev.vars`（Windows 用 `Copy-Item`），把 `wrangler.jsonc` 里的 KV `id` 换成自己的命名空间 ID，然后 `npm run dev`。生产密钥仍建议用 `wrangler secret put` 或控制台 Secret。
 
 生成主密钥：浏览器 F12 → Console 里跑
 
@@ -44,6 +46,8 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 ```
 
 > 结果一定是 **44 个字符、以 `=` 结尾**。`MASTER_KEY` 丢了 = KV 里的令牌全解不开，只能重新扫码，**存进密码管理器**。
+
+> 命令行部署（推荐，配置可版本化）：`npm install` → `npx wrangler kv namespace create KV` → 把返回的 id 填进 `wrangler.jsonc` → `npx wrangler secret put MASTER_KEY`（ADMIN_TOKEN / CRON_SECRET / INTERNAL_SECRET / SESSION_SECRET 同理）→ `npx wrangler deploy`。本地开发用 `.dev.vars.example` 复制成 `.dev.vars` 后 `npm run dev`。
 
 1. **Settings → Triggers → Cron Triggers** 加一条：`10 0 * * *`（北京 08:10）；想给 Qoder 补一轮，再加 `20 2 * * *`（北京 10:20，只跑 Qoder）
 
@@ -141,7 +145,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 - **账号排行**：谁领得最多、成功/失败天数
 - **导出 CSV**：把逐日数据下载下来，自己再做透视
 
-统计只读 KV 里的 `stat:YYYY-MM` 记录，**不会额外调用平台接口**，所以打开统计页不消耗签到配额，也不会触发风控。记录里只有状态、到账、余额、备注，不含任何令牌。
+统计只读 KV 里的 `<platform>:stat:YYYY-MM` 记录，**不会额外调用平台接口**，所以打开统计页不消耗签到配额，也不会触发风控。记录里只有状态、到账、余额、备注，不含任何令牌。
 
 > 「已签但没有新增到账」记 0 分，所以趋势图反映的是**实际到手**，不是「签了几次」。
 
@@ -235,7 +239,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 
 点顶栏「通知」打开配置，Telegram / QQ 机器人 / Bark / 邮箱四个渠道各自独立，填完点「发测试」就能立刻验证。
 
-![通知设置：Telegram 与 QQ 机器人，密钥明文回显，下方是本机取 OpenID 的命令](screenshot-notify.png)
+![旧版通知设置截图：当时密钥明文回显。当前版本已改为掩码，只显示“已配置”占位，不会回传密钥明文](screenshot-notify.png)
 
 每轮跑完（定时任务或「全部签到」）推一条汇总，四个渠道各管各的，都不配就静默跳过。Telegram / QQ / Bark / 邮箱都可以勾选「只在失败时发」，全部成功就不推送，避免每天刷屏。
 
@@ -277,6 +281,19 @@ Qoder  ⚠️ 1/2 · 失败 1
 
 ---
 
+### 通知环境变量（可选，作为 UI 配置的默认值）
+
+| 渠道 | 变量 |
+| --- | --- |
+| Telegram | `TG_BOT_TOKEN`、`TG_CHAT_ID`、`TG_ONLY_ON_FAILURE` |
+| QQ 机器人 | `QQ_APP_ID`、`QQ_APP_SECRET`、`QQ_OPENID`、`QQ_SANDBOX`、`QQ_ONLY_ON_FAILURE` |
+| Bark | `BARK_KEY`、`BARK_SERVER`、`BARK_SOUND`、`BARK_GROUP`、`BARK_ONLY_ON_FAILURE` |
+| Cloudflare Email | `CF_EMAIL_ACCOUNT_ID`、`CF_EMAIL_API_TOKEN`、`CF_EMAIL_FROM`、`CF_EMAIL_FROM_NAME`、`CF_EMAIL_TO`、`CF_EMAIL_ONLY_ON_FAILURE` |
+
+UI 保存的配置优先于环境变量；密钥类字段在 UI 中只显示“已配置”，不会回传明文。Bark 服务器只允许公网 https，通知请求拒绝跟随重定向。
+
+---
+
 ## 六、常见问题
 
 | 现象                                     | 处理                                        |
@@ -302,7 +319,7 @@ Qoder  ⚠️ 1/2 · 失败 1
 
 ## 七、说明
 
-**安全**：KV 里存的是 AES-256-GCM 密文（每条记录独立 salt + IV，密钥由 `MASTER_KEY` 经 HKDF 派生）；账号记录从 v2 起把记录所在的 KV key 作为 AAD 绑进密文，旧 v1 记录仍可读，下次写回自动升级。接口不返回任何令牌；登录密码、Cron 口令、内部自请求口令三者分离（`ADMIN_TOKEN` / `CRON_SECRET` / `INTERNAL_SECRET`），泄露一个不会连带另外两个。控制台登录成功后服务端只下发 12 小时 `HttpOnly; Secure; SameSite=Strict` 会话 Cookie，前端不保存任何令牌；`ADMIN_TOKEN` 只在 `/api/ping` 接受，其它接口只认会话 Cookie 或内部密钥；退出登录会写全局吊销水位，让已签发会话失效（KV 最终一致，跨边缘节点可能有最多约 60 秒延迟）。边界是：令牌在 Worker 内存里必然有一刻是明文，云端能看到什么取决于你是否信任它——介意就部署到自己账号下。
+**安全**：KV 里存的是 AES-256-GCM 密文（每条记录独立 salt + IV，密钥由 `MASTER_KEY` 经 HKDF 派生）；账号记录从 v2 起把记录所在的 KV key 作为 AAD 绑进密文，旧 v1 记录仍可读，下次写回自动升级。接口不返回任何令牌；登录密码、Cron 口令、内部自请求口令三者分离（`ADMIN_TOKEN` / `CRON_SECRET` / `INTERNAL_SECRET`）。控制台登录成功后服务端只下发 12 小时 `HttpOnly; Secure; SameSite=Strict` 会话 Cookie，前端不保存任何令牌；`ADMIN_TOKEN` 只在 `/api/ping` 接受，普通管理接口只认会话 Cookie，`INTERNAL_SECRET` 只允许 `/<platform>/api/run-one`；退出登录需要有效会话，会写全局吊销水位（KV 最终一致，跨边缘节点可能有最多约 60 秒延迟）。边界是：令牌在 Worker 内存里必然有一刻是明文，云端能看到什么取决于你是否信任它——介意就部署到自己账号下。
 
 > 用 curl / 脚本调用管理接口时，先 `POST /api/ping`，body 为 `{"password":"你的ADMIN_TOKEN"}` 并保存返回的 Cookie（`curl -c cookies.txt`），后续请求带 `-b cookies.txt`。`ADMIN_TOKEN` 不再直接用于其它接口。
 
@@ -316,21 +333,51 @@ Qoder  ⚠️ 1/2 · 失败 1
 
 ## 八、开发与测试
 
-仓库带了一个最小的 ESLint 配置和 `node:test` 单测（只依赖 Node 内置模块，不需要真实账号）：
+环境：Node 22+（`node:test` + Miniflare 5），本地不需要真实账号。
 
 ```bash
-npm install        # 只装 eslint
-npm test           # node --test tests/*.test.mjs
-npm run lint       # eslint worker.js tests
+npm install
+npm run test:unit         # tests/unit：工具/加密/会话/统计/池/安全/共享管道
+npm run test:integration  # tests/integration：Miniflare 真 KV + workerd + mock 上游
+npm test                  # 顺序执行 unit + integration
+npm run lint              # eslint worker.js tests
+npm run dev               # wrangler dev（需要先准备 .dev.vars）
 ```
 
-单测覆盖 JWT 过期解析、AAD v2 加解密、会话签名/登出水位、状态口径、统计聚合、并发池、KV 锁、静态资源拆分，以及四个平台真实的 `/api/list`、`/api/rename`、`/api/remove`、`/api/run` 路由（含鉴权、坏记录标记）；`worker.js` 末尾的 `__test` 导出只给测试用，不含任何密钥。
+集成测试使用 `tests/integration/helpers.mjs` 启动真实 workerd：KV 是 Miniflare 本地命名空间，Worker 对自身 origin 的 fetch 会回环到同一实例，上游请求通过 `outboundService` mock。已覆盖登录/登出/限流、静态资源与 CSP、四平台 list/rename/remove、统计聚合、通知合并与渠道发送、Cron/scheduled、Trae/WB/Qoder/豆包单账号签到、删除并发竞态、SSRF/非法 region 等。测试按领域拆分，不在一个文件里。
+
+`worker.js` 末尾的 `__test` 导出只给测试用，不含任何密钥。
 
 四个平台的账号存储、列表摘要、改名删除、单账号自请求、批量执行、每日统计和模块路由都由同一个 `makePlatformKit` 提供，平台只描述自己的差异项（KV 绑定、HKDF info、签到函数、对外字段）。所以改一次并发/锁/鉴权逻辑，四个平台同时生效，不用再改四遍。
 
 控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到每个平台用 4 路并发自请求，单账号入口带 KV 锁，降低并发轮换令牌的概率。
 
-`/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 一律要会话 Cookie 或 `INTERNAL_SECRET`。
+`/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 只认会话 Cookie；`INTERNAL_SECRET` 仅用于 `/<platform>/api/run-one`。
+
+---
+
+### 路由表（主要入口）
+
+| 路由 | 方法 | 鉴权 |
+| --- | --- | --- |
+| `/health` | GET | 公开 |
+| `/qq/openid-helper.mjs` | GET | 公开 |
+| `/`、`/app.css`、`/app.js`、`/favicon.svg`、`/apple-touch-icon.png` | GET | 公开静态资源 |
+| `/api/ping` | POST | `ADMIN_TOKEN` 或已有会话 |
+| `/api/session` | GET | 会话 |
+| `/api/logout` | POST | 会话（全局吊销） |
+| `/api/stats?days=7\|30\|90` | GET | 会话 |
+| `/api/run-all` | POST | 会话 |
+| `/api/notify` | GET/POST | 会话 |
+| `/api/notify/test` | POST | 会话 |
+| `/api/version` | GET | 会话 |
+| `/cron` | POST | `X-Cron-Secret` |
+| `/{platform}/api/list`、`rename`、`run` | GET/POST | 会话 |
+| `/{platform}/api/remove` | POST | 会话（Trae 为 `/trae/api/accounts/remove`） |
+| `/{platform}/api/run-one` | POST | 会话，或 `INTERNAL_SECRET`（仅此路径） |
+| `/{platform}/api/add`、`cookie`、`mode`、`login/*`、`machine*`、`inspect` | GET/POST | 会话 |
+
+`platform` 取 `trae` / `wb` / `qoder` / `doubao`。除 `/health`、`/qq/openid-helper.mjs`、静态资源和 `/cron` 外，所有接口都不接受 `INTERNAL_SECRET`。
 
 ---
 
@@ -343,7 +390,7 @@ npm run lint       # eslint worker.js tests
 | Trae | `x-app-version`、`ClientVersion`、`IDEVersion`、UA | `1.107.1` | 暂无环境变量，改 `UPSTREAM_VERSIONS.trae.ide` |
 | Trae 扫码 | `x_app_version`、`plugin_version`、登录页 UA | `3.3.100` / `2.3.83560` | 同上 |
 | Qoder | `cosy-version`（活动是否下发按它门控） | `0.4.8` | `QODER_CLIENT_VERSION` / `_CN` / `_INTL` |
-| 豆包 | `pc_version` / `runtime_version` | `2.33.5` / `3.42.2` | 单账号可在记录里覆盖 `clientVersion` |
+| 豆包 | `pc_version` / `runtime_version` | `2.33.5` / `3.42.2` | 旧记录可带 `clientVersion`；当前无 UI/API 修改入口 |
 | WorkBuddy | UA（自报，服务端不校验版本） | `workbuddy-signin-worker/1.0` | 无需 |
 
 线上跑的是哪一版、当前生效的上游版本号，用一个需要登录的只读接口就能看：
