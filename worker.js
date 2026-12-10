@@ -347,6 +347,8 @@ async function _openRecord(masterKeyB64, infoStr, text, aad) {
 const STAT_TTL = 300 * 86400;
 const FAIL_STATES = new Set(['error', 'token_dead']);
 const OK_STATES = new Set(['checked', 'already']);
+/* 统计里算「这天签到了」的状态：和外壳 STAT_OK 保持一致 */
+const STAT_OK_STATES = new Set(['checked', 'already', 'skipped']);
 
 /**
  * 造一个平台的公共管道。spec 里只有真正的差异项：
@@ -445,6 +447,56 @@ function makePlatformKit(spec) {
       ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
       ...(fields ? fields(a, now, today) : {}),
     };
+  }
+
+  /**
+   * 从 stat:YYYY-MM 里算每个账号的连续签到天数（只读 KV，不打平台接口）。
+   * 统计键本来就按天按账号存状态，顺手给列表/信息弹窗补「连签」，
+   * 这样没有平台连签字段的 Trae/Qoder 也能显示真实天数。
+   */
+  async function statStreaks(env, now = Date.now()) {
+    const today = bjDay(now);
+    const months = [];
+    const cur = new Date(now + 8 * 3600e3);
+    for (let i = 0; i < 3; i++) {
+      months.push(cur.toISOString().slice(0, 7));
+      cur.setUTCDate(1);
+      cur.setUTCMonth(cur.getUTCMonth() - 1);
+    }
+    const boxes = await Promise.all(months.map((m) => kv(env).get('stat:' + m).catch(() => null)));
+    const okDays = new Map(); // id -> Set(YYYY-MM-DD)
+    for (const raw of boxes) {
+      if (!raw) continue;
+      let box;
+      try {
+        box = JSON.parse(raw) || {};
+      } catch {
+        continue;
+      }
+      for (const [day, bucket] of Object.entries(box)) {
+        if (!bucket || typeof bucket !== 'object') continue;
+        for (const [id, v] of Object.entries(bucket)) {
+          const st = String((Array.isArray(v) ? v[0] : '') || '');
+          if (!STAT_OK_STATES.has(st)) continue;
+          let set = okDays.get(id);
+          if (!set) okDays.set(id, (set = new Set()));
+          set.add(day);
+        }
+      }
+    }
+    const out = new Map();
+    for (const [id, set] of okDays) {
+      const cursor = new Date(now + 8 * 3600e3);
+      // 今天还没跑就从昨天起算，别把「今天没到点」算成断签
+      if (!set.has(today)) cursor.setUTCDate(cursor.getUTCDate() - 1);
+      let streak = 0;
+      for (; streak < 400; streak++) {
+        if (!set.has(cursor.toISOString().slice(0, 10))) break;
+        cursor.setUTCDate(cursor.getUTCDate() - 1);
+      }
+      if (streak) out.set(id, streak);
+    }
+    return out;
   }
 
   async function putAccount(env, acct) {
@@ -754,6 +806,8 @@ function makePlatformKit(spec) {
     }
 
     const extra = listHooks && listHooks.extra ? await listHooks.extra(env, { now, today }) : null;
+    // 连签来自本地统计键，读 3 个月足够；失败就当没有，不影响列表
+    const streaks = await statStreaks(env, now).catch(() => new Map());
     const accounts = [];
     for (const m of list) {
       const a = m.metadata && typeof m.metadata === 'object' ? m.metadata : loaded.get(m.id);
@@ -770,6 +824,7 @@ function makePlatformKit(spec) {
         cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
         // 令牌与私钥永不下发
       };
+      if (streaks.has(m.id)) item.statStreak = streaks.get(m.id);
       if (listHooks && listHooks.patch) Object.assign(item, listHooks.patch(item, { now, today }, extra));
       accounts.push(item);
     }
@@ -1406,6 +1461,9 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       const st = await statusOf(String(acct.accessToken), acct).catch(() => null);
       if (st?.reward != null) {
         acct.lastCredit = st.reward;
+        // 老版本 claim 不返 points，累计一直没加上今天的额度；补到当日额度时
+        // 至少让「累计」不小于今天这一笔，避免列表出现「本次 +200 / 累计 0」
+        if (Number(acct.totalCredit || 0) < st.reward) acct.totalCredit = st.reward;
         acct.lastMsg = '+' + st.reward + ' 积分';
         changed = true;
       }
@@ -1660,11 +1718,22 @@ async function handleInfo(request, env) {
   try {
     const st = await statusOf(token, acct);
     const bal = await creditsOf(token, acct).catch(() => null);
+    // 把最新余额写回记录：刷新页面/重新拉列表后仍是这个值。锁内重读，避免覆盖并发签到。
+    if (bal != null) {
+      await kit.withAccountLock(env, id, async (fresh) => {
+        if (!fresh) return null;
+        fresh.credits = bal;
+        fresh.balanceAt = Date.now();
+        await putAccount(env, fresh);
+        return fresh;
+      }).catch(() => null);
+    }
     return json({
       ok: true,
       id,
       label: acct.label,
-      checkedToday: !!(st && st.ok && st.checked),
+      // 状态查询失败时给 null（未知），前端不要把它当成「今日未签」
+      checkedToday: st && st.ok ? st.checked === true : null,
       credits: bal ?? acct.credits ?? null,
       todayCredit: st && st.reward != null ? st.reward : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
@@ -2777,15 +2846,28 @@ async function handleInfo(request, env) {
 
   try {
     const st = await checkinStatus(acct.accessToken, region);
+    const streak = st.ok ? numOrNull(st.data.streak_days) : null;
+    const total = st.ok ? numOrNull(st.data.total_credits) : null;
+    // 实时查询得到的连签/本期写回记录，列表刷新后仍是最新值（WB 没有余额接口）
+    if (streak != null || total != null) {
+      await kit.withAccountLock(env, id, async (fresh) => {
+        if (!fresh) return null;
+        if (streak != null) fresh.streak = streak;
+        if (total != null) fresh.total = total;
+        await putAccount(env, fresh);
+        return fresh;
+      }).catch(() => null);
+    }
     return json({
       ok: true,
       id,
       label: acct.label,
-      checkedToday: !!(st.ok && st.data && st.data.checked_in_today === true),
+      // 状态查询失败时给 null（未知），别把失败当成「今日未签」
+      checkedToday: st.ok ? st.data.checked_in_today === true : null,
       // 活动状态接口里的 total_credits 是「本期累计」，streak_days 是连签天数；
       // WB 没有单独的余额接口，实时查询只更新这两个字段。
-      streak: st.ok ? numOrNull(st.data.streak_days) : null,
-      total: st.ok ? numOrNull(st.data.total_credits) : null,
+      streak,
+      total,
       raw: st.ok ? sanitizeInspect(st.data) : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     });
@@ -3951,6 +4033,8 @@ const kit = makePlatformKit({
     lastCredit: a.lastCredit ?? null,
     lastStreak: a.lastStreak ?? null,
     totalCredit: a.totalCredit ?? 0,
+    // 活动接口偶尔会带余额字段；只有真的查到才写回，查不到保持 null
+    credits: typeof a.credits === 'number' ? Math.round(a.credits * 100) / 100 : null,
   }),
 });
 
@@ -4559,7 +4643,17 @@ async function handleInspect(request, env) {
     // 查不到的（豆包没有余额接口）就不返回，让前端自己回退
     if (daily.length) out.checkedToday = daily.some((t) => t.checked);
     const bal = liveCredits(detail ? detail.json : launch.raw);
-    if (bal != null) out.credits = bal;
+    if (bal != null) {
+      out.credits = bal;
+      // 查到余额就写回记录，列表的「余额」列刷新后仍能显示；锁内重读避免覆盖并发签到
+      await kit.withAccountLock(env, acct.id, async (fresh) => {
+        if (!fresh) return null;
+        fresh.credits = bal;
+        fresh.balanceAt = Date.now();
+        await putAccount(env, fresh);
+        return fresh;
+      }).catch(() => null);
+    }
     return json(out);
   } catch (e) {
     return json({ label: acct.label, kind: acct.kind, error: e.message, state: e.state || 'error' }, 502);
@@ -6379,10 +6473,13 @@ const PAGE_CSS = `
   .list th.sortable{cursor:pointer;border-radius:6px 6px 0 0;transition:background .15s,color .15s}
   .list th.sortable:hover{background:var(--surface-2);color:var(--pri)}
   .list th .sort-icon{display:inline-block;width:14px;height:14px;vertical-align:-2px;margin-left:4px;
-       opacity:.5;transition:opacity .15s,transform .2s}
+       opacity:.5;transition:opacity .15s}
   .list th.sortable:hover .sort-icon{opacity:.8}
   .list th.sort-asc .sort-icon,.list th.sort-desc .sort-icon{opacity:1;color:var(--pri)}
-  .list th.sort-desc .sort-icon{transform:rotate(180deg)}
+  /* 升序只留向上箭头、降序只留向下箭头；还原时恢复双箭头图标 */
+  .list th.sort-asc .sort-icon .si-dn,.list th.sort-desc .sort-icon .si-up{display:none}
+  .list th.sort-asc .sort-icon .si-up{transform:translateY(4.5px)}
+  .list th.sort-desc .sort-icon .si-dn{transform:translateY(-4.5px)}
   .list td{padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
   .list tbody tr{transition:background .16s ease,box-shadow .16s ease}
   .list tbody tr:hover{background:var(--surface-2);box-shadow:inset 3px 0 0 var(--pri)}
@@ -6772,6 +6869,7 @@ function opsHtmlDoubao(a){
     + '<button data-cookie="' + id + '" title="更新 Cookie">' + ICON_COOKIE + 'Cookie</button>'
     + '<button data-mode="' + id + '" data-on="' + (a.autoClaim ? '1' : '0') + '" title="切换自动领取">'
       + ICON_TOGGLE + (a.autoClaim ? '自动：开' : '自动：关') + '</button>'
+    + '<button data-bal="doubao|' + id + '" title="查询活动里带的最新余额（只读，不会领取）">' + ICON_BAL + '查余额</button>'
     + '<button data-info="doubao|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
     + '<button data-del="doubao|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>'
     + '<button data-more="doubao|' + id + '" title="更多操作（触屏/键盘可用）">⋯</button>';
@@ -6891,8 +6989,9 @@ const ICON_INFO = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><pat
 const ICON_TRASH = '<svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
 const ICON_COOKIE = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0"/></svg>';
 const ICON_TOGGLE = '<svg viewBox="0 0 24 24"><rect x="1" y="5" width="22" height="14" rx="7"/><circle cx="16" cy="12" r="3"/></svg>';
-const ICON_SORT = '<svg class="sort-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10l5-5 5 5"/><path d="M7 14l5 5 5-5"/></svg>';
+const ICON_SORT = '<svg class="sort-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path class="si-up" d="M7 10l5-5 5 5"/><path class="si-dn" d="M7 14l5 5 5-5"/></svg>';
 const ICON_MACHINE = '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>';
+const ICON_BAL = '<svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="14" rx="2"/><path d="M2 10h20M16 15h2"/></svg>';
 
 function opsHtml(p, a){
   const id = esc(a.id);
@@ -6909,6 +7008,7 @@ function opsHtml(p, a){
     + '>' + ICON_CHECK + '签到</button>'
     + '<button class="re" data-one="' + p + '|' + id + '|1" title="忽略今日已签，重新提交一次">' + ICON_REFRESH + '重签</button>'
     + machine
+    + '<button data-bal="' + p + '|' + id + '" title="查询平台最新余额（只读，不会签到）">' + ICON_BAL + '查余额</button>'
     + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
     + '<button data-del="' + p + '|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>'
     + '<button data-more="' + p + '|' + id + '" title="更多操作（触屏/键盘可用）">⋯</button>';
@@ -6933,6 +7033,7 @@ function renderTrae(d){
     { key:'label', label:'备注' },
     { key:'state', label:'状态' },
     { key:'gain', label:'本次' },
+    { key:'totalCredit', label:'累计' },
     { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
@@ -6947,6 +7048,7 @@ function renderTrae(d){
           + '<td class="st" data-label="状态">' + tagTrae(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
+          + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
           + '<td class="num" data-label="余额">' + fmt(a.credits) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作" class="ops">' + opsHtml('trae', a) + '</td>'
@@ -6967,7 +7069,9 @@ function renderWb(d){
     { key:'label', label:'备注' },
     { key:'state', label:'状态' },
     { key:'streak', label:'连签' },
-    { key:'total', label:'本期' },
+    { key:'gain', label:'本次' },
+    { key:'total', label:'累计' },
+    { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
   box.innerHTML = '<table><thead><tr>'
@@ -6975,6 +7079,7 @@ function renderWb(d){
     + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         const m = msgWb(a);
+        const gain = (a.signedToday && a.lastState==='checked' && a.lastCredit!=null) ? '+' + esc(a.lastCredit) : '—';
         return '<tr data-id="' + esc(a.id) + '">'
           + '<td class="labcell" data-label="备注">' + labCellHtml('wb', a.id, a.label,
               '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 www.workbuddy.ai' : '国内版 copilot.tencent.com') + '">'
@@ -6982,7 +7087,9 @@ function renderWb(d){
           + '<td class="st" data-label="状态">' + tagWb(a)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : esc(a.streak) + ' 天') + '</td>'
-          + '<td class="num" data-label="本期">' + fmt(a.total) + '</td>'
+          + '<td class="num" data-label="本次">' + gain + '</td>'
+          + '<td class="num" data-label="累计">' + fmt(a.total) + '</td>'
+          + '<td class="num" data-label="余额" title="WorkBuddy 没有余额接口">' + fmt(a.credits) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作" class="ops">' + opsHtml('wb', a) + '</td>'
           + '</tr>';
@@ -7011,6 +7118,7 @@ function renderQoder(d){
     { key:'state', label:'状态' },
     { key:'gain', label:'本次' },
     { key:'totalCredit', label:'累计' },
+    { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
   box.innerHTML = warn
@@ -7034,6 +7142,7 @@ function renderQoder(d){
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
+          + '<td class="num" data-label="余额" title="Qoder 没有余额接口">' + fmt(a.credits) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作" class="ops">' + opsHtml('qoder', a) + '</td>'
           + '</tr>';
@@ -7127,6 +7236,44 @@ function bindDel(){
   });
 
   bindInfo();
+  bindBalance();
+}
+
+/* 行内「查余额」：只读查询平台最新余额/累计，服务端会顺手写回记录，刷新页面也还在 */
+function bindBalance(){
+  document.querySelectorAll('[data-bal]').forEach(function(b){
+    b.onclick = function(){
+      const parts = b.dataset.bal.split('|');
+      refreshBalance(parts[0], parts[1]);
+    };
+  });
+}
+function refreshBalance(p, id){
+  const btn = document.querySelector('[data-bal="' + p + '|' + id + '"]');
+  if(btn) btn.disabled = true;
+  api(API_URL.info[p] + '?id=' + encodeURIComponent(id))
+    .then(function(d){
+      const list = (state.data[p] && state.data[p].accounts) || [];
+      const a = list.find(function(x){ return x.id === id; });
+      if(!a) return null;
+      let got = '';
+      if(d.credits != null){ a.credits = d.credits; got = '余额 ' + fmt(d.credits); }
+      if(p === 'wb'){
+        // WB 没有余额接口，能刷新的是本期累计与连签
+        if(d.total != null) a.total = d.total;
+        if(d.streak != null) a.streak = d.streak;
+        if(!got) got = '本期 ' + fmt(a.total) + ' / 连签 ' + (a.streak == null ? '—' : a.streak + ' 天');
+      }
+      if(d.todayCredit != null) a.lastCredit = d.todayCredit;
+      renderPlatform(p, state.data[p]);
+      renderStat();
+      toast(got
+        ? API_URL.name[p] + '：已更新 ' + got
+        : API_URL.name[p] + '：该平台没有余额接口');
+      return null;
+    })
+    .catch(function(e){ showErr(p, e); toast(API_URL.name[p] + '：查询失败'); })
+    .then(function(){ if(btn) btn.disabled = false; });
 }
 
 /* 表头排序：点击切换 升序 → 降序 → 还原，重新排列 tbody 行 */
@@ -7248,6 +7395,30 @@ function showAccountInfo(p, id){
   renderAccountInfoRows(p, a);
   document.getElementById('infoModal').hidden = false;
 }
+/* 弹窗里把内部状态码翻成中文；lastMsg 为空时用状态说明兜底，别只显示 “-” */
+const STATE_ZH = {
+  new:'待运行', checked:'已领取', already:'今日已签', skipped:'今日已跳过',
+  pending:'待确认', confirming:'待确认', error:'失败', token_dead:'令牌失效',
+  rate:'限流', cooldown:'冷却中', wait:'暂无可领', available:'可领取',
+  inactive:'无活动', official:'需客户端', blocked:'设备已领',
+};
+const STATE_HINT = {
+  new:'还没有运行过',
+  checked:'今天已成功领取',
+  already:'服务端确认今天已领取',
+  skipped:'今天已完成，本轮跳过',
+  pending:'已提交，等待下一轮确认',
+  confirming:'已提交，活动详情还没确认到账',
+  error:'上次运行失败，可查看平台错误后重试',
+  token_dead:'登录态失效，需要删除后重新添加',
+  rate:'被平台限流，稍后自动重试',
+  cooldown:'限流冷却中，到点自动重试',
+  wait:'接口没有可领取的活动',
+  available:'今天可以领取，但这个账号没开自动领取',
+  inactive:'没有可参与的签到活动',
+  official:'需要豆包电脑版客户端发起',
+  blocked:'同一设备今天已被其他账号领取',
+};
 function renderAccountInfoRows(p, a, extraNote){
   // 各平台的「数值」含义不同：只有 Trae 有账户余额，其它平台给的是本期/累计，别统一叫「余额」
   const amountRows = p === 'doubao'
@@ -7260,15 +7431,16 @@ function renderAccountInfoRows(p, a, extraNote){
     : p === 'qoder'
       ? [['累计领取', fmt(a.totalCredit)], ['本次到账', fmt(a.lastCredit)]]
       : p === 'wb'
-        ? [['本期累计', fmt(a.total)]]
-        : [['余额', fmt(a.credits)], ['本次到账', fmt(a.lastCredit)]];
+        ? [['本期累计', fmt(a.total)], ['本次到账', fmt(a.lastCredit)]]
+        : [['累计领取', fmt(a.totalCredit)], ['余额', fmt(a.credits)], ['本次到账', fmt(a.lastCredit)]];
+  const streak = a.streak != null ? a.streak : (a.lastStreak != null ? a.lastStreak : a.statStreak);
   const rows = [
     ['备注', esc(a.label)],
     ['平台', PLATFORM_NAME[p] + (a.regionName ? ' · ' + esc(a.regionName) : '')],
-    ['状态', esc(a.lastState || '—')],
-    ['说明', esc(a.lastMsg || '—')],
+    ['状态', esc(STATE_ZH[a.lastState] || a.lastState || '—')],
+    ['说明', esc(a.lastMsg || STATE_HINT[a.lastState] || '—')],
     ...amountRows,
-    ['连签天数', a.streak != null ? esc(a.streak) + ' 天' : (a.lastStreak != null ? esc(a.lastStreak) + ' 天' : '—')],
+    ['连签天数', streak != null && Number(streak) > 0 ? esc(streak) + ' 天' : '—'],
     ['累计签到次数', fmt(a.totalSigned)],
     ['上次运行', esc(a.lastRun || '—')],
     ['今日是否已签', a.signedToday ? '是' : '否'],
@@ -7381,6 +7553,7 @@ function renderDoubao(d){
     { key:'state', label:'状态' },
     { key:'gain', label:'本次' },
     { key:'totalCredit', label:'累计' },
+    { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
   box.innerHTML = warn
@@ -7400,6 +7573,7 @@ function renderDoubao(d){
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
+          + '<td class="num" data-label="余额" title="活动接口带余额时才有值">' + fmt(a.credits) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作" class="ops">' + opsHtmlDoubao(a) + '</td>'
           + '</tr>';

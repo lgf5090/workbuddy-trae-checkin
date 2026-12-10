@@ -309,6 +309,39 @@ test('Trae 账号超过单批上限时会分片自请求，且全部完成', asy
   assert.equal(data.skipped, 0);
 });
 
+test('Trae 列表从统计键补连签，info 查询会写回余额', async (t) => {
+  const h = await createHarness({ outbound: traeMock({ checked: true }) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  const yesterday = new Date(Date.now() + 8 * 3600e3 - 86400e3).toISOString().slice(0, 10);
+  await h.seedAccount('trae', {
+    id: 'trae-stat',
+    label: 'Trae 统计',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'stat' }),
+    refreshToken: 'rt',
+    lastState: 'checked',
+    lastOkDate: today,
+    lastCredit: 200,
+    credits: 100, // 老值：info 查询后应被写回成 300
+  });
+  await h.kv.put('trae:stat:' + today.slice(0, 7), JSON.stringify({
+    [yesterday]: { 'trae-stat': ['checked', 200, 100, 'Trae 统计'] },
+    [today]: { 'trae-stat': ['skipped', 200, 100, 'Trae 统计'] },
+  }));
+
+  const list = await (await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].statStreak, 2, '昨天+今天都算签过，连签应为 2');
+
+  const info = await (await h.fetch('/trae/api/info?id=trae-stat', { headers: cookieHeader(cookie) })).json();
+  assert.equal(info.ok, true);
+  assert.equal(info.credits, 300);
+
+  const after = await (await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(after.accounts[0].credits, 300, 'info 查到的余额要写回记录，刷新列表仍是最新值');
+});
+
 test('未配置 INTERNAL_SECRET 时仍能用 ADMIN_TOKEN 签发自请求令牌', async (t) => {
   const h = await createHarness({ outbound: traeMock(), bindings: { INTERNAL_SECRET: '' } });
   t.after(() => h.dispose());

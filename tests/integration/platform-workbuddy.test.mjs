@@ -108,6 +108,31 @@ test('WorkBuddy 上游没返回到账金额时记「未知」而不是 +0', asyn
   assert.equal(info.credits, undefined);
 });
 
+test('WorkBuddy 实时查询会把连签/本期写回记录', async (t) => {
+  const h = await createHarness({ outbound: wbMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('wb', {
+    id: 'wb-live',
+    label: 'WB 实时',
+    region: 'cn',
+    accessToken: futureJwt({ sub: 'wb4' }),
+    refreshToken: 'rt',
+    lastState: 'checked',
+    streak: 5,
+    total: 66,
+  });
+
+  const info = await (await h.fetch('/wb/api/info?id=wb-live', { headers: cookieHeader(cookie) })).json();
+  assert.equal(info.ok, true);
+  assert.equal(info.streak, 2);
+  assert.equal(info.total, 20);
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].streak, 2, '实时查询结果应写回记录');
+  assert.equal(list.accounts[0].total, 20);
+});
+
 test('WorkBuddy 429 应进入冷却而不是普通 error', async (t) => {  const h = await createHarness({
     outbound: async (request) => {
       const u = new URL(request.url);

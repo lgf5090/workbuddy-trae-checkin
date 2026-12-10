@@ -749,14 +749,24 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 | 保留 | Trae `claim` 仍兼容读 `data.points` | 🟢 保留 | 仅作为旧版本 fallback，优先用 `status.reward` |
 | 保留 | 豆包 `available` 会把待领额度写进 `lastCredit` | 🟢 保留 | UI 已按「待领额度」标注，不当作已到账 |
 
-### 12.5 最终验证结果
+### 12.5 列表列与信息弹窗补全（2026-12-10）
+
+| 项 | 状态 | 落地方式 |
+|---|---|---|
+| 列表统一展示「本次 / 累计 / 余额」 | ✅ 已完成 | Trae 增加累计；WB 把「本期」改名为累计并补本次/余额；Qoder/豆包补余额列；余额列对没有余额接口的平台显示「—」并带 title 说明 |
+| 行内「查余额」按钮 | ✅ 已完成 | 每个账号的操作列新增按钮，只读调用 `/<platform>/api/info` 或 `inspect`，刷新余额/累计/连签后重绘该平台列表；Trae 余额、WB 连签/本期、豆包活动余额会写回记录，刷新页面仍是新值；Qoder 无余额接口时提示说明 |
+| 信息弹窗大量「-」 | ✅ 已完成 | 状态码中文化、说明为空时用状态说明兜底、连签天数在没有平台连签字段时从 `stat:YYYY-MM` 统计键计算（Trae/Qoder/豆包），WB 补回「本次到账」 |
+| 表头排序三态图标 | ✅ 已完成 | 升序只显示向上箭头、降序只显示向下箭头、还原显示双箭头；点击顺序仍是 升序 → 降序 → 还原，排序后重新渲染会恢复上次状态 |
+| 连签来源 | ✅ 已完成 | `makePlatformKit` 新增 `statStreaks()`，读当前及前两个月的统计键，按 `checked/already/skipped` 计算连续天数，失败不影响列表 |
+
+### 12.6 最终验证结果
 
 - `npm run test:unit`：**29 passed / 0 failed**。
-- `npm run test:integration`：**59 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
-- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（94,780 字符通过）。
+- `npm run test:integration`：**61 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
+- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（98,171 字符通过）。
 - `node --check worker.js`：通过。
 - `wrangler deploy --dry-run`：配置解析通过，输出 413.24 KiB / gzip 115.39 KiB，识别 `KV` 与 `LOGIN_LIMITER` 绑定。
-- `npm test` 全量约 85s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区与元数据保留、Trae 无 code 401、并发令牌、HMAC 自请求、7 账号分片、无 INTERNAL_SECRET 兜底、边缘限流、统计 delta、run-one 并发锁、Trae 真实积分契约（claim 无 points / status 为每日额度 / balance 取 usage_summary）、WB/Qoder/豆包「上游未返回到账额度」不记成 +0、Qoder inspect 已领判定。
+- `npm test` 全量约 90s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区与元数据保留、Trae 无 code 401、并发令牌、HMAC 自请求、7 账号分片、无 INTERNAL_SECRET 兜底、边缘限流、统计 delta、run-one 并发锁、Trae 真实积分契约（claim 无 points / status 为每日额度 / balance 取 usage_summary）、WB/Qoder/豆包「上游未返回到账额度」不记成 +0、Qoder inspect 已领判定、列表连签来自统计键、info 查询写回余额/连签。
 - 真机浏览器验证（`http://127.0.0.1:8799`，Miniflare 预览 + 预置演示账号）：
   1. 登录、四平台列表、Tab 切换：PASS，控制台无错误。
   2. 统计页 KPI/图表/排行、通知弹窗掩码与 Esc 关闭：PASS，控制台无错误。
@@ -775,4 +785,10 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
      - WorkBuddy：「本期累计 66 / 连签 5 天」；点「实时查询最新」后更新为「本期累计 1200 / 连签 12 天」，页脚显示已刷新时间。
      - Qoder：「累计领取 600 / 本次到账 100」，不再把累计写成余额。
      - 豆包（未开自动领取）：「累计领取 88 / 待领额度 20」，不再写成「本次到账」。
+  9. 列表与弹窗二次验证（同一预览环境）：
+     - 四个平台表头均出现「本次 / 累计 / 余额」；Trae 行显示 `+200 / 1200 / 449.29`。
+     - 点 Trae 行「查余额」后余额变 `300`、toast「已更新 余额 300」；刷新页面后仍是 `300`（已写回记录），且「已签 / +200」状态不受影响。
+     - WB 行 `连签 5 天 / +100 / 66 / —`，Qoder 行 `+100 / 600 / —`，豆包行 `+20 待领 / 88 / —`。
+     - 表头排序三态：升序时 `.si-dn` 为 `display:none`、降序时 `.si-up` 为 `none`、还原时双箭头都在，行序在升序/降序之间正确翻转。
+     - 信息弹窗：Trae「余额 300 / 本次 200 / 连签 7 天」、WB「本期累计 66 / 本次 100 / 连签 5 天」、Qoder「累计领取 600 / 连签 7 天」、豆包「累计领取 88 / 待领额度 20 / 连签 7 天」，说明与状态均为中文，不再出现孤立的「-」。
 - 未验证：真实 Trae/WorkBuddy/Qoder/豆包账号的签到兼容性、真实 Telegram/QQ/Bark/邮件发送、Cloudflare 生产 KV 最终一致性/子请求配额/15 分钟墙钟限制、Trae 服务端日界、QQ 真实网关断线重连。仍以报告第八节“需真实上游确认”为准。
