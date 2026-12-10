@@ -4657,10 +4657,12 @@ const SESSION_TTL = 12 * 3600; // 12 小时
 const _sessionKeyCache = new Map();
 
 function authToken(request) {
+  let secure = true;
+  try { secure = new URL(request.url).protocol === 'https:'; } catch { /* 按生产环境处理 */ }
   return (
     request.headers.get('X-Admin-Token') ||
     (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
-    cookieValue(request, 'sid') ||
+    cookieValue(request, secure ? '__Host-sid' : 'sid') ||
     ''
   );
 }
@@ -4683,8 +4685,11 @@ function cookieValue(request, name) {
 }
 
 function sessionCookie(token, { maxAge = SESSION_TTL, secure = true, clear = false } = {}) {
+  // HTTPS 下一律用 __Host- 前缀：禁止 Domain、必须 Secure 且 Path=/，
+  // 子域无法覆盖这个 Cookie。本地 http 预览降级为 sid，否则浏览器会直接拒收。
+  const name = secure ? '__Host-sid' : 'sid';
   const bits = [
-    'sid=' + (clear ? '' : encodeURIComponent(token)),
+    name + '=' + (clear ? '' : encodeURIComponent(token)),
     'Path=/',
     'HttpOnly',
     'SameSite=Strict',

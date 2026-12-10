@@ -13,7 +13,7 @@ test('/api/ping 签发 HttpOnly/SameSite/Secure 会话 Cookie', async (t) => {
   assert.match(setCookie, /SameSite=Strict/i);
   assert.match(setCookie, /Secure/i);
   assert.match(setCookie, /Max-Age=43200/);
-  assert.match(cookie, /^sid=/);
+  assert.match(cookie, /^__Host-sid=/);
 
   const session = await h.fetch('/api/session', { headers: { Cookie: cookie } });
   assert.equal(session.status, 200);
@@ -75,11 +75,11 @@ test('/api/logout 必须鉴权，登出后旧会话失效', async (t) => {
   assert.equal(ok.status, 200);
 });
 
-test('畸形 sid Cookie 返回 401 而不是 500', async (t) => {
+test('畸形 __Host-sid Cookie 返回 401 而不是 500', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());
 
-  const res = await h.fetch('/api/session', { headers: { Cookie: 'sid=%' } });
+  const res = await h.fetch('/api/session', { headers: { Cookie: '__Host-sid=%' } });
   assert.equal(res.status, 401);
 });
 

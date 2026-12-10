@@ -63,7 +63,7 @@ export async function call(env, path, { method = 'GET', body, token = 'internal-
   if (token === 'internal-pass') {
     // 共享管道测试用真实会话，而不是 INTERNAL_SECRET；后者现在只允许 run-one。
     const s = await __test.signSession(env);
-    headers.Cookie = 'sid=' + s.token;
+    headers.Cookie = '__Host-sid=' + s.token;
   } else if (token) {
     headers['X-Admin-Token'] = token;
   }
