@@ -98,3 +98,21 @@ test('通知配置 v2 加密带 AAD，换用途解不开', async () => {
   assert.deepEqual(await __test.nvOpen(env, sealed, 'notify/v1/config'), { token: 'x' });
   await assert.rejects(() => __test.nvOpen(env, sealed, 'notify/v1/other'));
 });
+
+test('masterKeyCandidates 当前密钥优先，历史密钥去重', () => {
+  assert.deepEqual(
+    __test.masterKeyCandidates({ MASTER_KEY: 'a', MASTER_KEY_OLD: 'b, a;c' }),
+    ['a', 'b', 'c']
+  );
+  assert.deepEqual(__test.oldMasterKeys({ MASTER_KEYS_OLD: 'x\ny' }), ['x', 'y']);
+  assert.deepEqual(__test.masterKeyCandidates({}), []);
+});
+
+test('_openRecordWithKeys 能用历史密钥解密并返回命中的密钥', async () => {
+  const other = Buffer.from(Array.from({ length: 32 }, (_, i) => 200 - i)).toString('base64');
+  const sealed = await __test._sealRecord(MASTER, 'info', { a: 1 }, 'k1');
+  const r = await __test._openRecordWithKeys([other, MASTER], 'info', sealed, 'k1');
+  assert.equal(r.key, MASTER);
+  assert.deepEqual(r.obj, { a: 1 });
+  await assert.rejects(() => __test._openRecordWithKeys([other], 'info', sealed, 'k1'));
+});

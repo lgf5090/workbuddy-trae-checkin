@@ -30,6 +30,7 @@
 | --------------- | ------------- | -------------------------------------------- |
 | KV Namespace 绑定 | `KV`          | 先到 **Storage & Databases → KV** 建一个命名空间，回来选中 |
 | Secret          | `MASTER_KEY`  | 32 字节随机值的 base64，用来加密所有令牌                    |
+| Secret          | `MASTER_KEY_OLD` | （仅轮换期）旧主密钥，可逗号/空白分隔多个；**只用于解密**，迁移完成后删除 |
 | Secret          | `ADMIN_TOKEN` | 你自己定的**页面登录密码**；只在 `/api/ping` 接受，登录后改用 HttpOnly 会话 Cookie |
 | Secret          | `CRON_SECRET` | `/cron` 专用口令，**必填**（不再回退 `ADMIN_TOKEN`）        |
 | Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求口令，**只用于 `/<platform>/api/run-one` 与 `/api/run-batch`**；Worker 用它签发 60 秒、绑定方法/路径的 HMAC 令牌，网络上不再传口令明文。不配时自动改用 `SESSION_SECRET` / `ADMIN_TOKEN` 签名，仍会走分片自请求 |
@@ -51,6 +52,34 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 ```
 
 > 结果一定是 **44 个字符、以 `=` 结尾**。`MASTER_KEY` 丢了 = KV 里的令牌全解不开，只能重新扫码，**存进密码管理器**。
+
+### 轮换 `MASTER_KEY`（多版本迁移）
+
+1. 生成新密钥（同上），先只加一个 Secret：`MASTER_KEY_OLD = 旧密钥`（多个旧密钥用逗号分隔）。
+2. 把 `MASTER_KEY` 更新为新密钥并部署。此时旧记录仍能读（解密会依次尝试新→旧），新写入已用新密钥。
+3. 登录控制台，在浏览器 DevTools Console 里先预览：
+   ```js
+   fetch('/api/maintenance/rekey', {
+     method: 'POST',
+     headers: { 'content-type': 'application/json' },
+     body: JSON.stringify({ confirm: 'REKEY' })
+   }).then(r => r.json()).then(console.log)
+   ```
+   默认 `dryRun:true`，只返回各平台会迁移多少条，不写 KV。
+4. 确认数量无误后真正执行：
+   ```js
+   fetch('/api/maintenance/rekey', {
+     method: 'POST',
+     headers: { 'content-type': 'application/json' },
+     body: JSON.stringify({ confirm: 'REKEY', dryRun: false })
+   }).then(r => r.json()).then(console.log)
+   ```
+   迁移会重写账号密文和通知配置（含 QQ token），与签到共用账号锁；返回里 `failed`/`errors` 应全为 0。
+5. 打开四个平台列表各一次，让列表重建 metadata（迁移刻意不写旧 metadata，避免覆盖并发状态）。
+6. 确认 `/api/version` 的 `keyRotation.oldKeys` 仍为 1、所有账号正常后，删除 `MASTER_KEY_OLD` 再部署。之后 `/api/version` 的 `oldKeys` 应为 0。
+
+> 轮换期间请尽量不要同时跑「全部签到」。如果某条记录显示 `failed`，保留 `MASTER_KEY_OLD`，排查后再执行一次迁移即可（迁移是幂等的，已用新密钥的记录会跳过）。
+
 
 > 命令行部署（推荐，配置可版本化）：`npm install` → `npx wrangler kv namespace create KV` → 把返回的 id 填进 `wrangler.jsonc` → `npx wrangler secret put MASTER_KEY`（ADMIN_TOKEN / CRON_SECRET / INTERNAL_SECRET / SESSION_SECRET 同理）→ `npx wrangler deploy`。本地开发用 `.dev.vars.example` 复制成 `.dev.vars` 后 `npm run dev`。
 
@@ -166,7 +195,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 - **旧版 v1 密文仍可读取**，打开列表时会在账号锁内把旧记录渐进迁移为带 AAD 的 v2，并补全 metadata（每次最多 10 条，剩下的下次继续）。迁移在锁内重读后写回，不会覆盖并发签到刚更新的令牌。
 - **退出登录是全局吊销**：所有设备/浏览器的会话都会失效；KV 跨边缘传播叠加 isolate 缓存，最坏约 2 分钟才完全生效。
 - **Bark 服务器只做字面量私网校验**，没有解析 DNS。公网域名解析到内网属于已知限制；Bark 地址只有管理员能配置。
-- **不要直接更换 `MASTER_KEY`**：当前没有多版本密钥/自动迁移，换钥会让全部账号记录无法解密。必须先导出/重扫或使用独立的迁移工具。
+- **更换 `MASTER_KEY` 必须走轮换流程**：先把旧密钥写入 `MASTER_KEY_OLD`，部署新密钥后用 `/api/maintenance/rekey` 迁移，确认全部成功再删除旧密钥；直接替换会导致旧账号记录无法解密。
 
 ---
 

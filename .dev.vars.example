@@ -1,6 +1,8 @@
 # 仅用于本地 wrangler dev / 集成调试；不要提交真实密钥。
 # 生产环境请通过 `wrangler secret put` 配置，或使用 Cloudflare 控制台 Secret。
 MASTER_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+# 仅轮换期使用：旧 MASTER_KEY，多个用逗号分隔；迁移完成后删除
+# MASTER_KEY_OLD=
 ADMIN_TOKEN=local-admin-token
 CRON_SECRET=local-cron-secret
 INTERNAL_SECRET=local-internal-secret

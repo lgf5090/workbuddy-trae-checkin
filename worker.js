@@ -26,6 +26,8 @@
  *
  *   KV 绑定    KV              （一个命名空间即可）
  *   Secret     MASTER_KEY      32 字节随机值的 base64，四个平台共用
+ *   Secret     MASTER_KEY_OLD  （仅轮换期）旧主密钥，逗号分隔多个，只用于解密；
+ *                              迁移完成后删除，见 POST /api/maintenance/rekey
  *   Secret     ADMIN_TOKEN     控制台登录密码
  *   Secret     CRON_SECRET     /cron 专用口令（必填，不再回退 ADMIN_TOKEN）
  *   Secret     INTERNAL_SECRET （可选）模块间自请求的独立口令；配置后网络上不再传 ADMIN_TOKEN
@@ -360,6 +362,32 @@ async function _openRecord(masterKeyB64, infoStr, text, aad) {
   return JSON.parse(_dec.decode(pt));
 }
 
+/** 历史密钥：MASTER_KEY_OLD，可用逗号/空白/分号分隔多个；只用于解密，不再用于新写入 */
+function oldMasterKeys(env) {
+  const raw = String((env && (env.MASTER_KEY_OLD || env.MASTER_KEYS_OLD)) || '');
+  return raw.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+}
+
+/** 当前密钥 + 历史密钥。第一个永远是当前密钥（加密只用它） */
+function masterKeyCandidates(env) {
+  const current = String((env && env.MASTER_KEY) || '').trim();
+  return [...new Set([current, ...oldMasterKeys(env)].filter(Boolean))];
+}
+
+/** 依次尝试候选密钥解密；返回命中的密钥，迁移工具据此判断是否需要重写 */
+async function _openRecordWithKeys(keys, infoStr, text, aad) {
+  let lastErr;
+  for (const key of keys) {
+    if (!key) continue;
+    try {
+      return { obj: await _openRecord(key, infoStr, text, aad), key };
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('缺少可用的 MASTER_KEY');
+}
+
 
 /* ================================================================== */
 /* 平台共用管道：账号存储 / 列表摘要 / 批量执行 / 统计 / 路由            */
@@ -426,7 +454,9 @@ function makePlatformKit(spec) {
   const ACCT_PREFIX = acctKey('');
 
   const sealRecord = (env, obj, aad) => _sealRecord(masterKey(env), info, obj, aad);
-  const openRecord = (env, text, aad) => _openRecord(masterKey(env), info, text, aad);
+  // 解密允许历史密钥：轮换 MASTER_KEY 后，旧记录仍能读，写入继续用当前密钥
+  const openRecord = async (env, text, aad) =>
+    (await _openRecordWithKeys([masterKey(env), ...oldMasterKeys(env)], info, text, aad)).obj;
 
   /** 以 KV.list 为准：索引键在并发写入下会丢账号，账号键本身不会 */
   async function listAccounts(env) {
@@ -4870,6 +4900,7 @@ function traeEnv(env) {
   return {
     TRAE_KV: kvFor(env, 'trae:'),
     TRAE_MASTER_KEY: env.MASTER_KEY,
+    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
     INTERNAL_SECRET: env.INTERNAL_SECRET,
@@ -4886,6 +4917,7 @@ function wbEnv(env) {
   return {
     WB_KV: kvFor(env, 'wb:'),
     WB_MASTER_KEY: env.MASTER_KEY,
+    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
     INTERNAL_SECRET: env.INTERNAL_SECRET,
@@ -4900,6 +4932,7 @@ function qoderEnv(env) {
   return {
     QODER_KV: kvFor(env, 'qoder:'),
     QODER_MASTER_KEY: env.MASTER_KEY,
+    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
     INTERNAL_SECRET: env.INTERNAL_SECRET,
@@ -4937,6 +4970,7 @@ function doubaoEnv(env) {
   return {
     DOUBAO_KV: kvFor(env, 'doubao:'),
     DOUBAO_MASTER_KEY: env.MASTER_KEY,
+    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
     INTERNAL_SECRET: env.INTERNAL_SECRET,
@@ -5349,6 +5383,97 @@ async function runPlatform(mod, env, origin, force) {
   return data;
 }
 
+/* ------------------------------------------------------------------ */
+/* MASTER_KEY 轮换迁移                                                  */
+/*                                                                     */
+/* 用法：先把旧密钥写进 MASTER_KEY_OLD，部署新 MASTER_KEY，再调用        */
+/* POST /api/maintenance/rekey（先 dryRun:true 看数量，再 dryRun:false）。*/
+/* 迁移只重写账号密文与通知配置；metadata 留给列表的渐进迁移重建。       */
+/* ------------------------------------------------------------------ */
+
+const REKEY_PLATFORMS = [
+  ['trae', 'trae:', 'trae-signin/v1/account'],
+  ['wb', 'wb:', 'wb-signin/v1/account'],
+  ['qoder', 'qoder:', 'qoder-signin/v1/account'],
+  ['doubao', 'doubao:', 'doubao-signin/v1/account'],
+];
+
+async function migrateMasterKey(env, { dryRun = true } = {}) {
+  const keys = masterKeyCandidates(env);
+  const current = keys[0];
+  if (!current) throw new Error('缺少 MASTER_KEY');
+  if (keys.length < 2) throw new Error('未配置 MASTER_KEY_OLD，没有可迁移的旧密钥');
+  if (!env.KV) throw new Error('未绑定 KV，无法迁移');
+
+  const out = {
+    dryRun,
+    keyCount: keys.length,
+    platforms: {},
+    notify: { scanned: 0, migrated: 0, skipped: 0, failed: 0 },
+    errors: [],
+  };
+
+  for (const [platform, prefix, info] of REKEY_PLATFORMS) {
+    const kv = kvFor(env, prefix);
+    const st = { scanned: 0, migrated: 0, skipped: 0, busy: 0, failed: 0 };
+    let cursor;
+    do {
+      const page = await kv.list({ prefix: 'acct:', cursor });
+      for (const k of page.keys) {
+        const id = String(k.name || '').slice('acct:'.length);
+        if (!id) continue;
+        st.scanned++;
+        try {
+          if (dryRun) {
+            const raw = await kv.get('acct:' + id);
+            if (!raw) { st.skipped++; continue; }
+            const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
+            if (opened.key === current) st.skipped++;
+            else st.migrated++;
+            continue;
+          }
+          // 写入路径：与签到共用账号锁，锁内重读后再判断，避免覆盖新令牌
+          const locked = await withKvLock(kv, 'acct:' + id, async () => {
+            const raw = await kv.get('acct:' + id);
+            if (!raw) return 'skipped';
+            const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
+            if (opened.key === current) return 'skipped';
+            const sealed = await _sealRecord(current, info, opened.obj, 'acct:' + id);
+            // 不写旧 metadata：下一次列表会在锁内重读并重建，避免用列表快照覆盖并发状态
+            await kv.put('acct:' + id, sealed);
+            return 'migrated';
+          }, 60000);
+          if (locked.busy) st.busy++;
+          else if (locked.value === 'migrated') st.migrated++;
+          else st.skipped++;
+        } catch (e) {
+          st.failed++;
+          out.errors.push({ platform, id, error: String((e && e.message) || e).slice(0, 200) });
+        }
+      }
+      cursor = page.list_complete ? null : page.cursor;
+    } while (cursor);
+    out.platforms[platform] = st;
+  }
+
+  for (const [key, info] of [['config', 'notify/v1/config'], ['qq_token', 'notify/v1/qq-token']]) {
+    const raw = await env.KV.get('notify:' + key).catch(() => null);
+    if (!raw) continue;
+    out.notify.scanned++;
+    try {
+      const opened = await nvOpenDetailed(env, raw, info);
+      if (opened.key === current) { out.notify.skipped++; continue; }
+      if (!dryRun) await env.KV.put('notify:' + key, await nvSeal(env, opened.obj, info));
+      out.notify.migrated++;
+    } catch (e) {
+      out.notify.failed++;
+      out.errors.push({ platform: 'notify', id: key, error: String((e && e.message) || e).slice(0, 200) });
+    }
+  }
+
+  return out;
+}
+
 async function runAll(env, origin, force, keys = null) {
   const out = {};
   const all = [
@@ -5666,8 +5791,8 @@ function nvUnb64(str) {
   return out;
 }
 
-async function nvKey(env, salt, info = 'notify/v1/config') {
-  const raw = String(env.MASTER_KEY || '').trim();
+async function nvKeyRaw(masterKeyB64, salt, info = 'notify/v1/config') {
+  const raw = String(masterKeyB64 || '').trim();
   if (!raw) throw new Error('缺少 MASTER_KEY');
   const master = nvUnb64(raw);
   if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节');
@@ -5681,6 +5806,11 @@ async function nvKey(env, salt, info = 'notify/v1/config') {
   );
 }
 
+async function nvKey(env, salt, info = 'notify/v1/config') {
+  // 新写入只用当前密钥
+  return nvKeyRaw(masterKeyCandidates(env)[0], salt, info);
+}
+
 async function nvSeal(env, obj, info = 'notify/v1/config') {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -5691,13 +5821,26 @@ async function nvSeal(env, obj, info = 'notify/v1/config') {
   return JSON.stringify({ v: 2, s: nvB64(salt), i: nvB64(iv), d: nvB64(ct) });
 }
 
-async function nvOpen(env, text, info = 'notify/v1/config') {
+/** 依次用当前/历史密钥解密，并返回命中的密钥（迁移工具用） */
+async function nvOpenDetailed(env, text, info = 'notify/v1/config') {
   const box = JSON.parse(text);
-  const key = await nvKey(env, nvUnb64(box.s), info);
-  const algo = { name: 'AES-GCM', iv: nvUnb64(box.i) };
-  if (Number(box.v) >= 2) algo.additionalData = new TextEncoder().encode(info);
-  const pt = await crypto.subtle.decrypt(algo, key, nvUnb64(box.d));
-  return JSON.parse(new TextDecoder().decode(pt));
+  let lastErr;
+  for (const raw of masterKeyCandidates(env)) {
+    try {
+      const key = await nvKeyRaw(raw, nvUnb64(box.s), info);
+      const algo = { name: 'AES-GCM', iv: nvUnb64(box.i) };
+      if (Number(box.v) >= 2) algo.additionalData = new TextEncoder().encode(info);
+      const pt = await crypto.subtle.decrypt(algo, key, nvUnb64(box.d));
+      return { obj: JSON.parse(new TextDecoder().decode(pt)), key: raw };
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('缺少可用的 MASTER_KEY');
+}
+
+async function nvOpen(env, text, info = 'notify/v1/config') {
+  return (await nvOpenDetailed(env, text, info)).obj;
 }
 
 async function loadNotifyConfig(env) {
@@ -10162,6 +10305,10 @@ export default {
           build: BUILD,
           upstream: effectiveVersions(env),
           lastCron,
+          keyRotation: {
+            currentKey: !!String(env.MASTER_KEY || '').trim(),
+            oldKeys: oldMasterKeys(env).length,
+          },
           warnings: weak.length
             ? ['以下密钥长度不足 12 个字符，建议换成更长的随机值：' + weak.join('、')]
             : [],
@@ -10171,6 +10318,24 @@ export default {
             trae: ['无：客户端升级后需要改 UPSTREAM_VERSIONS.trae'],
           },
         });
+      }
+
+      if (path === '/api/maintenance/rekey' && method === 'POST') {
+        const a = await guardAdmin(request, env);
+        if (!a.ok) return a.res;
+        const body = await readBody(request);
+        // 必须显式确认，避免误触；默认 dryRun，只有 dryRun:false 才真正写回
+        if (String(body.confirm || '') !== 'REKEY') {
+          return json({ error: '请传 {"confirm":"REKEY"} 确认密钥迁移' }, 400);
+        }
+        if (masterKeyCandidates(env).length < 2) {
+          return json({ error: '未配置 MASTER_KEY_OLD：先把旧密钥填进去，再部署新的 MASTER_KEY' }, 400);
+        }
+        try {
+          return json(await migrateMasterKey(env, { dryRun: body.dryRun !== false }));
+        } catch (e) {
+          return json({ error: friendlyError(e) }, 500);
+        }
       }
 
       if (path === '/api/run-all' && method === 'POST') {
@@ -10428,6 +10593,10 @@ export const __test = {
   rateLimitIp,
   nvSeal,
   nvOpen,
+  nvOpenDetailed,
+  masterKeyCandidates,
+  oldMasterKeys,
+  _openRecordWithKeys,
   pageAssets,
   runPool,
   withKvLock,
