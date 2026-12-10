@@ -53,7 +53,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 
 > 命令行部署（推荐，配置可版本化）：`npm install` → `npx wrangler kv namespace create KV` → 把返回的 id 填进 `wrangler.jsonc` → `npx wrangler secret put MASTER_KEY`（ADMIN_TOKEN / CRON_SECRET / INTERNAL_SECRET / SESSION_SECRET 同理）→ `npx wrangler deploy`。本地开发用 `.dev.vars.example` 复制成 `.dev.vars` 后 `npm run dev`。
 
-1. **Settings → Triggers → Cron Triggers** 加一条：`10 0 * * *`（北京 08:10）；想给 Qoder 补一轮，再加 `20 2 * * *`（北京 10:20，只跑 Qoder）
+1. **Settings → Triggers → Cron Triggers** 加一条：`10 0 * * *`（北京 08:10）；建议再加 `40 0 * * *`（北京 08:40，失败账号自动补跑）；想给 Qoder 补一轮，再加 `20 2 * * *`（北京 10:20，只跑 Qoder）
 
 ---
 
@@ -168,11 +168,14 @@ Cloudflare 的 Cron **只认 UTC**：
 | 设置 | Cron         | 北京时间  | 作用       |
 | -- | ------------ | ----- | -------- |
 | 必设 | `10 0 * * *` | 08:10 | 四个平台各跑一遍 |
+| 建议 | `40 0 * * *` | 08:40 | 失败账号自动补跑一轮（已签的跳过） |
 | 可选 | `20 2 * * *` | 10:20 | 只补 Qoder（它的活动 10:00 后才下发） |
 
 配置位置：Cloudflare 控制台 → Workers → 你的 Worker → **Settings → Triggers → Cron Triggers → Add**。
 
 > 换算：**北京 = UTC + 8**。签到接口幂等，多跑几次不会重复加分。
+>
+> 重试机制：每次上游请求遇到网络错误/5xx 会自动重试 1 次；鉴权失败会刷新令牌再提交 1 次；5xx 冷却 10 分钟、限流冷却 55 分钟、待确认冷却 12 分钟，到点由下一轮 cron 自动补；08:40 那一轮专门用来兜底这类失败。
 
 ### 方式二：外部定时器
 
@@ -250,6 +253,8 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 ![通知设置：密钥字段只显示占位或“已配置”，不会回传明文](screenshot-notify.png)
 
 每轮跑完（定时任务或「全部签到」）推一条汇总，四个渠道各管各的，都不配就静默跳过。Telegram / QQ / Bark / 邮箱都可以勾选「只在失败时发」，全部成功就不推送，避免每天刷屏。
+
+单平台「立即签到」和单账号「签到 / 重签」失败时同样会推送（之前只有定时任务和「全部签到」才会发，页面里点出来的失败不会通知）。同一账号同一天只推一次，反复点「重签」不会刷屏；08:40 的补跑轮次如果还是同一个账号失败，也不会再重复推。
 
 ### Telegram
 

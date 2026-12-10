@@ -52,9 +52,10 @@
  *
  * Cron 配置（Cloudflare 的 cron 走 UTC，比北京时间慢 8 小时）：
  *   北京 08:10 = UTC 00:10    crons = ["10 0 * * *"]
+ *   北京 08:40 = UTC 00:40    crons = ["40 0 * * *"]   ← 失败账号自动补跑一轮
  *   北京 10:20 = UTC 02:20    crons = ["20 2 * * *"]   ← 给 Qoder 补的一轮
- * 第一轮把四个平台各跑一遍；Qoder 的活动每天 10:00 后才下发，
- * 所以第二轮只跑 Qoder（外壳按 event.cron 区分），其它平台当天已签会自动跳过。
+ * 第一轮把四个平台各跑一遍；08:40 再把当天没签上的重试一次（已签的自动跳过）；
+ * Qoder 的活动每天 10:00 后才下发，所以最后一轮只跑 Qoder（外壳按 event.cron 区分）。
  * 签到本身是幂等的（今天签过就跳过），想多兜几次只是在数组里多加一条时间。
  */
 
@@ -5229,7 +5230,9 @@ async function runAll(env, origin, force, keys = null) {
   };
   // 通知放在最后：失败只记一笔，不能影响签到结果
   try {
-    const n = await notifyRun(env, result);
+    // 同一账号当天只推一次失败：08:40 补跑又失败时不再重复推送
+    const failuresFresh = await markFreshFailures(env, result);
+    const n = await notifyRun(env, result, null, { failuresFresh });
     if (n && n.errors) result.notifyError = n.errors;
   } catch (err) {
     result.notifyError = [String(err.message || err)];
@@ -5974,7 +5977,7 @@ function summarizeResult(result) {
 
 /** 兼容旧调用：只要文本 */
 
-async function notifyRun(env, result, only = null) {
+async function notifyRun(env, result, only = null, { failuresFresh = true } = {}) {
   const ch = await notifyChannels(env);
   if (only && only.length) {
     for (const k of Object.keys(ch)) if (!only.includes(k)) delete ch[k];
@@ -5985,15 +5988,18 @@ async function notifyRun(env, result, only = null) {
   const text = summary.text;
   const jobs = [];
   const skippedOnSuccess = [];
+  // failuresFresh=false 表示这些失败今天已经推送过（例如 08:40 的补跑又失败），
+  // 「只在失败时发」的渠道就不再重复推，避免同一天同一问题刷屏。
+  const sendFail = summary.anyBad && failuresFresh;
   if (ch.telegram) {
-    if (!ch.telegram.onlyOnFailure || summary.anyBad) {
+    if (!ch.telegram.onlyOnFailure || sendFail) {
       jobs.push(sendTelegram(ch.telegram, text).then(() => null, (e) => 'Telegram：' + (e.message || e)));
     } else {
       skippedOnSuccess.push('telegram');
     }
   }
   if (ch.qq) {
-    if (!ch.qq.onlyOnFailure || summary.anyBad) {
+    if (!ch.qq.onlyOnFailure || sendFail) {
       jobs.push(sendQQ(env, ch.qq, text).then(() => null, (e) => 'QQ：' + (e.message || e)));
     } else {
       skippedOnSuccess.push('qq');
@@ -6006,14 +6012,14 @@ async function notifyRun(env, result, only = null) {
 
   // Bark / 邮箱默认「只在有失败时才发」，省得每天刷屏；全部成功就安静跳过，不算错误
   if (ch.bark) {
-    if (!ch.bark.onlyOnFailure || summary.anyBad) {
+    if (!ch.bark.onlyOnFailure || sendFail) {
       jobs.push(sendBark(ch.bark, title, text).then(() => null, (e) => 'Bark：' + (e.message || e)));
     } else {
       skippedOnSuccess.push('bark');
     }
   }
   if (ch.email) {
-    if (!ch.email.onlyOnFailure || summary.anyBad) {
+    if (!ch.email.onlyOnFailure || sendFail) {
       jobs.push(sendCloudflareEmail(ch.email, title, text).then(() => null, (e) => '邮箱：' + (e.message || e)));
     } else {
       skippedOnSuccess.push('email');
@@ -6024,6 +6030,68 @@ async function notifyRun(env, result, only = null) {
   const out = errors.length ? { errors } : { ok: true, channels: Object.keys(ch) };
   if (skippedOnSuccess.length) out.skippedOnSuccess = skippedOnSuccess;
   return out;
+}
+
+/**
+ * 手动签到（平台「立即签到」/ 单账号「签到、重签」）也要能推送失败。
+ * 之前只有 /api/run-all 和 cron 会通知，所以手动跑出来的「签到失败」不会发 Bark/邮件。
+ * 这里只处理 error / token_dead，并且同一账号当天只推一次，避免反复点「重签」刷屏。
+ */
+/**
+ * 失败推送去重：同一平台、同一账号、同一天只推送一次。
+ * 返回 true 表示还有没推送过的失败（平台级错误也算一条）。
+ */
+async function markFreshFailures(env, result) {
+  const day = bjDay();
+  const store = kvFor(env, 'notify:');
+  let fresh = 0;
+  for (const platform of ['trae', 'wb', 'qoder', 'doubao']) {
+    const d = result && result[platform];
+    if (!d) continue;
+    const rows = Array.isArray(d.results) ? d.results : [];
+    for (const r of rows) {
+      if (!r || !STATE_FAIL.has(String(r.state || ''))) continue;
+      const id = String(r.id || '').trim();
+      if (!id) { fresh++; continue; }
+      const key = 'fail:' + platform + ':' + id + ':' + day;
+      const seen = await store.get(key).catch(() => null);
+      if (seen) continue;
+      await store.put(key, '1', { expirationTtl: 3 * 86400 }).catch(() => null);
+      fresh++;
+    }
+    // 平台整体失败（runAll 里的 d.error）没有账号行，用平台级 key 去重
+    if (d.error) {
+      const key = 'fail:' + platform + ':__platform__:' + day;
+      const seen = await store.get(key).catch(() => null);
+      if (!seen) {
+        await store.put(key, '1', { expirationTtl: 3 * 86400 }).catch(() => null);
+        fresh++;
+      }
+    }
+  }
+  return fresh > 0;
+}
+
+async function notifyManualFailure(env, platform, res) {
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    return;
+  }
+  const rows = Array.isArray(data)
+    ? data
+    : (Array.isArray(data && data.results) ? data.results : [data]);
+  const bad = rows.filter((r) => r && STATE_FAIL.has(String(r.state || '')));
+  if (!bad.length) return;
+
+  const result = {
+    at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
+    [platform]: { results: bad },
+  };
+  // 同一账号当天已经推过就不再重复（反复点「重签」不会刷屏）
+  if (!(await markFreshFailures(env, result))) return;
+  await notifyRun(env, result);
 }
 
 /* ------------------------------------------------------------------ */
@@ -9842,8 +9910,8 @@ export default {
       if (path === '/trae' || path === '/wb' || path === '/qoder' || path === '/doubao') {
         return Response.redirect(url.origin + '/', 302);
       }
-      // 单平台「立即签到」只在页面里展示结果，不再额外推送通知（避免频繁点击刷屏）；
-      // /cron 和「全部签到」走 runAll()，统一在最后通知一次。
+      // /cron 和「全部签到」走 runAll() 统一通知；手动单平台/单账号签到也在这里
+      // 补一条失败通知（同一账号当天只推一次），否则页面里看到「签到失败」不会发 Bark。
       const PLATFORM_FORWARD = [
         ['/trae/', 5, Trae, traeEnv],
         ['/wb/', 3, WorkBuddy, wbEnv],
@@ -9870,18 +9938,30 @@ export default {
           h.set('X-Admin-Token', String(env.ADMIN_TOKEN || ''));
           fwd = new Request(request, { headers: h });
         }
+        const platform = prefix.replace(/^\/|\/$/g, '');
         // 单账号入口加 KV 锁：并发点击/Cron 同时跑时，避免两个请求同时轮换 refreshToken
+        let res;
         if (runOneId) {
-          const platform = prefix.replace(/^\/|\/$/g, '');
           const locked = await withKvLock(env.KV, platform + ':acct:' + runOneId, () =>
             mod.fetch(repath(fwd, subPath), envFn(env), ctx)
           );
           if (locked.busy) {
             return json({ id: runOneId, state: 'busy', msg: '另一个任务正在处理该账号，请稍后重试' });
           }
-          return locked.value;
+          res = locked.value;
+        } else {
+          res = await mod.fetch(repath(fwd, subPath), envFn(env), ctx);
         }
-        return mod.fetch(repath(fwd, subPath), envFn(env), ctx);
+        // 手动签到失败同样要推送；run-batch 是内部分片，由 run-all/cron 汇总，不重复发
+        if (method === 'POST' && (subPath === '/api/run' || subPath === '/api/run-one')) {
+          try {
+            // 先 clone 再交给 waitUntil：返回后原响应体会被消费，晚 clone 会抛异常
+            ctx.waitUntil(notifyManualFailure(env, platform, res.clone()).catch(() => {}));
+          } catch {
+            /* 通知是旁路，clone 失败不影响签到结果 */
+          }
+        }
+        return res;
       }
 
       return json({ error: 'not found' }, 404);
@@ -9902,8 +9982,9 @@ export default {
             /* 读不到就让模块降级为直接执行 */
           }
         }
-        // 北京 08:10（UTC 00:10）四个平台全跑；
-        // 北京 10:20（UTC 02:20）只补 Qoder，它的活动 10:00 后才下发。
+        // 北京 08:10（UTC 00:10）四个平台全跑；08:40（UTC 00:40）再补跑一轮，
+        // 失败/待确认的账号会自动重试，已签的照旧跳过；北京 10:20（UTC 02:20）
+        // 只补 Qoder，它的活动 10:00 后才下发。
         const keys = String(event?.cron || '') === '20 2 * * *' ? ['qoder'] : null;
         await runAll(env, origin, false, keys);
       })()

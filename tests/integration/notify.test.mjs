@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHarness, cookieHeader, jsonResponse } from './helpers.mjs';
+import { createHarness, cookieHeader, futureJwt, jsonResponse, CRON_SECRET } from './helpers.mjs';
 
 function notifyOutbound(request) {
   const u = new URL(request.url);
@@ -132,4 +132,115 @@ test('/api/notify 拒绝非法发件/收件地址', async (t) => {
 
   res = await saveConfig(h, cookie, { email: { to: 'a@b.com, c@d.com' } });
   assert.equal(res.status, 400);
+});
+
+/* 失败场景用的上游：claim 返回非鉴权业务错误（不进入冷却），方便重复触发 failure */
+function failTraeOutbound(barkHits) {
+  return async (request) => {
+    const u = new URL(request.url);
+    if (u.hostname === 'api.trae.cn') {
+      if (u.pathname.endsWith('/checkin_credits/status')) {
+        return jsonResponse({ code: 0, checked_in: false, credits: 150, extra_credits: 50 });
+      }
+      if (u.pathname.endsWith('/checkin_credits/claim')) {
+        return jsonResponse({ code: 1234, message: 'mock upstream fail' });
+      }
+      if (u.pathname.endsWith('/pay/ide_user_ent_usage')) {
+        return jsonResponse({ data: { usage_summary: { total_amount: 100, consumed_amount: 0 } } });
+      }
+    }
+    if (u.hostname === 'api.day.app') {
+      barkHits.push(JSON.parse(await request.text()));
+      return jsonResponse({ code: 200, message: 'ok' });
+    }
+    return jsonResponse({ error: 'unmocked ' + u.hostname }, 502);
+  };
+}
+
+test('手动单账号签到失败会触发 Bark，同一账号当天只推一次', async (t) => {
+  const barkHits = [];
+  const h = await createHarness({ outbound: failTraeOutbound(barkHits) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  assert.equal((await saveConfig(h, cookie, {
+    bark: { enabled: true, server: 'https://api.day.app', key: 'bark-key', group: '签到', sound: '', onlyOnFailure: true },
+  })).status, 200);
+  await h.seedAccount('trae', {
+    id: 'trae-fail',
+    label: 'Trae 失败号',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'fail' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const post = () => h.fetch('/trae/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'trae-fail' }),
+  });
+  const first = await (await post()).json();
+  assert.equal(first.state, 'error');
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(barkHits.length, 1, '失败应触发一次 Bark');
+  assert.match(barkHits[0].title, /签到完成/);
+  assert.match(barkHits[0].body, /Trae 失败号/);
+  assert.match(barkHits[0].body, /登录态|失败/);
+
+  const second = await (await post()).json();
+  assert.equal(second.state, 'error');
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(barkHits.length, 1, '同一账号同一天的重复失败不再刷屏');
+});
+
+test('平台「立即签到」失败也会触发 Bark', async (t) => {
+  const barkHits = [];
+  const h = await createHarness({ outbound: failTraeOutbound(barkHits) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  assert.equal((await saveConfig(h, cookie, {
+    bark: { enabled: true, server: 'https://api.day.app', key: 'bark-key', group: '签到', sound: '', onlyOnFailure: true },
+  })).status, 200);
+  await h.seedAccount('trae', {
+    id: 'trae-run-fail',
+    label: 'Trae 批量失败号',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'fail2' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/trae/api/run', { method: 'POST', headers: cookieHeader(cookie) });
+  const data = await res.json();
+  assert.equal(data.failed, 1);
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(barkHits.length, 1);
+  assert.match(barkHits[0].body, /Trae 批量失败号/);
+});
+
+test('/cron 定时签到失败时按「只在失败时发」推送 Bark', async (t) => {
+  const barkHits = [];
+  const h = await createHarness({ outbound: failTraeOutbound(barkHits) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  assert.equal((await saveConfig(h, cookie, {
+    bark: { enabled: true, server: 'https://api.day.app', key: 'bark-key', group: '签到', sound: '', onlyOnFailure: true },
+  })).status, 200);
+  await h.seedAccount('trae', {
+    id: 'trae-cron-fail',
+    label: 'Trae 定时失败号',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'fail3' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/cron', {
+    method: 'POST',
+    headers: { 'x-cron-secret': CRON_SECRET },
+  });
+  assert.equal(res.status, 200);
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(barkHits.length, 1);
+  assert.match(barkHits[0].body, /Trae 定时失败号/);
 });
