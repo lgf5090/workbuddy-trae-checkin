@@ -6574,6 +6574,9 @@ const PAGE_JS = [
 `
 const $ = function(s){ return document.querySelector(s); };
 const state = { tok:'', tab:'trae', data:{ trae:null, wb:null, qoder:null, doubao:null, stats:null } };
+/* 刚签成功的账号：KV 列表是最终一致，紧接着刷新可能还是旧数据，
+   这里先记住 10 分钟，列表回来时把「已签」补上，避免按钮又变回可点。 */
+const recentSign = new Map();
 
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
@@ -7657,13 +7660,76 @@ const API_URL = {
   name:  { trae:'Trae', wb:'WorkBuddy', qoder:'Qoder', doubao:'豆包' }
 };
 
+/* 单次运行结果先落到本地状态，按钮立即变灰；随后 load() 再用服务端数据校准 */
+function noteRunResult(p, r){
+  if(!r || !r.id) return;
+  const st = String(r.state || '');
+  if(st !== 'checked' && st !== 'already' && st !== 'skipped') return;
+  const at = Date.now();
+  recentSign.set(p + '|' + r.id, {
+    date: bjToday(),
+    state: st,
+    points: r.points,
+    msg: r.msg,
+    at: at,
+    lastRun: new Date(at + 8*3600e3).toISOString().replace('Z', ' +08:00'),
+  });
+}
+function mergeRecentSigns(p, d){
+  if(!d || !Array.isArray(d.accounts)) return;
+  const today = bjToday(), now = Date.now();
+  d.accounts.forEach(function(a){
+    const k = p + '|' + a.id, o = recentSign.get(k);
+    if(!o) return;
+    if(now - o.at > 10*60e3 || o.date !== today){ recentSign.delete(k); return; }
+    if(a.signedToday){ recentSign.delete(k); return; }
+    a.signedToday = true;
+    a.lastOkDate = o.date;
+    if(!a.lastState || a.lastState === 'new'){
+      a.lastState = o.state === 'skipped' ? 'already' : o.state;
+    }
+    if(o.msg) a.lastMsg = o.msg;
+    if(o.points != null) a.lastCredit = o.points;
+    a.lastRun = o.lastRun;
+  });
+}
+function renderPlatform(p, d){
+  if(p === 'trae') renderTrae(d);
+  else if(p === 'wb') renderWb(d);
+  else if(p === 'qoder') renderQoder(d);
+  else renderDoubao(d);
+}
+function applyRunResultLocal(p, r){
+  if(!r || !r.id) return;
+  noteRunResult(p, r);
+  const d = state.data[p];
+  if(!d || !Array.isArray(d.accounts)) return;
+  const a = d.accounts.find(function(x){ return x.id === r.id; });
+  if(!a) return;
+  const st = String(r.state || '');
+  if(st === 'checked' || st === 'already' || st === 'skipped'){
+    a.signedToday = true;
+    a.lastOkDate = bjToday();
+    if(st !== 'skipped') a.lastState = st;
+    else if(!a.lastState || a.lastState === 'new') a.lastState = 'already';
+    if(r.msg) a.lastMsg = r.msg;
+    if(r.points != null) a.lastCredit = r.points;
+    a.lastRun = new Date(Date.now() + 8*3600e3).toISOString().replace('Z', ' +08:00');
+  } else {
+    a.lastState = st;
+    if(r.msg) a.lastMsg = r.msg;
+    a.lastRun = new Date(Date.now() + 8*3600e3).toISOString().replace('Z', ' +08:00');
+  }
+  a.failStreak = r.failStreak != null ? r.failStreak : a.failStreak;
+  renderPlatform(p, d);
+  renderStat();
+}
+
 function load(p){
   return api(API_URL.list[p])
     .then(function(d){
-      if(p === 'trae') renderTrae(d);
-      else if(p === 'wb') renderWb(d);
-      else if(p === 'qoder') renderQoder(d);
-      else renderDoubao(d);
+      mergeRecentSigns(p, d);
+      renderPlatform(p, d);
       renderStat();
     })
     .catch(function(e){ showErr(p, e); renderStat(); });
@@ -7698,6 +7764,7 @@ function runPlatform(p, force){
           + (avail ? '，可领取 ' + avail + ' 个（未开启自动领取）' : '')
           + (pending ? '，待处理 ' + pending + ' 个' : ''));
       }
+      list.forEach(function(r){ noteRunResult(p, r); });
       return load(p);
     })
     .catch(function(e){ showErr(p, e); toast(API_URL.name[p] + '：运行失败'); })
@@ -7719,6 +7786,7 @@ function runAccount(p, id, force){
       } else {
         toast((r.label || '') + '：' + (r.msg || (r.state === 'skipped' ? '今日已完成' : '完成')));
       }
+      applyRunResultLocal(p, r);
       return load(p);
     })
     .catch(function(e){ showErr(p, e); })
@@ -7764,6 +7832,11 @@ function runAllNow(){
         + (pending ? '，待处理 ' + pending + ' 个' : '')
         + (badCount ? '，失败 ' + badCount + ' 个（请查看对应平台标签）' : '')
         + notifyErr);
+      ['trae','wb','qoder','doubao'].forEach(function(k){
+        const r = d[k] || {};
+        if(r.error) return;
+        (r.results || []).forEach(function(x){ noteRunResult(k, x); });
+      });
       return loadAll();
     })
     .catch(function(e){ showErr('trae', e); toast('全部签到失败：' + (e.message || e)); })
