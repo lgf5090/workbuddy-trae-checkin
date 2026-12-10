@@ -105,7 +105,7 @@ test('WorkBuddy 上游没返回到账金额时记「未知」而不是 +0', asyn
   assert.equal(info.ok, true);
   assert.equal(info.streak, 4);
   assert.equal(info.total, 40);
-  assert.equal(info.credits, undefined);
+  assert.equal(info.credits, null, '活动没带余额字段时返回 null，不能拿累计冒充');
 });
 
 test('WorkBuddy 实时查询会把连签/本期写回记录', async (t) => {
@@ -131,6 +131,73 @@ test('WorkBuddy 实时查询会把连签/本期写回记录', async (t) => {
   const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.accounts[0].streak, 2, '实时查询结果应写回记录');
   assert.equal(list.accounts[0].total, 20);
+});
+
+test('WorkBuddy 老 metadata 缺 lastCredit 时会解密补全，不能显示成 —', async (t) => {
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  const h = await createHarness({ outbound: wbMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const oldMeta = {
+    id: 'wb-old',
+    label: 'WB 老记录',
+    lastState: 'checked',
+    lastMsg: '+100 积分',
+    lastOkDate: today,
+    lastRun: new Date().toISOString(),
+    streak: 24,
+    total: 2400,
+    // 旧版本 metadata 不含 lastCredit / v，列表必须退回解密
+  };
+  await h.seedAccount('wb', {
+    id: 'wb-old',
+    label: 'WB 老记录',
+    region: 'cn',
+    accessToken: futureJwt({ sub: 'wb-old' }),
+    refreshToken: 'rt',
+    lastState: 'checked',
+    lastOkDate: today,
+    lastCredit: 100,
+    streak: 24,
+    total: 2400,
+  }, { metadata: oldMeta });
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].lastCredit, 100, '旧 metadata 缺字段时要解密补上');
+  assert.equal(list.accounts[0].v, 2);
+});
+
+test('WorkBuddy 活动状态带余额字段时会写回余额列', async (t) => {
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/v2/billing/meter/checkin-activity-status') {
+        return jsonResponse({
+          code: 0,
+          data: { checked_in_today: true, streak_days: 3, total_credits: 300, credits: 120 },
+        });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('wb', {
+    id: 'wb-bal',
+    label: 'WB 余额',
+    region: 'cn',
+    accessToken: futureJwt({ sub: 'wb-bal' }),
+    refreshToken: 'rt',
+    lastState: 'checked',
+  });
+
+  const info = await (await h.fetch('/wb/api/info?id=wb-bal', { headers: cookieHeader(cookie) })).json();
+  assert.equal(info.credits, 120);
+  assert.equal(info.total, 300);
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].credits, 120);
+  assert.equal(list.accounts[0].total, 300);
 });
 
 test('WorkBuddy 429 应进入冷却而不是普通 error', async (t) => {  const h = await createHarness({

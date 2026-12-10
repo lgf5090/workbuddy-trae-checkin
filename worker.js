@@ -431,9 +431,17 @@ function makePlatformKit(spec) {
     return (a1 && a1 !== a0) || (r1 && r1 !== r0) ? latest : null;
   }
 
+  /**
+   * metadata 版本号：公开字段一改就要 +1。
+   * 老记录的 metadata 里没有新字段（例如 WB 的 lastCredit），列表会退回去解密，
+   * 否则页面上「本次」会一直显示成 “—”。
+   */
+  const META_VER = 2;
+
   /** 对外字段：只放页面要展示的；令牌 / 私钥这类能直接冒用身份的字段一律不出去 */
   function publicAccount(a, now, today) {
     return {
+      v: META_VER,
       id: a.id,
       label: a.label,
       lastState: a.lastState,
@@ -794,8 +802,9 @@ function makePlatformKit(spec) {
     const today = bjDay(now);
 
     // 优先用 KV 里的 metadata：多数情况下整个列表一次解密都不用做。
-    // 只有没带 metadata 的老记录才真读一遍密文，且单条失败只标记出来，不让整个列表 500。
-    const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object');
+    // 没带 metadata、或 metadata 是旧版本（缺新字段）的老记录才真读一遍密文，
+    // 且单条失败只标记出来，不让整个列表 500。
+    const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object' || m.metadata.v !== META_VER);
     const loaded = new Map();
     const brokenIds = [];
     if (need.length) {
@@ -811,7 +820,9 @@ function makePlatformKit(spec) {
     const streaks = await statStreaks(env, now).catch(() => new Map());
     const accounts = [];
     for (const m of list) {
-      const a = m.metadata && typeof m.metadata === 'object' ? m.metadata : loaded.get(m.id);
+      // 旧版本 metadata 可能缺新字段，这种情况用刚解密出来的那份，别为了省一次解密让页面少显示
+      const metaOk = m.metadata && typeof m.metadata === 'object' && m.metadata.v === META_VER;
+      const a = metaOk ? m.metadata : loaded.get(m.id);
       if (!a) {
         if (!brokenIds.includes(m.id)) brokenIds.push(m.id);
         continue;
@@ -2358,6 +2369,8 @@ const kit = makePlatformKit({
       streak: a.streak ?? null,
       total: a.total ?? null,
       lastCredit: a.lastCredit ?? null,
+      // total 是累计，credits 只在活动接口真带余额字段时才有值
+      credits: typeof a.credits === 'number' ? Math.round(a.credits * 100) / 100 : null,
     };
   },
 });
@@ -2582,6 +2595,20 @@ async function checkinStatus(at, region = REGIONS.cn) {
     return { ok: false, code: json?.code, msg: json?.msg };
   }
   return { ok: true, data: json.data };
+}
+
+/**
+ * WB 的活动状态里 total_credits 是「累计获得」，不是余额。
+ * 如果上游哪天额外带了余额字段，这里能认出来；没有就返回 null，绝不拿累计冒充余额。
+ */
+function liveBalance(data) {
+  if (!data || typeof data !== 'object') return null;
+  for (const key of ['credits', 'balance', 'credit_balance', 'remain_credits', 'available_credits', 'balance_credits']) {
+    const raw = data[key];
+    const n = Number(raw);
+    if (raw != null && raw !== '' && Number.isFinite(n)) return n;
+  }
+  return null;
 }
 
 async function doCheckin(at, region = REGIONS.cn) {
@@ -2849,12 +2876,15 @@ async function handleInfo(request, env) {
     const st = await checkinStatus(acct.accessToken, region);
     const streak = st.ok ? numOrNull(st.data.streak_days) : null;
     const total = st.ok ? numOrNull(st.data.total_credits) : null;
-    // 实时查询得到的连签/本期写回记录，列表刷新后仍是最新值（WB 没有余额接口）
-    if (streak != null || total != null) {
+    // 活动状态如果带了余额字段就一并写回；没有就返回 null，前端继续保持「—」
+    const bal = st.ok ? liveBalance(st.data) : null;
+    // 实时查询得到的连签/累计（以及可能存在的余额）写回记录，列表刷新后仍是最新值
+    if (streak != null || total != null || bal != null) {
       await kit.withAccountLock(env, id, async (fresh) => {
         if (!fresh) return null;
         if (streak != null) fresh.streak = streak;
         if (total != null) fresh.total = total;
+        if (bal != null) { fresh.credits = bal; fresh.balanceAt = Date.now(); }
         await putAccount(env, fresh);
         return fresh;
       }).catch(() => null);
@@ -2865,10 +2895,11 @@ async function handleInfo(request, env) {
       label: acct.label,
       // 状态查询失败时给 null（未知），别把失败当成「今日未签」
       checkedToday: st.ok ? st.data.checked_in_today === true : null,
-      // 活动状态接口里的 total_credits 是「本期累计」，streak_days 是连签天数；
-      // WB 没有单独的余额接口，实时查询只更新这两个字段。
+      // 活动状态接口里的 total_credits 是「累计获得」，streak_days 是连签天数；
+      // 余额只有在活动数据真带 credits/balance 一类字段时才有。
       streak,
       total,
+      credits: bal,
       raw: st.ok ? sanitizeInspect(st.data) : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     });
@@ -6573,6 +6604,8 @@ const PAGE_CSS = `
   .list .thint{color:var(--dim);font-size:11.5px;margin:9px 2px 0;opacity:.85}
   .list .num{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:13px}
   .list .time{font-family:var(--mono);font-size:11.5px;color:var(--dim);white-space:nowrap}
+  /* 「无接口」这类占位说明：比裸破折号更能说明为什么没有数字 */
+  .list .na{color:var(--dim);font-size:11.5px;font-weight:500}
   .list table button{padding:6px 12px;border-radius:10px;font-size:12.5px;box-shadow:none;white-space:nowrap;
     display:inline-flex;align-items:center;gap:5px;transition:all .18s ease;font-weight:500}
   .list td.ops{white-space:nowrap}
@@ -6601,6 +6634,12 @@ const PAGE_CSS = `
   .list table button[data-del]:hover{color:#fff;background:var(--bad);border-color:transparent;
     box-shadow:0 2px 8px -3px var(--bad)}
   .list table button[data-del] svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  /* 查余额按钮：和「信息」同一尺寸，避免图标没约束把按钮撑歪 */
+  .list table button[data-bal]{color:var(--pri);border-color:var(--line-2);background:transparent}
+  .list table button[data-bal]:hover{color:#fff;background:var(--pri);border-color:transparent;
+    box-shadow:0 2px 8px -3px var(--pri)}
+  .list table button[data-bal]:disabled{opacity:.55;cursor:progress}
+  .list table button[data-bal] svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   /* 豆包特有按钮 */
   .list table button[data-mode]{color:var(--c-doubao);border-color:var(--line-2);background:transparent}
   .list table button[data-mode]:hover{color:#fff;background:var(--c-doubao);border-color:transparent}
@@ -6662,10 +6701,10 @@ const PAGE_CSS = `
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
   @media (max-width:1400px){
-    /* 窄桌面下让操作按钮换行，避免表格被右侧登录卡遮住或把操作列挤出可视区 */
+    /* 窄桌面下让操作按钮成组换行，保持同一行按钮顶部对齐 */
     .list th,.list td{padding-left:7px;padding-right:7px}
-    .list td.ops{white-space:normal}
-    .list td.ops button{margin:2px 4px 2px 0}
+    .list td.ops{display:flex;flex-wrap:wrap;gap:5px;justify-content:flex-start;white-space:normal}
+    .list td.ops button{margin:0}
     .list td.ops button + button{margin-left:0}
   }
 
@@ -7071,12 +7110,18 @@ function opsHtml(p, a){
         : '这个账号正在共用本地区的默认设备身份，国际版同一天只会有一个账号领到；点这里单独配一份') + '">'
       + ICON_MACHINE + '设备身份</button>'
     : '';
+  const balText = (p === 'wb' || p === 'qoder') ? '刷新' : '查余额';
+  const balTitle = p === 'wb'
+    ? '刷新累计/连签（WorkBuddy 没有余额接口，累计不是余额）'
+    : p === 'qoder'
+      ? '刷新今日领取状态（Qoder 没有余额接口）'
+      : '查询平台最新余额（只读，不会签到）';
   return '<button class="go" data-one="' + p + '|' + id + '|0"'
     + (signed ? ' disabled title="今日已签，点「重签」可强制再提交一次"' : ' title="只签这个账号，已签会跳过"')
     + '>' + ICON_CHECK + '签到</button>'
     + '<button class="re" data-one="' + p + '|' + id + '|1" title="忽略今日已签，重新提交一次">' + ICON_REFRESH + '重签</button>'
     + machine
-    + '<button data-bal="' + p + '|' + id + '" title="查询平台最新余额（只读，不会签到）">' + ICON_BAL + '查余额</button>'
+    + '<button data-bal="' + p + '|' + id + '" title="' + balTitle + '">' + ICON_BAL + balText + '</button>'
     + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
     + '<button data-del="' + p + '|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>'
     + '<button data-more="' + p + '|' + id + '" title="更多操作（触屏/键盘可用）">⋯</button>';
@@ -7157,7 +7202,8 @@ function renderWb(d){
           + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : esc(a.streak) + ' 天') + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="累计">' + fmt(a.total) + '</td>'
-          + '<td class="num" data-label="余额" title="WorkBuddy 没有余额接口">' + fmt(a.credits) + '</td>'
+          + '<td class="num" data-label="余额" title="WorkBuddy 没有余额接口，累计不是余额">'
+          + (a.credits == null ? '<span class="na">无接口</span>' : fmt(a.credits)) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作" class="ops">' + opsHtml('wb', a) + '</td>'
           + '</tr>';
@@ -7210,7 +7256,8 @@ function renderQoder(d){
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
-          + '<td class="num" data-label="余额" title="Qoder 没有余额接口">' + fmt(a.credits) + '</td>'
+          + '<td class="num" data-label="余额" title="Qoder 没有余额接口">'
+          + (a.credits == null ? '<span class="na">无接口</span>' : fmt(a.credits)) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作" class="ops">' + opsHtml('qoder', a) + '</td>'
           + '</tr>';
@@ -7327,16 +7374,21 @@ function refreshBalance(p, id){
       let got = '';
       if(d.credits != null){ a.credits = d.credits; got = '余额 ' + fmt(d.credits); }
       if(p === 'wb'){
-        // WB 没有余额接口，能刷新的是本期累计与连签
+        // WB 的 total_credits 是累计（连签天数 × 每日奖励），不是余额；能刷新的是累计与连签
         if(d.total != null) a.total = d.total;
         if(d.streak != null) a.streak = d.streak;
-        if(!got) got = '本期 ' + fmt(a.total) + ' / 连签 ' + (a.streak == null ? '—' : a.streak + ' 天');
+        if(!got) got = '累计 ' + fmt(a.total) + ' / 连签 ' + (a.streak == null ? '—' : a.streak + ' 天');
+      }
+      if(p === 'qoder' && d.checkedToday != null){
+        a.signedToday = !!d.checkedToday;
+        got = d.checkedToday ? '今日已领取' : '今日未领取';
       }
       if(d.todayCredit != null) a.lastCredit = d.todayCredit;
       renderPlatform(p, state.data[p]);
       renderStat();
+      const noBal = (p === 'wb' || p === 'qoder') ? '（该平台没有余额接口）' : '';
       toast(got
-        ? API_URL.name[p] + '：已更新 ' + got
+        ? API_URL.name[p] + '：已更新 ' + got + noBal
         : API_URL.name[p] + '：该平台没有余额接口');
       return null;
     })
@@ -7499,7 +7551,12 @@ function renderAccountInfoRows(p, a, extraNote){
     : p === 'qoder'
       ? [['累计领取', fmt(a.totalCredit)], ['本次到账', fmt(a.lastCredit)]]
       : p === 'wb'
-        ? [['本期累计', fmt(a.total)], ['本次到账', fmt(a.lastCredit)]]
+        ? [
+            // 只有活动接口真带回余额字段时才显示；total 是累计（连签 × 每日奖励），不能当余额
+            ...(a.credits != null ? [['余额', fmt(a.credits)]] : []),
+            ['累计', fmt(a.total)],
+            ['本次到账', fmt(a.lastCredit)],
+          ]
         : [['累计领取', fmt(a.totalCredit)], ['余额', fmt(a.credits)], ['本次到账', fmt(a.lastCredit)]];
   const streak = a.streak != null ? a.streak : (a.lastStreak != null ? a.lastStreak : a.statStreak);
   const rows = [

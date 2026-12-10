@@ -753,9 +753,12 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 
 | 项 | 状态 | 落地方式 |
 |---|---|---|
-| 列表统一展示「本次 / 累计 / 余额」 | ✅ 已完成 | Trae 增加累计；WB 把「本期」改名为累计并补本次/余额；Qoder/豆包补余额列；余额列对没有余额接口的平台显示「—」并带 title 说明 |
-| 行内「查余额」按钮 | ✅ 已完成 | 每个账号的操作列新增按钮，只读调用 `/<platform>/api/info` 或 `inspect`，刷新余额/累计/连签后重绘该平台列表；Trae 余额、WB 连签/本期、豆包活动余额会写回记录，刷新页面仍是新值；Qoder 无余额接口时提示说明 |
-| 信息弹窗大量「-」 | ✅ 已完成 | 状态码中文化、说明为空时用状态说明兜底、连签天数在没有平台连签字段时从 `stat:YYYY-MM` 统计键计算（Trae/Qoder/豆包），WB 补回「本次到账」 |
+| 列表统一展示「本次 / 累计 / 余额」 | ✅ 已完成 | Trae 增加累计；WB 把「本期」改名为累计并补本次/余额；Qoder/豆包补余额列；没有余额接口的平台在余额列显示「无接口」并带 title 说明 |
+| 行内「查余额」按钮 | ✅ 已完成 | 每个账号的操作列新增按钮，只读调用 `/<platform>/api/info` 或 `inspect`，刷新余额/累计/连签后重绘该平台列表；Trae 余额、WB 累计/连签、豆包活动余额会写回记录，刷新页面仍是新值；WB/Qoder 没有余额接口，按钮文案改为「刷新」并在 toast 里说明 |
+| 按钮图标未约束导致错位 | ✅ 已修复 | `data-bal` 的 SVG 没有尺寸规则，默认 300×150 会把按钮撑歪；补齐 `[data-bal] svg{13px}` 与配色，≤1400px 改为 flex 换行保证同一行顶部对齐 |
+| 本次一直显示「—」 | ✅ 已修复 | 根因是旧版本 metadata 没有 `lastCredit` 而列表优先用 metadata；新增 `META_VER`，版本不一致时退回解密，不再少显示字段 |
+| WB 活动若带余额字段 | ✅ 已支持 | `liveBalance()` 识别 `credits/balance/credit_balance/...`，有则写回并显示在余额列；没有就保持「无接口」，绝不拿累计冒充 |
+| 信息弹窗大量「-」 | ✅ 已完成 | 状态码中文化、说明为空时用状态说明兜底、连签天数在没有平台连签字段时从 `stat:YYYY-MM` 统计键计算（Trae/Qoder/豆包），WB 补回「本次到账」并把「本期累计」改为「累计」 |
 | 表头排序三态图标 | ✅ 已完成 | 升序只显示向上箭头、降序只显示向下箭头、还原显示双箭头；点击顺序仍是 升序 → 降序 → 还原，排序后重新渲染会恢复上次状态 |
 | 连签来源 | ✅ 已完成 | `makePlatformKit` 新增 `statStreaks()`，读当前及前两个月的统计键，按 `checked/already/skipped` 计算连续天数，失败不影响列表 |
 
@@ -773,11 +776,11 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 ### 12.7 最终验证结果
 
 - `npm run test:unit`：**29 passed / 0 failed**。
-- `npm run test:integration`：**64 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
-- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（98,171 字符通过）。
+- `npm run test:integration`：**66 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
+- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（98,952 字符通过）。
 - `node --check worker.js`：通过。
 - `wrangler deploy --dry-run`：配置解析通过，输出 413.24 KiB / gzip 115.39 KiB，识别 `KV` 与 `LOGIN_LIMITER` 绑定。
-- `npm test` 全量约 95s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区与元数据保留、Trae 无 code 401、并发令牌、HMAC 自请求、7 账号分片、无 INTERNAL_SECRET 兜底、边缘限流、统计 delta、run-one 并发锁、Trae 真实积分契约（claim 无 points / status 为每日额度 / balance 取 usage_summary）、WB/Qoder/豆包「上游未返回到账额度」不记成 +0、Qoder inspect 已领判定、列表连签来自统计键、info 查询写回余额/连签、手动单账号/单平台/cron 失败均触发 Bark 且同账号当天只推一次。
+- `npm test` 全量约 100s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区与元数据保留、Trae 无 code 401、并发令牌、HMAC 自请求、7 账号分片、无 INTERNAL_SECRET 兜底、边缘限流、统计 delta、run-one 并发锁、Trae 真实积分契约（claim 无 points / status 为每日额度 / balance 取 usage_summary）、WB/Qoder/豆包「上游未返回到账额度」不记成 +0、Qoder inspect 已领判定、列表连签来自统计键、info 查询写回余额/连签、手动单账号/单平台/cron 失败均触发 Bark 且同账号当天只推一次、旧 metadata 缺 `lastCredit` 时解密补全、WB 活动带余额字段时写回。
 - 真机浏览器验证（`http://127.0.0.1:8799`，Miniflare 预览 + 预置演示账号）：
   1. 登录、四平台列表、Tab 切换：PASS，控制台无错误。
   2. 统计页 KPI/图表/排行、通知弹窗掩码与 Esc 关闭：PASS，控制台无错误。
@@ -807,4 +810,11 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
        `⚠️ 签到完成 · 0/1 · 成功率 0%`，正文列出「Trae 失败号 刷新令牌失败…」。
      - 同一账号再点一次「签到」，Bark 命中数仍为 1（当天去重生效）。
      - 自动化用例同时覆盖：单账号失败、平台「立即签到」失败、`/cron` 失败三条路径。
+  11. WorkBuddy 列表与按钮对齐真机验证（1024 视口，模拟旧 metadata）：
+     - 旧 metadata 没有 `lastCredit`，列表退回解密后「本次」显示 `+100`，不再显示 `—`。
+     - 余额列显示「无接口」而不是裸破折号；按钮文案为「刷新」。
+     - 点击「刷新」后 `累计 66 → 1200`、`连签 5 → 12 天`，toast 为
+       「WorkBuddy：已更新 累计 1200 / 连签 12 天（该平台没有余额接口）」。
+     - 操作列按钮高度统一 32px、同一行 `top` 完全一致（400/400/400、437/437/437），SVG 不再把按钮撑歪。
+     - 信息弹窗显示「累计 1200 / 本次到账 100 / 连签 12 天」，不再出现「本期累计」。
 - 未验证：真实 Trae/WorkBuddy/Qoder/豆包账号的签到兼容性、真实 Telegram/QQ/Bark/邮件发送、Cloudflare 生产 KV 最终一致性/子请求配额/15 分钟墙钟限制、Trae 服务端日界、QQ 真实网关断线重连。仍以报告第八节“需真实上游确认”为准。
