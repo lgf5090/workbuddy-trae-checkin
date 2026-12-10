@@ -71,3 +71,49 @@ test('删除账号与运行中的签到并发时不会复活账号', async (t) =
   const list = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.count, 0);
 });
+
+test('同一账号并发 run-one 只会执行一次，另一个返回 busy', async (t) => {
+  let claiming = false;
+  let done = false;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname.endsWith('/checkin_credits/status')) {
+        return jsonResponse({ code: 0, checked_in: done, credits: 110 });
+      }
+      if (u.pathname.endsWith('/checkin_credits/claim')) {
+        claiming = true;
+        await new Promise((r) => setTimeout(r, 600));
+        done = true;
+        return jsonResponse({ code: 0, data: { points: 10 } });
+      }
+      if (u.pathname.endsWith('/user_current_entitlement_list')) {
+        return jsonResponse({ data: { usage_summary: { total_amount: 200, consumed_amount: 90 } } });
+      }
+      if (u.hostname === 'api.trae.cn') return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+      return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('trae', {
+    id: 'trae-lock',
+    label: 'Trae 并发锁',
+    deviceId: '123456789012345',
+    accessToken: 'eyJhbGciOiJub25lIn0.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600, sub: 'lock' })).toString('base64url') + '.sig',
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+
+  const post = () => h.fetch('/trae/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'trae-lock' }),
+  });
+  const [a, b] = await Promise.all([post(), post()]);
+  const states = [a, b].map(async (r) => (await r.json()).state).sort();
+  const resolved = await Promise.all(states);
+  assert.equal(resolved.includes('busy'), true, 'states=' + resolved.join(','));
+  assert.equal(resolved.includes('checked'), true, 'states=' + resolved.join(','));
+  assert.equal(claiming, true);
+});

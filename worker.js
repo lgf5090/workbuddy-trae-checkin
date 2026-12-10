@@ -5099,9 +5099,14 @@ async function main() {
           properties: { $os: 'linux', $browser: 'node', $device: 'node' },
         },
       }));
+      // 心跳间隔以网关下发的 heartbeat_interval 为准（毫秒），
+      // 夹在 5~60 秒之间：太短浪费，太长会被服务端判超时；脚本本身只等 60 秒。
+      const hinted = Number(p2.d && p2.d.heartbeat_interval);
+      const hbMs = Number.isFinite(hinted) && hinted >= 5000 ? Math.min(hinted, 60000) : 40000;
+      if (heartbeat) clearInterval(heartbeat);
       heartbeat = setInterval(() => {
         try { ws.send(JSON.stringify({ op: 1, d: seq })); } catch (e) {}
-      }, 40000);
+      }, hbMs);
       return;
     }
 
@@ -9331,6 +9336,12 @@ export default {
         const a = await guardAdmin(request, env, { allowInternal });
         if (!a.ok) return a.res;
         let fwd = request;
+        // 单账号入口先解析 id 再加 KV 锁：必须放在 new Request(request) 之前，
+        // 某些运行时在包装后再 clone 会抛 unusable，导致锁被静默跳过。
+        let runOneId = '';
+        if (subPath === '/api/run-one' && method === 'POST') {
+          try { runOneId = String((await request.clone().json()).id || ''); } catch { /* 解析失败就走原逻辑 */ }
+        }
         if (a.via !== 'password') {
           // 会话令牌/内部密钥只在入口有效；转发给模块前换成 ADMIN_TOKEN
           const h = new Headers(request.headers);
@@ -9338,19 +9349,15 @@ export default {
           fwd = new Request(request, { headers: h });
         }
         // 单账号入口加 KV 锁：并发点击/Cron 同时跑时，避免两个请求同时轮换 refreshToken
-        if (subPath === '/api/run-one' && method === 'POST') {
-          let id = '';
-          try { id = String((await request.clone().json()).id || ''); } catch { /* 解析失败就走原逻辑 */ }
-          if (id) {
-            const platform = prefix.replace(/^\/|\/$/g, '');
-            const locked = await withKvLock(env.KV, platform + ':acct:' + id, () =>
-              mod.fetch(repath(fwd, subPath), envFn(env), ctx)
-            );
-            if (locked.busy) {
-              return json({ id, state: 'busy', msg: '另一个任务正在处理该账号，请稍后重试' });
-            }
-            return locked.value;
+        if (runOneId) {
+          const platform = prefix.replace(/^\/|\/$/g, '');
+          const locked = await withKvLock(env.KV, platform + ':acct:' + runOneId, () =>
+            mod.fetch(repath(fwd, subPath), envFn(env), ctx)
+          );
+          if (locked.busy) {
+            return json({ id: runOneId, state: 'busy', msg: '另一个任务正在处理该账号，请稍后重试' });
           }
+          return locked.value;
         }
         return mod.fetch(repath(fwd, subPath), envFn(env), ctx);
       }
