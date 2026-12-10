@@ -1357,23 +1357,43 @@ function spkiPoint(pem) {
 
 const ecdsaAlg = { name: 'ECDSA', namedCurve: 'P-256' };
 
+/* 设备私钥导入结果按 PEM 缓存：一次签到会构造多次 DeviceProof，
+   每次都 importKey 在免费版 10ms CPU 预算里很贵；isolate 内复用即可。 */
+const _privKeyCache = new Map();
+const PRIV_KEY_CACHE_MAX = 32;
+
 /** 导入设备私钥：优先 PKCS#8，失败则按 SEC1 + 公钥补 x/y 走 JWK */
-async function importPrivateKey(pem, pubPem) {
-  if (!pem) throw new Error('缺少设备私钥');
-  try {
-    return await crypto.subtle.importKey('pkcs8', pemToDer(pem), ecdsaAlg, false, ['sign']);
-  } catch (e) {
-    if (!pubPem) throw new Error('私钥不是 PKCS#8，且没有公钥可用于 SEC1 转换');
-    const d = sec1Scalar(pem);
-    const { x, y } = spkiPoint(pubPem);
-    return crypto.subtle.importKey(
-      'jwk',
-      { kty: 'EC', crv: 'P-256', d: b64urlEncode(d), x: b64urlEncode(x), y: b64urlEncode(y), ext: true },
-      ecdsaAlg,
-      false,
-      ['sign']
-    );
+function importPrivateKey(pem, pubPem) {
+  if (!pem) return Promise.reject(new Error('缺少设备私钥'));
+  const cacheKey = pem + '\n' + (pubPem || '');
+  const cached = _privKeyCache.get(cacheKey);
+  if (cached) return cached;
+  const task = (async () => {
+    try {
+      return await crypto.subtle.importKey('pkcs8', pemToDer(pem), ecdsaAlg, false, ['sign']);
+    } catch (e) {
+      if (!pubPem) throw new Error('私钥不是 PKCS#8，且没有公钥可用于 SEC1 转换');
+      const d = sec1Scalar(pem);
+      const { x, y } = spkiPoint(pubPem);
+      return crypto.subtle.importKey(
+        'jwk',
+        { kty: 'EC', crv: 'P-256', d: b64urlEncode(d), x: b64urlEncode(x), y: b64urlEncode(y), ext: true },
+        ecdsaAlg,
+        false,
+        ['sign']
+      );
+    }
+  })();
+  _privKeyCache.set(cacheKey, task);
+  // 只保留最近导入的少量账号；超限时丢掉最早的一条
+  if (_privKeyCache.size > PRIV_KEY_CACHE_MAX) {
+    _privKeyCache.delete(_privKeyCache.keys().next().value);
   }
+  // 导入失败不要把失败结果永久缓存，下次换了公钥/私钥还能重试
+  task.catch(() => {
+    if (_privKeyCache.get(cacheKey) === task) _privKeyCache.delete(cacheKey);
+  });
+  return task;
 }
 
 /** 签名 canonical 串，返回 base64(DER)。低 s 归一化，与官方客户端的算法对齐。 */
@@ -2597,7 +2617,7 @@ const __mod = {
   /** Cloudflare Cron Trigger 到点自动跑 */
 };
 
-return { fetch: __mod.fetch };
+return { fetch: __mod.fetch, __test: { importPrivateKey } };
 })();
 
 
@@ -3524,19 +3544,29 @@ async function machineIdentity(env, region) {
 /**
  * 账号自带的设备身份优先，没配过才回落到该地区的默认身份（控制台 KV → 环境变量）。
  * 上游按设备身份限领，同区账号共用一份身份时一天只会有一个账号领到，所以要按账号存。
+ * 同一次签到会多次取身份（活动列表 / 领取 / 诊断），按账号对象缓存，避免重复读 KV。
  */
+const _machineIdentityCache = new WeakMap();
 async function machineIdentityFor(acct, env) {
+  if (acct && typeof acct === 'object') {
+    const cached = _machineIdentityCache.get(acct);
+    if (cached) return cached;
+  }
   const own = acct && acct.machine;
+  let value;
   if (own && String(own.token || '').trim() && String(own.type || '').trim()) {
-    return {
+    value = {
       token: String(own.token).trim(),
       type: String(own.type).trim(),
       code: String(own.code || '').trim(),
       id: String(own.id || '').trim(),
       source: 'account',
     };
+  } else {
+    value = await machineIdentity(env, regionOf(acct?.region));
   }
-  return machineIdentity(env, regionOf(acct?.region));
+  if (acct && typeof acct === 'object') _machineIdentityCache.set(acct, value);
+  return value;
 }
 
 /** token / type 必须成对，只有一半时按「没配置」处理 */
@@ -4376,7 +4406,7 @@ const __mod = {
   /** Cloudflare Cron Trigger 到点自动跑 */
 };
 
-return { fetch: __mod.fetch };
+return { fetch: __mod.fetch, __test: { machineIdentityFor } };
 })();
 
 
@@ -11440,4 +11470,7 @@ export const __test = {
   runPool,
   withKvLock,
   makePlatformKit,
+  // 性能缓存测试钩子（只暴露无密钥的内部函数）
+  traeImportPrivateKey: Trae.__test.importPrivateKey,
+  qoderMachineIdentityFor: Qoder.__test.machineIdentityFor,
 };
