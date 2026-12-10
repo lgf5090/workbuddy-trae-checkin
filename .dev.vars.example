@@ -7,3 +7,5 @@ INTERNAL_SECRET=local-internal-secret
 SESSION_SECRET=local-session-secret
 WORKER_URL=http://127.0.0.1:8787
 QQ_DAILY_LIMIT=3
+# 可选：单次批量/Cron 时间预算（毫秒），默认 240000
+RUN_BUDGET_MS=240000

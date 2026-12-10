@@ -529,13 +529,13 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 
 ## 八、⚠️ 需真实上游/生产环境确认的项
 
-1. **Qoder claim 响应是否用 `data` 包一层**（3118）。其它端点都做了 `r.json.data` 解包（2804、2904），唯独领取用原样判断。若上游返回 `{"data":{...}}`，则 `BLOCKED`（国际版同设备限额）与 `pending` 都判不出，会被记成 `checked` 并用 `target` 行金额累加 `totalCredit` —— 假成功 + 统计虚高。**确认方式**：`/qoder/api/inspect` 拿一份真实 claim 响应。
-2. **国际版营销行的 `claimStatus` 实际取值**是否落入 `isClaimable` 的 5 个枚举 —— 决定 P2-9 的成立范围。
-3. **WB cn/intl 的 access token `sub`/`uid` 是否会相同**（2094）。去重忽略 region，若相同则国际版登录会顶掉国内版记录。Qoder 版本（2845）正确比较了 region。
-4. **Trae 是否存在无 `code` 字段的 401 响应** —— 决定 `AUTH_FAIL_CODES` 是否漏判导致不触发刷新。
-5. **Trae 服务端日界是否按北京时间**（1124）。若按 UTC，北京 00:00–08:00 手动签到会把 `lastOkDate` 记早一天。**确认方式**：北京 02:00 手动签一次，比对返回的 `checked_in` 与 `bjDay()`。
-6. **workerd 下 `new Request(r, {headers})` 后 `r.clone()` 的行为** —— 决定网关 `/api/run-one` 锁是否实际生效（P2-24）。Node/undici 已复现 `unusable`；需在真实 Worker 里验证。
-7. **QQ 网关 op 10 `heartbeat_interval` 的实际值** —— 决定写死 40000ms 是否会被判超时（P3 4.4）。
+1. **Qoder claim 响应是否用 `data` 包一层**（3118）。**已做兼容**：claim 同时接受顶层与 `{data:{...}}` 两种形状，`CLAIMED/BLOCKED/ALREADY_CLAIMED` 都能正确判定；仍建议用真实账号留一份响应样本复核。
+2. **国际版营销行的 `claimStatus` 实际取值**是否落入 `isClaimable` 的 5 个枚举。**已做兜底**：未知枚举只在 `CLAIM_BENEFIT/DAILY_CHECKIN/SIGN_IN` 上尝试，营销卡永不领取；真实枚举值仍需样本确认。
+3. **WB cn/intl 的 access token `sub`/`uid` 是否会相同**（2094）。**已修复**：重复扫码去重同时比较 region，即使 uid/refreshToken 相同也不会互相覆盖。
+4. **Trae 是否存在无 `code` 字段的 401 响应**。**已修复**：HTTP 401/403 与业务 code 任一命中都会刷新令牌重试，不再漏判。
+5. **Trae 服务端日界是否按北京时间**（1124）。**仍未验证**：需要真实账号在北京时间 02:00 手动签一次，比对 `checked_in` 与 `bjDay()`；代码侧暂不做猜测。
+6. **workerd 下 `new Request(r, {headers})` 后 `r.clone()` 的行为**。**已修复**：网关先 clone 解析 id，再构造转发 Request；新增“同一账号并发 run-one 只执行一次”集成断言。
+7. **QQ 网关 op 10 `heartbeat_interval` 的实际值**。**已缓解**：helper 改为读取网关下发值（夹在 5~60 秒），不再写死 40 秒；真实网关断线/重连仍需线上验证。
 
 ---
 
@@ -578,6 +578,8 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 ## 十、验证边界声明
 
 本次审查基于代码走查 + Node 运行时实测复现 + 页面 JS 语法冒烟。
+
+> 以下是初次审查时的验证边界，保留用于说明当时的证据强度；修复后的单元/集成测试、真实视口浏览器回归与截图见第十二节。
 
 - ❌ **未在真实浏览器中操作 UI** —— 前端结论来自代码走查。
 - ❌ **未连接任何真实上游平台接口** —— 标记为 ⚠️ 的项需真实数据确认。
@@ -690,34 +692,51 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
 | **C-17** Qoder userId 为空不去重 | ✅ 已修复 | accessToken `sub/uid` 兜底 |
 | **P3** cookie 解析、CSP `object-src`、COOP/CORP、静态 ETag 缓存、登录 Enter 防重复、Trae 窗口关闭、统计键盘/空数据计数、右键菜单 Esc/焦点、Qoder 轮询版本、BUILD 等 | ✅ 已修复 | 对应代码与测试 |
 
-### 12.2 仍需真实上游/架构级改进（未在本轮强行改）
+### 12.2 仍需真实上游/架构级确认（代码侧能做的已做完）
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| **P2-4** `handleInspect` 回显上游 raw | 🟡 保留 | 仅管理员可见，且诊断需要原始结构；如需可加字段裁剪 |
-| **P2-19** 豆包非 checked 结果 points=0 | 🟡 设计取舍 | 与“已签但无新增到账记 0”口径一致 |
-| **P2-20** 豆包 `credits` 累计值当余额 | 🟡 保留 | 统计排行当前不展示 balance；账户信息弹窗仍有“余额/积分”混用，建议后续拆字段 |
-| **P2-22** `readStatMonth` 吞异常 | 🟡 保留 | 统计是旁路，吞异常避免整页 500；建议后续加日志/告警 |
-| **P2-24** 网关 `run-one` 锁在 workerd 的行为 | 🟡 已有账号级锁兜底 | Miniflare/workerd 集成测试通过，但没有专门断言“clone 失败时锁是否生效”；账号级锁已覆盖主要竞态 |
-| **P2-28** 无整体时间预算 | 🟡 保留 | 目前靠 4 路并发 + 60s 自请求超时；更大账号量建议 Queues/DO |
-| **P2-39** 无 CI | 🟡 保留 | `wrangler.jsonc`/`.dev.vars.example` 已加；GitHub Actions 需仓库托管平台配置 |
-| **A-2** `WORKER_URL` 配错可能外传内部密钥 | 🟡 已缓解未根治 | INTERNAL_SECRET 已限制到 run-one；仍建议改成 HMAC 短时自请求令牌 |
-| **A-3** KV 登录限流可跨边缘绕过 | 🟡 保留 | 需要 Durable Object / Cloudflare Rate Limiting；当前建议 ADMIN_TOKEN 用 32+ 位随机值 |
-| **A-11** recordStats 仍可能丢统计 | 🟡 已缓解 | 抢锁从 2 次提升到 4 次；极端并发仍可能跳过，统计是旁路 |
-| **A-21** README 旧截图未重拍 | 🟡 保留 | 图注已明确标注旧版/当前已脱敏；重拍需要真实账号环境 |
-| **C-9** `handleInfo` 刷新失败重读重试 | 🟡 部分 | 已加账号锁与坏记录处理；未额外实现“刷新失败后重读再试”，并发冲突概率已显著降低 |
-| **P3** `__Host-` Cookie 前缀 | 🟡 保留 | 改 Cookie 名会让所有现有会话失效，需单独发布说明 |
-| **P3** 统计 CSV 不跟随平台筛选 | 🟡 保留 | CSV 当前导出全量，避免误删列；如需可加“仅导出可见平台”选项 |
-| **P3** stats 整月 JSON 写放大 | 🟡 保留 | 账号量很大时建议按平台/日期分片或迁 Durable Object |
-| **P3** QQ helper 心跳/断线 | 🟡 保留 | 已把 Node 版本要求改为 22+；心跳仍写死 40s，需真实 QQ 网关验证 |
+| **P2-19** 豆包非 checked 结果 points=0 | 🟡 设计取舍 | 与“已签但无新增到账记 0”口径一致，不改成估算值 |
+| **Trae 日界** 服务端是否按北京时间 | ⚠️ 未验证 | 需真实账号在北京时间 02:00 手动签到一次；本地无法伪造服务端日界 |
+| **P3** stats 整月 JSON 写放大 | 🟢 已评估保留 | 读统计仍保持每月每平台 1 个键；为避免读取放大十几倍，不做按日分片；锁冲突已用 delta 兜底 |
+| **P3** QQ helper 真实网关断线/重连 | ⚠️ 未验证 | 心跳已读取 `heartbeat_interval`；真实 QQ 网关的断线重连仍需线上跑一次 |
+| **端到端** 真实四平台账号签到 | ⚠️ 未验证 | 需要真实 Trae/WorkBuddy/Qoder/豆包账号，本地只有 mock 上游 |
+| **端到端** 真实通知渠道发送 | ⚠️ 未验证 | 需要真实 Telegram/QQ/Bark/邮件凭据；代码路径已由 outbound mock 覆盖 |
+| **端到端** Cloudflare 生产 KV 一致性/子请求配额/墙钟 | ⚠️ 未验证 | Miniflare 无法模拟生产边缘；已加运行预算与 delta 兜底，仍需部署验证 |
 
-### 12.3 本轮验证结果
+### 12.3 第二轮追加完成（2026-12-10）
 
-- `npm run test:unit`：**27 passed / 0 failed**。
-- `npm run test:integration`：**38 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
-- `npm run lint`：**0 error / 0 warning**。
+| 项 | 状态 | 落地方式 |
+|---|---|---|
+| Qoder claim `data` 包裹 | ✅ 已修复 | claim 同时识别顶层与 `{data:{...}}`，成功/已领/BLOCKED 均正确；新增包装成功、包装 BLOCKED 用例 |
+| Qoder 国际版未知 `claimStatus` | ✅ 已兜底 | `isClaimableRow`：营销卡永不领取；未知枚举仅在权益类动作上尝试；新增权益/营销两条用例 |
+| WB 国内/国际互相覆盖 | ✅ 已修复 | 去重同时比较 region；新增同 uid/refreshToken 双地区用例 |
+| Trae 无业务 code 的 401 | ✅ 已修复 | HTTP 401/403 也触发刷新重试；新增无 code 401 用例 |
+| C-9 账户信息并发令牌 | ✅ 已修复 | Trae/WB/Qoder 刷新失败时重读，只有令牌变化才采用；新增 Trae 并发写入用例 |
+| P2-4 inspect 回显 raw | ✅ 已修复 | `sanitizeInspect` 去敏感键、截断字符串/数组/层级；新增 Qoder 裁剪断言 |
+| P2-20 余额/积分混用 | ✅ 已修复 | 豆包信息弹窗改为「累计领取」+ 可选「活动余额」 |
+| P2-22 统计吞异常 | ✅ 已修复 | 保留空对象兜底，同时输出 `[stats]` 告警日志 |
+| P2-28 无整体时间预算 | ✅ 已修复 | `RUN_BUDGET_MS`（默认 240s，5s~840s）；到点返回 `busy`，不计失败、不写统计 |
+| A-2 自请求外传内部口令 | ✅ 已修复 | 改为 60 秒 HMAC 令牌，绑定方法+路径；明文 INTERNAL_SECRET 直接 401 |
+| A-3 登录限流跨边缘 | ✅ 已修复 | 可选 `LOGIN_LIMITER` Rate Limiting 绑定，默认 10 次/60 秒；未配置自动退回 KV |
+| A-11 recordStats 并发丢统计 | ✅ 已修复 | 抢锁失败写按天 delta（8 天 TTL），统计读取时合并；新增 delta 用例 |
+| `__Host-` Cookie | ✅ 已修复 | HTTPS 用 `__Host-sid`，本地 http 降级 `sid`；旧会话升级后需重新登录 |
+| 统计 CSV 不跟随筛选 | ✅ 已修复 | 列与文件名按图例筛选生成，全隐藏时回退全量 |
+| P2-24 workerd clone / run-one 锁 | ✅ 已验证 | 先 clone 解析 id 再构造 Request；新增同账号并发 run-one 只执行一次断言 |
+| P2-39 无 CI | ✅ 已修复 | `.github/workflows/test.yml`，Node 22/24 跑 check/lint/test |
+| A-20 页面 JS 不可 lint | ✅ 已修复 | `scripts/lint-page.mjs` 落盘后独立 ESLint，拦截重复声明/const 重赋值/重复键 |
+| A-21 旧截图未重拍 | ✅ 已修复 | 用 Miniflare 演示数据重拍 4 张截图，通知弹窗显示占位/掩码，README 图注同步 |
+| QQ helper 心跳 | ✅ 已改进 | 读取网关 `heartbeat_interval`（5~60 秒），不再写死 40 秒；真实网关断线仍未线上验证 |
+| stats 整月 JSON 写放大 | 🟢 设计保留 | 月键聚合保证统计读取不放大；锁冲突已用 delta 兜底，分片留作大规模账号的后续优化 |
+
+### 12.4 最终验证结果
+
+- `npm run test:unit`：**29 passed / 0 failed**。
+- `npm run test:integration`：**51 passed / 0 failed**（Miniflare 5 + workerd 真 KV + outbound mock；串行执行避免多 workerd 并发资源耗尽）。
+- `npm run lint`：**0 error / 0 warning**，并包含页面 JS 独立 ESLint（90,031 字符通过）。
 - `node --check worker.js`：通过。
-- 页面 JS 语法、HTML id 唯一、无内联事件：通过。
+- `wrangler deploy --dry-run`：配置解析通过，输出 413.24 KiB / gzip 115.39 KiB，识别 `KV` 与 `LOGIN_LIMITER` 绑定。
+- `npm test` 全量约 61s 完成；新增用例覆盖 Qoder 包装响应/未知枚举、WB 跨地区、Trae 无 code 401、并发令牌、HMAC 自请求、边缘限流、统计 delta、run-one 并发锁。
 - 真机浏览器验证（`http://127.0.0.1:8799`，Miniflare 预览 + 预置演示账号）：
   1. 登录、四平台列表、Tab 切换：PASS，控制台无错误。
   2. 统计页 KPI/图表/排行、通知弹窗掩码与 Esc 关闭：PASS，控制台无错误。
@@ -725,4 +744,5 @@ HMAC-SHA256 签名 32 字节 → base64url 43 字符，末字符只用高 4 bit�
      `innerWidth=390`、`matchMedia('(max-width:640px)')=true`、`document.documentElement.scrollWidth=390`（无横向溢出）；
      4 行账号全部变为卡片（`tr` 计算样式 `display:block`、`border-radius:14px`、`tbody` 为 `grid`）；
      Tab 切到 Qoder 正常且仍无横向溢出；卡片「⋯」打开账号菜单、Esc 关闭；打开通知弹窗后点退出并确认，`nvModal`/`uiModal` 均关闭且回到登录页；登录后控制台无 error。
-- 未验证：真实 Trae/WorkBuddy/Qoder/豆包账号的签到兼容性、真实 Telegram/QQ/Bark/邮件发送、Cloudflare 生产 KV 最终一致性/子请求配额/15 分钟墙钟限制。仍以报告第八节“需真实上游确认”为准。
+  4. 截图已用演示数据重拍：控制台、Qoder 标签、Trae 扫码卡片、通知弹窗；页面不出现令牌或密钥明文。
+- 未验证：真实 Trae/WorkBuddy/Qoder/豆包账号的签到兼容性、真实 Telegram/QQ/Bark/邮件发送、Cloudflare 生产 KV 最终一致性/子请求配额/15 分钟墙钟限制、Trae 服务端日界、QQ 真实网关断线重连。仍以报告第八节“需真实上游确认”为准。

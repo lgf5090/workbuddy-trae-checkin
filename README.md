@@ -32,12 +32,16 @@
 | Secret          | `MASTER_KEY`  | 32 字节随机值的 base64，用来加密所有令牌                    |
 | Secret          | `ADMIN_TOKEN` | 你自己定的**页面登录密码**；只在 `/api/ping` 接受，登录后改用 HttpOnly 会话 Cookie |
 | Secret          | `CRON_SECRET` | `/cron` 专用口令，**必填**（不再回退 `ADMIN_TOKEN`）        |
-| Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求口令，**只允许 `/<platform>/api/run-one`**；不再作为通用管理 API 凭证。不配时批量签到降级为单次调用直接执行，账号多时可能触达子请求上限 |
+| Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求口令，**只用于 `/<platform>/api/run-one`**；Worker 用它签发 60 秒、绑定方法/路径的 HMAC 令牌，网络上不再传口令明文。不配时批量签到降级为单次调用直接执行，账号多时可能触达子请求上限 |
 | Secret          | `SESSION_SECRET` | （可选）会话 Cookie 签名密钥；不配时用 `ADMIN_TOKEN`，换密码即让所有旧会话失效 |
 | Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求优先用它，未配置时登录成功会自动学习 origin |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
+| Variable        | `RUN_BUDGET_MS` | （可选）单次批量/Cron 的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮，避免整轮被墙钟限制截断 |
+| Rate Limiting 绑定 | `LOGIN_LIMITER` | （可选，推荐）登录边缘限流，按 IP 计数；`wrangler.jsonc` 已给出 10 次/60 秒示例，不配时自动退回 KV 限流 |
 
 > 当前仓库还提供 `wrangler.jsonc` / `.dev.vars.example`：本地开发执行 `cp .dev.vars.example .dev.vars`（Windows 用 `Copy-Item`），把 `wrangler.jsonc` 里的 KV `id` 换成自己的命名空间 ID，然后 `npm run dev`。生产密钥仍建议用 `wrangler secret put` 或控制台 Secret。
+>
+> HTTPS 下会话 Cookie 名为 `__Host-sid`（Secure、Path=/、无 Domain），子域无法覆盖；从旧版本升级时旧 `sid` 会话会立即失效，需要重新输入 `ADMIN_TOKEN` 登录一次。本地 http 预览会自动退回 `sid`。
 
 生成主密钥：浏览器 F12 → Console 里跑
 
@@ -143,7 +147,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 - **趋势图**：近 7 / 30 / 90 天，按平台堆叠的柱状图，鼠标悬停看当天明细
 - **平台占比**：环形图，区间内四个平台各占多少
 - **账号排行**：谁领得最多、成功/失败天数
-- **导出 CSV**：把逐日数据下载下来，自己再做透视
+- **导出 CSV**：把逐日数据下载下来，自己再做透视；列跟随图例筛选，筛了哪个平台就只导出哪个平台
 
 统计只读 KV 里的 `<platform>:stat:YYYY-MM` 记录，**不会额外调用平台接口**，所以打开统计页不消耗签到配额，也不会触发风控。记录里只有状态、到账、余额、备注，不含任何令牌。
 
@@ -239,7 +243,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "curl.exe -s -X POST https
 
 点顶栏「通知」打开配置，Telegram / QQ 机器人 / Bark / 邮箱四个渠道各自独立，填完点「发测试」就能立刻验证。
 
-![旧版通知设置截图：当时密钥明文回显。当前版本已改为掩码，只显示“已配置”占位，不会回传密钥明文](screenshot-notify.png)
+![通知设置：密钥字段只显示占位或“已配置”，不会回传明文](screenshot-notify.png)
 
 每轮跑完（定时任务或「全部签到」）推一条汇总，四个渠道各管各的，都不配就静默跳过。Telegram / QQ / Bark / 邮箱都可以勾选「只在失败时发」，全部成功就不推送，避免每天刷屏。
 
@@ -340,9 +344,11 @@ npm install
 npm run test:unit         # tests/unit：工具/加密/会话/统计/池/安全/共享管道
 npm run test:integration  # tests/integration：Miniflare 真 KV + workerd + mock 上游
 npm test                  # 顺序执行 unit + integration
-npm run lint              # eslint worker.js tests
+npm run lint              # eslint worker.js tests + 页面 JS 独立 ESLint
 npm run dev               # wrangler dev（需要先准备 .dev.vars）
 ```
+
+`.github/workflows/test.yml` 会在 Node 22/24 上跑 `node --check`、`npm run lint`、`npm test`。页面 JS 仍是模板字符串，但 `scripts/lint-page.mjs` 会先把它落盘再用 `eslint.page.config.mjs` 检查重复声明、`const` 重赋值、重复键等历史白屏根因。
 
 集成测试使用 `tests/integration/helpers.mjs` 启动真实 workerd：KV 是 Miniflare 本地命名空间，Worker 对自身 origin 的 fetch 会回环到同一实例，上游请求通过 `outboundService` mock。已覆盖登录/登出/限流、静态资源与 CSP、四平台 list/rename/remove、统计聚合、通知合并与渠道发送、Cron/scheduled、Trae/WB/Qoder/豆包单账号签到、删除并发竞态、SSRF/非法 region 等。测试按领域拆分，不在一个文件里。
 
@@ -352,7 +358,7 @@ npm run dev               # wrangler dev（需要先准备 .dev.vars）
 
 控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到每个平台用 4 路并发自请求，单账号入口带 KV 锁，降低并发轮换令牌的概率。
 
-`/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 只认会话 Cookie；`INTERNAL_SECRET` 仅用于 `/<platform>/api/run-one`。
+`/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 只认会话 Cookie；`INTERNAL_SECRET` 只用于签发 `/<platform>/api/run-one` 的短时 HMAC 令牌。
 
 ---
 
