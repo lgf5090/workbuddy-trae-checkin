@@ -324,6 +324,34 @@ function logError(env, event, err, fields = {}) {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* 运行指标（可选）                                                    */
+/*                                                                     */
+/* 绑定 Analytics Engine 后，每次签到/运行/Cron 写一个数据点：          */
+/*   index  = 事件名                                                   */
+/*   blob1  = 事件名，blob2 = 平台/范围，blob3 = 状态                  */
+/*   double1 = 耗时 ms，double2 = 账号数，double3 = 成功数，           */
+/*   double4 = 失败数（不同事件按调用方约定使用）                       */
+/* 没绑定 METRICS 时自动 no-op，不占 KV 写配额。                       */
+/* ------------------------------------------------------------------ */
+
+function recordMetric(env, name, blobs = [], doubles = []) {
+  const ae = env && env.METRICS;
+  if (!ae || typeof ae.writeDataPoint !== 'function') return;
+  try {
+    ae.writeDataPoint({
+      indexes: [String(name).slice(0, 96)],
+      blobs: [String(name), ...blobs.map((x) => String(x ?? '').slice(0, 96))].slice(0, 20),
+      doubles: doubles
+        .map((x) => {
+          const n = Number(x);
+          return Number.isFinite(n) ? n : 0;
+        })
+        .slice(0, 20),
+    });
+  } catch { /* 指标是旁路，失败不影响签到 */ }
+}
+
 /** 稳定的短哈希：页面/静态资源 ETag 用 */
 function hashHex(str) {
   let h = 2166136261;
@@ -620,13 +648,15 @@ function makePlatformKit(spec) {
         : ['rate', 'cooldown', 'pending', 'busy'].includes(out.state)
           ? 'warn'
           : 'info';
+      const ms = Date.now() - startedAt;
       logEvent(env, level, 'signin.result', {
         platform,
         account: acct.id,
         state: out.state,
-        ms: Date.now() - startedAt,
+        ms,
         message: out.msg || '',
       });
+      recordMetric(env, 'signin', [platform, out.state], [ms, Number(out.points ?? out.lastCredit ?? 0) || 0]);
     }
     return out;
   }
@@ -1024,6 +1054,7 @@ function makePlatformKit(spec) {
             accounts: chunk.length,
             error: friendlyError(e),
           });
+          recordMetric(env, 'self_request', [platform, 'skipped'], [chunk.length]);
           return chunk.map((meta) => ({
             id: meta.id,
             label: (meta.metadata && meta.metadata.label) || meta.id,
@@ -1037,6 +1068,7 @@ function makePlatformKit(spec) {
           accounts: chunk.length,
           error: friendlyError(e),
         });
+        recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
         return await runIdsLocally(env, ids, force);
       }
     });
@@ -1070,6 +1102,7 @@ function makePlatformKit(spec) {
       acct = await getAccount(env, id);
     } catch (e) {
       logEvent(env, 'error', 'account.decrypt_failed', { platform, account: id, error: String((e && e.message) || e) });
+      recordMetric(env, 'account_error', [platform, 'decrypt'], [1]);
       // 解密失败（记录损坏 / 换了 MASTER_KEY）不该让接口 500，给个能指导用户处理的提示
       return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
     }
@@ -5297,6 +5330,7 @@ function traeEnv(env) {
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
     LOG_LEVEL: env.LOG_LEVEL,
+    METRICS: env.METRICS,
     SELF: env.SELF,
   };
 }
@@ -5313,6 +5347,7 @@ function wbEnv(env) {
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
     LOG_LEVEL: env.LOG_LEVEL,
+    METRICS: env.METRICS,
     SELF: env.SELF,
   };
 }
@@ -5329,6 +5364,7 @@ function qoderEnv(env) {
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
     LOG_LEVEL: env.LOG_LEVEL,
+    METRICS: env.METRICS,
     SELF: env.SELF,
     // 设备身份（可选）：让请求来自一台真实客户端。国际版必需，国内版不校验。
     // 由本机 Qoder 客户端 / qodercli 的 runtime-info 组件生成，Worker 造不出来。
@@ -5368,6 +5404,7 @@ function doubaoEnv(env) {
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
     LOG_LEVEL: env.LOG_LEVEL,
+    METRICS: env.METRICS,
     SELF: env.SELF,
   };
 }
@@ -6047,11 +6084,26 @@ async function runAll(env, origin, force, keys = null) {
           cooling: Number(value?.cooling ?? 0) || 0,
         };
   }
-  logEvent(env, Object.values(out).some((v) => v && v.error) ? 'warn' : 'info', 'run.summary', {
+  const hasError = Object.values(out).some((v) => v && v.error);
+  const totals = { accounts: 0, checked: 0, failed: 0 };
+  for (const b of Object.values(brief)) {
+    if (b.error) continue;
+    totals.accounts += b.accounts || 0;
+    totals.checked += b.checked || 0;
+    totals.failed += b.failed || 0;
+  }
+  const elapsed = Date.now() - startedAt;
+  logEvent(env, hasError ? 'warn' : 'info', 'run.summary', {
     scope: keys ? keys.join(',') : 'all',
-    ms: Date.now() - startedAt,
+    ms: elapsed,
     platforms: brief,
   });
+  recordMetric(
+    env,
+    'run',
+    [keys ? keys.join(',') : 'all', hasError ? 'error' : 'ok'],
+    [elapsed, totals.accounts, totals.checked, totals.failed]
+  );
   // 通知放在最后：失败只记一笔，不能影响签到结果
   try {
     // 同一账号当天只推一次失败：08:40 补跑又失败时不再重复推送
@@ -6071,6 +6123,7 @@ async function runAll(env, origin, force, keys = null) {
       count: result.notifyError.length,
       error: result.notifyError.join('；'),
     });
+    recordMetric(env, 'notify', ['failed'], [result.notifyError.length]);
   }
   return result;
 }
@@ -7009,6 +7062,7 @@ async function readStatMonth(env, platform, month) {
   } catch (e) {
     // 统计是旁路，读坏了不能把整页拖垮；但留一条告警，便于发现 KV 数据损坏
     logEvent(env, 'warn', 'stats.read_failed', { platform, month, error: String((e && e.message) || e) });
+    recordMetric(env, 'stats_error', [platform, 'read'], [1]);
     return {};
   }
 }
@@ -7020,6 +7074,7 @@ async function readStatDay(env, platform, day) {
     return raw ? JSON.parse(raw) || {} : {};
   } catch (e) {
     logEvent(env, 'warn', 'stats.read_failed', { platform, day, error: String((e && e.message) || e) });
+    recordMetric(env, 'stats_error', [platform, 'read'], [1]);
     return {};
   }
 }
@@ -11233,6 +11288,9 @@ export default {
             currentKey: !!String(env.MASTER_KEY || '').trim(),
             oldKeys: oldMasterKeys(env).length,
           },
+          metrics: {
+            enabled: !!(env.METRICS && typeof env.METRICS.writeDataPoint === 'function'),
+          },
           warnings: weak.length
             ? ['以下密钥长度不足 12 个字符，建议换成更长的随机值：' + weak.join('、')]
             : [],
@@ -11514,15 +11572,18 @@ export default {
           // 只补 Qoder，它的活动 10:00 后才下发。
           const keys = String(event?.cron || '') === '20 2 * * *' ? ['qoder'] : null;
           const result = await runAll(env, origin, false, keys);
+          const elapsed = Date.now() - startedAt;
+          const notifyErrors = (result.notifyError && result.notifyError.length) || 0;
           logEvent(env, 'info', 'cron.done', {
             cron,
-            ms: Date.now() - startedAt,
+            ms: elapsed,
             trae: result.trae && result.trae.count,
             wb: result.wb && result.wb.count,
             qoder: result.qoder && result.qoder.count,
             doubao: result.doubao && result.doubao.count,
-            notifyErrors: (result.notifyError && result.notifyError.length) || 0,
+            notifyErrors,
           });
+          recordMetric(env, 'cron', [cron, 'ok'], [elapsed, notifyErrors]);
           if (env.KV) {
             await env.KV.put('system:cron:last', JSON.stringify({
               at: startedAt,
@@ -11539,6 +11600,7 @@ export default {
         } catch (e) {
           // 未预期的 rejection 不能只进 Cloudflare 日志：留一条 KV 状态，控制台可见
           logError(env, 'cron.error', e, { cron, ms: Date.now() - startedAt });
+          recordMetric(env, 'cron', [cron, 'error'], [Date.now() - startedAt]);
           if (env.KV) {
             await env.KV.put('system:cron:last', JSON.stringify({
               at: startedAt,
@@ -11571,6 +11633,7 @@ export const __test = {
   hashHex,
   sanitizeInspect,
   logEvent,
+  recordMetric,
   runBudgetMs,
   runBatchSize,
   runBatchTimeoutMs,

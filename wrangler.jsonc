@@ -23,6 +23,11 @@
       "simple": { "limit": 10, "period": 60 }
     }
   ],
+  // 可选：运行指标（Analytics Engine）。不绑定 METRICS 时指标自动 no-op。
+  // 取消下面注释并改成自己的 dataset 名称后部署，即可在 AE 里用 SQL 查询。
+  // "analytics_engine_datasets": [
+  //   { "binding": "METRICS", "dataset": "signin_metrics" }
+  // ],
   "observability": {
     "enabled": true
   }

@@ -40,6 +40,7 @@
 | Variable        | `RUN_BUDGET_MS` | （可选）单次批量/Cron 的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮，避免整轮被墙钟限制截断 |
 | Variable        | `RUN_BATCH_SIZE` | （可选）每个分片自请求处理几个账号，默认 6；账号重试多、上游慢时可调小（如 4），避免单次调用子请求触顶 |
 | Variable        | `LOG_LEVEL` | （可选）结构化日志级别：`debug` / `info` / `warn` / `error` / `silent`，默认 `info`；`silent` 关闭 |
+| Analytics Engine 绑定 | `METRICS` | （可选）运行指标数据集；不绑定自动关闭，见「运行指标」 |
 | Rate Limiting 绑定 | `LOGIN_LIMITER` | （可选，推荐）登录边缘限流，按 IP 计数；`wrangler.jsonc` 已给出 10 次/60 秒示例，不配时自动退回 KV 限流 |
 
 > 当前仓库还提供 `wrangler.jsonc` / `.dev.vars.example`：本地开发执行 `cp .dev.vars.example .dev.vars`（Windows 用 `Copy-Item`），把 `wrangler.jsonc` 里的 KV `id` 换成自己的命名空间 ID，然后 `npm run dev`。生产密钥仍建议用 `wrangler secret put` 或控制台 Secret。
@@ -234,6 +235,26 @@ Workers 免费版每次调用只有 **10ms CPU 时间**（网络等待不计）�
 ```
 
 在 Cloudflare Worker 详情页的 **Logs** 里按 `event`、`platform`、`state` 搜索即可。日志文本会经过脱敏，不会包含令牌、Cookie、密码或环境变量密钥；`LOG_LEVEL=silent` 可完全关闭。
+
+### 运行指标（可选）
+
+绑定 Analytics Engine 后，签到、批量运行、Cron、自请求回退、通知失败会写数据点；**不绑定就自动 no-op**，不占 KV 写配额。`wrangler.jsonc` 里给出了注释示例：
+
+```jsonc
+"analytics_engine_datasets": [
+  { "binding": "METRICS", "dataset": "signin_metrics" }
+]
+```
+
+字段约定：`index = 事件名`；`blob1 = 事件名`，`blob2 = 平台/范围`，`blob3 = 状态`；`double1 = 耗时 ms`，后续 double 按事件不同（运行事件是账号数/成功数/失败数，Cron 是通知失败数）。绑定后 `/api/version` 的 `metrics.enabled` 为 `true`。示例查询：
+
+```sql
+SELECT blob2 AS platform, blob3 AS state, count() AS n, avg(double1) AS avg_ms
+FROM signin_metrics
+WHERE timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY platform, state
+ORDER BY n DESC
+```
 
 ---
 

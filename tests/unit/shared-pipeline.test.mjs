@@ -112,9 +112,14 @@ test('上游版本核对：/api/version 需要登录，环境变量覆盖能反�
   assert.equal(data.upstream.doubao.client, '2.33.5');
   assert.equal(JSON.stringify(data).includes(env.MASTER_KEY), false);
   assert.equal(JSON.stringify(data).includes(env.ADMIN_TOKEN), false);
+  assert.equal(data.metrics.enabled, false);
 
   env.QODER_CLIENT_VERSION_INTL = '0.9.9';
   const d2 = await (await call(env, '/api/version')).json();
   assert.equal(d2.upstream.qoder.intl, '0.9.9');
   assert.equal(d2.upstream.qoder.cn, '0.4.8');
+
+  env.METRICS = { writeDataPoint() {} };
+  const d3 = await (await call(env, '/api/version')).json();
+  assert.equal(d3.metrics.enabled, true);
 });
