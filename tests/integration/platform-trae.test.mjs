@@ -377,6 +377,32 @@ test('Trae 列表从统计键补连签，info 查询会写回余额', async (t) 
   assert.equal(after.accounts[0].credits, 300, 'info 查到的余额要写回记录，刷新列表仍是最新值');
 });
 
+test('只配 SESSION_SECRET 时，分片自请求也能正常验签', async (t) => {
+  const h = await createHarness({
+    outbound: traeMock(),
+    bindings: { INTERNAL_SECRET: '', SESSION_SECRET: 'only-session-secret' },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  for (let i = 0; i < 7; i++) {
+    await h.seedAccount('trae', {
+      id: 'trae-session-' + i,
+      label: 'Trae SESSION ' + i,
+      deviceId: '123456789012345',
+      accessToken: futureJwt({ sub: 's' + i }),
+      refreshToken: 'rt-' + i,
+      lastState: 'new',
+    });
+  }
+
+  const res = await h.fetch('/trae/api/run', { method: 'POST', headers: cookieHeader(cookie) });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.accounts, 7);
+  assert.equal(data.checked + data.already, 7, '七个账号都应由分片自请求执行完成');
+  assert.equal(data.skipped, 0);
+});
+
 test('未配置 INTERNAL_SECRET 时仍能用 ADMIN_TOKEN 签发自请求令牌', async (t) => {
   const h = await createHarness({ outbound: traeMock(), bindings: { INTERNAL_SECRET: '' } });
   t.after(() => h.dispose());

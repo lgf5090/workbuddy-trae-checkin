@@ -4528,36 +4528,38 @@ async function handleAdd(request, env) {
     );
   });
   if (same) {
-    same.cookie = cookie;
-    same.deviceId = String(pairs.device_id || pairs.deviceId || same.deviceId || '');
-    same.webId = String(pairs.web_id || pairs.webId || same.webId || '');
-    same.fingerprint = String(pairs.fp || pairs.s_v_web_id || same.fingerprint || '');
-    same.noClaimDate = '';
-    same.noClaimState = '';
-    same.noClaimMsg = '';
+    // 先在一份副本上验证新 Cookie：校验失败（token_dead）不能覆盖掉原本有效的登录态，
+    // 否则一次误粘贴就会让账号直接变成失效，旧 Cookie 还找不回来。
+    const candidate = {
+      ...same,
+      cookie,
+      deviceId: String(pairs.device_id || pairs.deviceId || same.deviceId || ''),
+      webId: String(pairs.web_id || pairs.webId || same.webId || ''),
+      fingerprint: String(pairs.fp || pairs.s_v_web_id || same.fingerprint || ''),
+      noClaimDate: '',
+      noClaimState: '',
+      noClaimMsg: '',
+      lastRun: Date.now(),
+    };
     try {
-      const p = await probeAccount(same);
-      same.lastState = p.state;
-      same.lastMsg = p.msg;
-      same.lastRun = Date.now();
-      if (p.state === 'already') same.lastOkDate = bjDay();
+      const p = await probeAccount(candidate);
+      candidate.lastState = p.state;
+      candidate.lastMsg = p.msg;
+      if (p.state === 'already') candidate.lastOkDate = bjDay();
       if (p.task) {
-        same.lastCredit = p.task.points;
-        same.lastStreak = p.task.streak;
+        candidate.lastCredit = p.task.points;
+        candidate.lastStreak = p.task.streak;
       }
     } catch (e) {
       if (e.state === 'token_dead') {
-        same.lastState = 'token_dead';
-        same.lastMsg = friendlyError(e);
-        await putAccount(env, same);
-        return json({ error: e.message, code: 'COOKIE_DEAD' }, 422);
+        // 不写回：保留旧 Cookie 与旧状态，只把错误告诉用户
+        return json({ error: '新的 Cookie 已失效，已保留原登录态：' + friendlyError(e), code: 'COOKIE_DEAD' }, 422);
       }
-      same.lastState = e.state || 'error';
-      same.lastMsg = e.message;
-      same.lastRun = Date.now();
+      candidate.lastState = e.state || 'error';
+      candidate.lastMsg = friendlyError(e);
     }
-    await putAccount(env, same);
-    return json({ ok: true, account: publicAccount(same, Date.now(), bjDay()) });
+    await putAccount(env, candidate);
+    return json({ ok: true, account: publicAccount(candidate, Date.now(), bjDay()) });
   }
 
   const acct = {
@@ -4616,36 +4618,38 @@ async function handleCookie(request, env) {
   let deadMsg = '';
   const locked = await kit.withAccountLock(env, id, async (acct) => {
     if (!acct) return null;
-    acct.cookie = cookie;
-    acct.deviceId = String(pairs.device_id || acct.deviceId || '');
-    acct.webId = String(pairs.web_id || acct.webId || '');
-    acct.fingerprint = String(pairs.fp || pairs.s_v_web_id || acct.fingerprint || '');
-    acct.noClaimDate = '';
-    acct.noClaimState = '';
-    acct.noClaimMsg = '';
-    acct.lastRun = Date.now();
+    // 与重复添加一致：先在副本上探测新 Cookie，失效时不覆盖旧登录态
+    const candidate = {
+      ...acct,
+      cookie,
+      deviceId: String(pairs.device_id || acct.deviceId || ''),
+      webId: String(pairs.web_id || acct.webId || ''),
+      fingerprint: String(pairs.fp || pairs.s_v_web_id || acct.fingerprint || ''),
+      noClaimDate: '',
+      noClaimState: '',
+      noClaimMsg: '',
+      lastRun: Date.now(),
+    };
     try {
-      const p = await probeAccount(acct);
-      acct.lastState = p.state;
-      acct.lastMsg = p.msg;
-      if (p.state === 'already') acct.lastOkDate = bjDay();
+      const p = await probeAccount(candidate);
+      candidate.lastState = p.state;
+      candidate.lastMsg = p.msg;
+      if (p.state === 'already') candidate.lastOkDate = bjDay();
       if (p.task) {
-        acct.lastCredit = p.task.points;
-        acct.lastStreak = p.task.streak;
+        candidate.lastCredit = p.task.points;
+        candidate.lastStreak = p.task.streak;
       }
     } catch (e) {
       if (e.state === 'token_dead') {
-        acct.lastState = 'token_dead';
-        acct.lastMsg = friendlyError(e);
-        await putAccount(env, acct);
-        deadMsg = e.message;
+        // 不写回：保留旧 Cookie 与旧状态
+        deadMsg = '新的 Cookie 已失效，已保留原登录态：' + friendlyError(e);
         return acct;
       }
-      acct.lastState = e.state || 'error';
-      acct.lastMsg = friendlyError(e);
+      candidate.lastState = e.state || 'error';
+      candidate.lastMsg = friendlyError(e);
     }
-    await putAccount(env, acct);
-    return acct;
+    await putAccount(env, candidate);
+    return candidate;
   });
   if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
   if (!locked.value) return json({ error: '账号不存在' }, 404);
@@ -4837,6 +4841,10 @@ function traeEnv(env) {
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
     INTERNAL_SECRET: env.INTERNAL_SECRET,
+    // 与外壳保持同一套签名/预算配置：父调用用 SESSION_SECRET 签的内部令牌，
+    // 模块也要能用它验签，否则只配 SESSION_SECRET 的部署分片自请求全部 401。
+    SESSION_SECRET: env.SESSION_SECRET,
+    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
   };
 }
 
@@ -4847,6 +4855,8 @@ function wbEnv(env) {
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
     INTERNAL_SECRET: env.INTERNAL_SECRET,
+    SESSION_SECRET: env.SESSION_SECRET,
+    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
   };
 }
 
@@ -4857,6 +4867,8 @@ function qoderEnv(env) {
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
     INTERNAL_SECRET: env.INTERNAL_SECRET,
+    SESSION_SECRET: env.SESSION_SECRET,
+    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     // 设备身份（可选）：让请求来自一台真实客户端。国际版必需，国内版不校验。
     // 由本机 Qoder 客户端 / qodercli 的 runtime-info 组件生成，Worker 造不出来。
     // 两个地区用各自客户端生成的身份；带 _INTL / _CN 的优先，未配置时回落到通用名。
@@ -4890,6 +4902,8 @@ function doubaoEnv(env) {
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
     INTERNAL_SECRET: env.INTERNAL_SECRET,
+    SESSION_SECRET: env.SESSION_SECRET,
+    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
   };
 }
 
@@ -9075,7 +9089,7 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
     testBtn.disabled = true;
     document.getElementById('nvMsg').textContent = '发送中…';
     nvSave()
-      .then(function(){ return api('/api/notify/test?channel=' + encodeURIComponent(prefix), { method:'POST', body:'{}' }); })
+      .then(function(){ return api('/api/notify/test', { method:'POST', body:'{}' }); })
       .then(function(d){
         document.getElementById('nvMsg').textContent = d.errors && d.errors.length
           ? '部分失败：' + d.errors.join('；')
@@ -9834,22 +9848,29 @@ export default {
         if (rl.blocked) return json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429);
         const body = method === 'POST' ? await readBody(request) : {};
         const pwd = String(body.password || '');
-        // 只对真正提交密码的 POST 计边缘限流，避免页面刷新/会话探测消耗配额
-        if (method === 'POST' && pwd) {
+        // Header 里的 X-Admin-Token / Authorization 也是密码候选：
+        // 之前只对 POST body 计限流，GET + Header 可以无限猜 ADMIN_TOKEN。
+        const headerPwd = String(
+          request.headers.get('X-Admin-Token') ||
+          (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
+          ''
+        ).trim();
+        const triedPassword = !!(pwd || headerPwd);
+        // 只对真正提交密码的请求计边缘限流，避免页面刷新（纯 Cookie 探测）消耗配额
+        if (triedPassword) {
           const edge = await edgeLoginLimit(env, ip);
           if (edge.blocked) return json({ error: '登录尝试过多，请稍后重试' }, 429);
         }
-        const headerPwd = authToken(request);
         const isPassword =
           (pwd && env.ADMIN_TOKEN && safeEqual(pwd, env.ADMIN_TOKEN)) ||
           (headerPwd && env.ADMIN_TOKEN && safeEqual(headerPwd, env.ADMIN_TOKEN));
         if (!isPassword) {
           const a = await checkAdmin(request, env);
           if (!a.ok) {
-            // 只有“POST 且确实提交了密码”的失败才进入密码错误桶；
-            // 未鉴权 GET 或空密码不应能被跨站图片用来锁死管理员。
-            if (method === 'POST' && pwd) await recordLoginFailure(env, ip);
-            return json({ error: pwd ? '登录密码不正确' : '请输入登录密码' }, 401);
+            // 只有确实提交了密码（body 或 Header）的失败才进入密码错误桶；
+            // 未鉴权 GET / 空密码 / 纯 Cookie 探测不应能被跨站请求用来锁死管理员。
+            if (triedPassword) await recordLoginFailure(env, ip);
+            return json({ error: triedPassword ? '登录密码不正确' : '请输入登录密码' }, 401);
           }
           await clearLoginRate(env, ip);
           rememberSelfOrigin(env, ctx, url.origin);

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHarness, cookieHeader, jsonResponse } from './helpers.mjs';
+import { createHarness, cookieHeader, jsonResponse, MASTER_KEY, INFO } from './helpers.mjs';
+import { __test } from '../../worker.js';
 
 function doubaoMock({ checked = false, group = 'pc_incentive_task_mvp_v3' } = {}) {
   let claimed = checked;
@@ -34,6 +35,11 @@ function doubaoMock({ checked = false, group = 'pc_incentive_task_mvp_v3' } = {}
     }
     return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
   };
+}
+
+async function readDoubaoAccount(h, id) {
+  const raw = await h.kv.get('doubao:acct:' + id);
+  return raw ? __test._openRecord(MASTER_KEY, INFO.doubao, raw, 'acct:' + id) : null;
 }
 
 async function seedDoubao(h, { autoClaim = true } = {}) {
@@ -151,6 +157,111 @@ test('豆包 inactive 状态要落盘到列表', async (t) => {
 
   const list = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.accounts[0].lastState, 'inactive');
+});
+
+test('豆包更新 Cookie 校验失败时保留旧登录态', async (t) => {
+  const base = doubaoMock();
+  const h = await createHarness({
+    outbound: async (request) => {
+      const cookie = request.headers.get('cookie') || '';
+      if (cookie.includes('sessionid=dead-token')) {
+        return jsonResponse({ code: 710012001, message: 'not logged in' }, 401);
+      }
+      return base(request);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('doubao', {
+    id: 'doubao-cookie',
+    label: '豆包待更新',
+    kind: 'doubao',
+    cookie: 'sessionid=dead-token; device_id=old-device',
+    deviceId: 'old-device',
+    autoClaim: true,
+    lastState: 'checked',
+    lastMsg: '旧状态：签到成功',
+    noClaimDate: '',
+  });
+
+  const res = await h.fetch('/doubao/api/cookie', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'doubao-cookie', cookie: 'sessionid=dead-token; device_id=new-device' }),
+  });
+  assert.equal(res.status, 422);
+  const data = await res.json();
+  assert.equal(data.code, 'COOKIE_DEAD');
+
+  const saved = await readDoubaoAccount(h, 'doubao-cookie');
+  assert.equal(saved.cookie, 'sessionid=dead-token; device_id=old-device', '失效的新 Cookie 不能覆盖旧值');
+  assert.equal(saved.deviceId, 'old-device');
+  assert.equal(saved.lastState, 'checked', '旧状态也不能被改成 token_dead');
+  assert.equal(saved.lastMsg, '旧状态：签到成功');
+});
+
+test('豆包重复添加时新 Cookie 失效不会覆盖原记录', async (t) => {
+  const base = doubaoMock();
+  const h = await createHarness({
+    outbound: async (request) => {
+      const cookie = request.headers.get('cookie') || '';
+      // 同一个 sessionid 在服务端已被吊销
+      if (cookie.includes('sessionid=revoked')) {
+        return jsonResponse({ code: 710012001, message: 'not logged in' }, 401);
+      }
+      return base(request);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('doubao', {
+    id: 'doubao-dup',
+    label: '豆包重复添加',
+    kind: 'doubao',
+    cookie: 'sessionid=revoked; device_id=old-device',
+    deviceId: 'old-device',
+    autoClaim: true,
+    lastState: 'checked',
+    noClaimDate: '',
+  });
+
+  const res = await h.fetch('/doubao/api/add', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ cookie: 'sessionid=revoked; device_id=new-device', kind: 'doubao' }),
+  });
+  assert.equal(res.status, 422);
+
+  const saved = await readDoubaoAccount(h, 'doubao-dup');
+  assert.equal(saved.cookie, 'sessionid=revoked; device_id=old-device', '重复添加失败不能覆盖旧 Cookie');
+  assert.equal(saved.deviceId, 'old-device');
+  assert.equal(saved.lastState, 'checked');
+});
+
+test('豆包更新 Cookie 校验通过时正常写入新值', async (t) => {
+  const h = await createHarness({ outbound: doubaoMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('doubao', {
+    id: 'doubao-refresh',
+    label: '豆包更新成功',
+    kind: 'doubao',
+    cookie: 'sessionid=good-old; device_id=old-device',
+    deviceId: 'old-device',
+    autoClaim: true,
+    lastState: 'error',
+    noClaimDate: '',
+  });
+
+  const res = await h.fetch('/doubao/api/cookie', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'doubao-refresh', cookie: 'sessionid=good-old; device_id=new-device' }),
+  });
+  assert.equal(res.status, 200);
+  const saved = await readDoubaoAccount(h, 'doubao-refresh');
+  assert.equal(saved.cookie, 'sessionid=good-old; device_id=new-device');
+  assert.equal(saved.deviceId, 'new-device');
 });
 
 test('豆包 burnGuard 保留当天真实原因，不折叠成需客户端', async (t) => {

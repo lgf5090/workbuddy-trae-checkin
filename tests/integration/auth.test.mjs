@@ -76,6 +76,68 @@ test('/api/ping 密码错误会限流，但 GET 失败不应污染登录桶', as
   assert.equal(blocked.status, 429);
 });
 
+test('/api/ping 对 GET + Header 密码尝试同样限流，纯 Cookie 探测不计', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const ip = '203.0.113.12';
+
+  // 有效的会话 Cookie 反复探测不应消耗密码错误桶
+  const { cookie } = await h.login();
+  for (let i = 0; i < 5; i++) {
+    const r = await h.fetch('/api/ping', { headers: { Cookie: cookie, 'CF-Connecting-IP': ip } });
+    assert.equal(r.status, 200);
+  }
+
+  // GET + X-Admin-Token 猜密码：连续 5 次错误后即使密码正确也被锁
+  for (let i = 0; i < 5; i++) {
+    const r = await h.fetch('/api/ping', {
+      headers: { 'X-Admin-Token': 'wrong-' + i, 'CF-Connecting-IP': ip },
+    });
+    assert.equal(r.status, 401);
+  }
+  const blocked = await h.fetch('/api/ping', {
+    headers: { 'X-Admin-Token': ADMIN_TOKEN, 'CF-Connecting-IP': ip },
+  });
+  assert.equal(blocked.status, 429);
+});
+
+test('/api/ping 的 Authorization Bearer 密码尝试也会计数', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const ip = '203.0.113.13';
+
+  const wrong = await h.fetch('/api/ping', {
+    headers: { Authorization: 'Bearer wrong-password', 'CF-Connecting-IP': ip },
+  });
+  assert.equal(wrong.status, 401);
+
+  const raw = await h.kv.get('ratelimit:login:' + ip);
+  assert.ok(raw, '错误的 Bearer 密码应写入限流桶');
+  assert.equal(JSON.parse(raw).count, 1);
+
+  const ok = await h.fetch('/api/ping', {
+    headers: { Authorization: 'Bearer ' + ADMIN_TOKEN, 'CF-Connecting-IP': ip },
+  });
+  assert.equal(ok.status, 200);
+});
+
+test('配置边缘限流后 GET + Header 猜密码也会被 429 拦截', async (t) => {
+  const h = await createHarness({
+    ratelimits: {
+      LOGIN_LIMITER: { namespace_id: '1002', simple: { limit: 2, period: 60 } },
+    },
+  });
+  t.after(() => h.dispose());
+  const ip = '203.0.113.14';
+  const get = (token) => h.fetch('/api/ping', {
+    headers: { 'X-Admin-Token': token, 'CF-Connecting-IP': ip },
+  });
+
+  assert.equal((await get('wrong-1')).status, 401);
+  assert.equal((await get('wrong-2')).status, 401);
+  assert.equal((await get('wrong-3')).status, 429);
+});
+
 test('/api/logout 必须鉴权，登出后旧会话失效', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());
