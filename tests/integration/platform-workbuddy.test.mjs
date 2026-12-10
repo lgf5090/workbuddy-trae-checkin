@@ -271,6 +271,94 @@ test('WorkBuddy 国内版/国际版即使 uid 与 refreshToken 相同也不互�
   assert.deepEqual(list.accounts.map((a) => a.region).sort(), ['cn', 'intl']);
 });
 
+test('WorkBuddy 冷却期内不再调用上游，直接返回 rate', async (t) => {
+  let calls = 0;
+  const h = await createHarness({
+    outbound: async () => {
+      calls++;
+      return jsonResponse({ error: 'cooling should not call upstream' }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const until = Date.now() + 10 * 60e3;
+  await h.seedAccount('wb', {
+    id: 'wb-cool',
+    label: 'WB 冷却',
+    region: 'cn',
+    accessToken: futureJwt({ sub: 'wbcool' }),
+    refreshToken: 'rt',
+    lastState: 'rate',
+    cooldownUntil: until,
+  });
+
+  const res = await h.fetch('/wb/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'wb-cool' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'rate');
+  assert.match(data.msg, /冷却/);
+  assert.equal(calls, 0, '冷却期内不应打上游');
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.ok(list.accounts[0].cooldownUntil > Date.now(), '冷却时间要保留给 UI');
+});
+
+test('WorkBuddy 不透明 accessToken 遇 401 会刷新一次并重试成功', async (t) => {
+  let refreshCalls = 0;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      const auth = request.headers.get('authorization') || '';
+      if (u.pathname === '/v2/plugin/auth/token/refresh') {
+        refreshCalls++;
+        return jsonResponse({
+          code: 0,
+          data: { accessToken: 'opaque-new', refreshToken: 'rt-new', expiresIn: 3600 },
+        });
+      }
+      if (u.pathname === '/v2/billing/meter/checkin-activity-status') {
+        if (auth !== 'Bearer opaque-new') return jsonResponse({ code: 710012001, msg: 'not logged in' }, 401);
+        return jsonResponse({ code: 0, data: { checked_in_today: false, streak_days: 1, total_credits: 10 } });
+      }
+      if (u.pathname === '/v2/billing/meter/daily-checkin') {
+        if (auth !== 'Bearer opaque-new') return jsonResponse({ code: 710012001, msg: 'not logged in' }, 401);
+        return jsonResponse({ code: 0, data: { credit: 10 } });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('wb', {
+    id: 'wb-opaque',
+    label: 'WB 不透明令牌',
+    region: 'cn',
+    accessToken: 'opaque-old',
+    refreshToken: 'rt-old',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/wb/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'wb-opaque' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, 10);
+  assert.equal(refreshCalls, 1, '401 后应刷新一次');
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, true);
+  const saved = await h.kv.get('wb:acct:wb-opaque');
+  assert.ok(saved, '新令牌要落盘');
+});
+
 test('WorkBuddy 签到后状态回查失败时保留原有连签/本期值', async (t) => {
   let statusCalls = 0;
   const h = await createHarness({

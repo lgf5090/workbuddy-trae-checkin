@@ -206,6 +206,87 @@ test('Qoder 未知 claimStatus 的营销行不会被领取', async (t) => {
   assert.notEqual(data.state, 'checked');
 });
 
+test('Qoder 活动列表 429 记为 rate 而不是 error', async (t) => {
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/sash/api/v1/me/campaigns') {
+        return jsonResponse({ error: 'too many requests' }, 429);
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'rate', '429 不能被当成普通失败');
+  assert.match(data.msg, /429/);
+
+  const list = await (await h.fetch('/qoder/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.ok(list.accounts[0].cooldownUntil > Date.now(), '应写入冷却时间');
+  assert.equal(list.accounts[0].failStreak, 0, '限流不计入连续失败');
+  assert.equal(list.accounts[0].signedToday, false);
+});
+
+test('Qoder 领取 429 也记为 rate 并进入冷却', async (t) => {
+  const h = await createHarness({
+    outbound: qoderMock({ claimBody: { code: 429, msg: 'too many requests' }, claimStatus: 429 }),
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'rate');
+  assert.match(data.msg, /429/);
+  assert.equal(data.points, 0);
+});
+
+test('Qoder 营销卡已领但权益卡过期时不能标记今日已领', async (t) => {
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/sash/api/v1/me/campaigns') {
+        return jsonResponse({
+          campaigns: [
+            { campaignId: 'm1', actionType: 'VIEW_DETAILS', claimStatus: 'CLAIMED' },
+            { campaignId: 'b1', actionType: 'CLAIM_BENEFIT', claimStatus: 'EXPIRED', benefit: { amount: 100 } },
+          ],
+        });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'wait', '不能把营销卡已领当成权益已领');
+  assert.ok(data.points == null);
+
+  const list = await (await h.fetch('/qoder/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].signedToday, false);
+});
+
 test('Qoder inspect 回显上游结构时会裁掉令牌与 Cookie 字段', async (t) => {
   const h = await createHarness({
     outbound: qoderMock({ rowExtra: { accessToken: 'secret-token-value', cookie: 'sessionid=leak' } }),

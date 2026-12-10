@@ -61,17 +61,19 @@ test('/api/stats 会合并抢锁失败时留下的按天 delta', async (t) => {
     [today]: { a1: ['checked', 10, 120, 'A'] },
   }));
   await h.kv.put('trae:acct:a1', 'x');
-  // 模拟 recordStats 抢不到整月锁时写的 delta：状态更新为失败，但积分保留最大值
+  await h.kv.put('trae:acct:a2', 'x');
+  // 模拟 recordStats 抢不到整月锁时写的 delta：
+  // a1 后续补跑失败，不能把当天的成功状态降级；a2 是 delta 里新增的成功记录
   await h.kv.put(`trae:statd:${today}:x1`, JSON.stringify({
     at: Date.now(),
     day: today,
-    rows: [['a1', 'error', 0, null, 'A']],
+    rows: [['a1', 'error', 0, null, 'A'], ['a2', 'checked', 5, null, 'B']],
   }));
 
   const { cookie } = await h.login();
   const data = await (await h.fetch('/api/stats?days=1', { headers: cookieHeader(cookie) })).json();
   const trae = data.platforms.find((p) => p.key === 'trae');
-  assert.equal(trae.points, 10);
-  assert.equal(trae.ok, 0);
-  assert.equal(trae.fail, 1);
+  assert.equal(trae.points, 15);
+  assert.equal(trae.ok, 2);
+  assert.equal(trae.fail, 0, '成功日不能被后续失败降级');
 });

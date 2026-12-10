@@ -49,3 +49,34 @@ test('sanitizeInspect 去掉敏感字段并限制字符串/数组/层级', () =>
   assert.equal(out.list.length, 21); // 20 条 + 一条截断提示
   assert.match(out.list[20], /还有 10 条/);
 });
+
+test('sanitizeInspect 也裁掉 session/csrf/openid/email/uid/phone', () => {
+  const out = __test.sanitizeInspect({
+    sessionId: 's1',
+    session_id: 's2',
+    csrf: 'c1',
+    csrfToken: 'c2',
+    openid: 'o1',
+    open_id: 'o2',
+    email: 'a@b.c',
+    uid: 'u1',
+    phone: '13800000000',
+    keep: 'ok',
+  });
+  for (const k of ['sessionId', 'session_id', 'csrf', 'csrfToken', 'openid', 'open_id', 'email', 'uid', 'phone']) {
+    assert.equal(k in out, false, k + ' 应被裁掉');
+  }
+  assert.equal(out.keep, 'ok');
+});
+
+test('redactNotifyError 不泄露 Telegram Token 与密钥', () => {
+  const env = { ADMIN_TOKEN: 'admin-secret-123', CRON_SECRET: 'cron-secret-123' };
+  const text = 'Telegram 请求失败 https://api.telegram.org/bot123456:AAH-secret_token/sendMessage?token=abc '
+    + 'admin-secret-123 cron-secret-123';
+  const out = __test.redactNotifyError(env, text);
+  assert.equal(out.includes('123456:AAH-secret_token'), false);
+  assert.equal(out.includes('admin-secret-123'), false);
+  assert.equal(out.includes('cron-secret-123'), false);
+  assert.match(out, /bot<redacted>/);
+  assert.match(out, /token=<redacted>/);
+});

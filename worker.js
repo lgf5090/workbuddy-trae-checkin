@@ -31,6 +31,8 @@
  *   Secret     INTERNAL_SECRET （可选）模块间自请求的独立口令；配置后网络上不再传 ADMIN_TOKEN
  *   Secret     SESSION_SECRET  （可选）会话令牌签名密钥；不配时用 ADMIN_TOKEN，换密码即失效
  *   Variable   WORKER_URL      （可选，推荐）部署后的完整地址，cron 自请求用它，避免从 KV 学 origin
+ *   Variable   RUN_BUDGET_MS   （可选）单次批量/Cron 时间预算，默认 240000
+ *   Variable   RUN_BATCH_SIZE  （可选）每个分片自请求处理的账号数，默认 6
  *   Variable   QQ_DAILY_LIMIT  （可选）QQ 主动消息每日上限，默认 3
  *   Variable   TG_* / QQ_* / BARK_* / CF_EMAIL_*   通知渠道默认值（也可以只在页面里配）
  *   Variable   QODER_MACHINE_* Qoder 设备身份（国际版需要，见 qoderEnv）
@@ -40,8 +42,8 @@
  * 路由：
  *   /                     控制台（Trae / WorkBuddy / Qoder / 豆包 / 统计 五个标签页）
  *   /app.css /app.js      控制台静态资源（长缓存，内容哈希版本）
- *   /cron                 定时入口，四个平台依次签到（X-Cron-Secret 或 ?key=）
- *   /api/ping             密码校验；成功返回 12 小时会话令牌（按 IP 限流）
+ *   /cron                 定时入口，四个平台依次签到（只接受 POST + X-Cron-Secret）
+ *   /api/ping             密码校验；成功签发 12 小时 HttpOnly 会话 Cookie（按 IP 限流）
  *   /api/run-all          四个平台一起签
  *   /api/stats?days=30    积分统计（只读 KV，不触发平台请求）
  *   /trae/api/*           Trae 的管理接口（含 run-one 单账号签到）
@@ -146,8 +148,7 @@ function effectiveVersions(env) {
     doubao: {
       client: UPSTREAM_VERSIONS.doubao.client,
       runtime: UPSTREAM_VERSIONS.doubao.runtime,
-      // 旧记录可能带 clientVersion，仍会用于请求；当前没有 UI/API 修改入口。
-      perAccountOverride: false,
+      // 账号记录里的旧 clientVersion 已不再使用，请求统一用上面的全局值。
     },
   };
 }
@@ -192,18 +193,41 @@ function runBudgetMs(env) {
  * 一次自请求最多处理几个账号。
  * 每个账号签到会打 2~5 个上游请求，6 个账号仍在免费版 50 子请求以内；
  * 父调用只为每个分片花 1 个子请求，账号多时不会把父调用的配额打满。
+ * 账号重试多、上游慢时可用 RUN_BATCH_SIZE 调小（例如 4），避免单分片触顶。
  */
 const RUN_BATCH_SIZE = 6;
+function runBatchSize(env) {
+  const n = Number(env && env.RUN_BATCH_SIZE);
+  if (!Number.isFinite(n) || n < 1) return RUN_BATCH_SIZE;
+  return Math.min(Math.floor(n), 20);
+}
+
+/** 分片自请求的等待上限：至少要覆盖分片内账号串行执行的最坏耗时 */
+function runBatchTimeoutMs(env) {
+  return Math.max(90000, Math.min(runBudgetMs(env), 240000));
+}
 
 /** 带超时的 fetch：自请求这一跳也要有上限，否则一个账号卡住会拖死整批 */
-async function fetchWithTimeout(url, init = {}, timeoutMs = 30000) {
+async function fetchWithTimeout(url, init = {}, timeoutMs = 30000, fetchImpl = fetch) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: ctrl.signal });
+    return await fetchImpl(url, { ...init, signal: ctrl.signal });
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * 自请求优先走绑定到自身的 Service Binding（env.SELF）：
+ * 不依赖 WORKER_URL / KV 学到的 origin，也不会被同 zone 路由或 1042 影响。
+ * 没绑定时回落到普通 fetch。
+ */
+function selfFetchImpl(env) {
+  if (env && env.SELF && typeof env.SELF.fetch === 'function') {
+    return (url, init) => env.SELF.fetch(url, init);
+  }
+  return fetch;
 }
 
 /** KV 账号锁：best-effort（KV 最终一致，不能当强一致锁），用来降低并发轮换令牌的概率 */
@@ -263,7 +287,7 @@ function hashHex(str) {
  *   - 字符串截断、数组限量、层级限深，避免一次诊断把整包原始数据吐出来。
  * 保留结构足够定位字段问题，又不至于把敏感内容或超大响应带到页面。
  */
-const INSPECT_SENSITIVE = /authorization|cookie|token|secret|password|credential|privatekey/i;
+const INSPECT_SENSITIVE = /authorization|cookie|token|secret|password|credential|privatekey|session|csrf|open_?id|email|uid|phone/i;
 function sanitizeInspect(value, depth = 0) {
   if (value == null || typeof value === 'number' || typeof value === 'boolean') return value;
   if (typeof value === 'string') return value.length > 300 ? value.slice(0, 298) + '…' : value;
@@ -352,6 +376,39 @@ const OK_STATES = new Set(['checked', 'already']);
 const STAT_OK_STATES = new Set(['checked', 'already', 'skipped']);
 
 /**
+ * 同一天多轮运行时的状态优先级：签到成功不能被后续的失败/限流盖掉，
+ * 否则「已签日」会因为补跑时的一次网络错误降级成失败日。
+ */
+const STAT_STATE_RANK = {
+  checked: 5, already: 4, skipped: 4,
+  available: 3, wait: 3, pending: 3, confirming: 3, blocked: 3,
+  rate: 2, cooldown: 2,
+  error: 1, token_dead: 1, inactive: 0,
+};
+function mergeStatState(prev, next) {
+  const a = String(prev || '');
+  const b = String(next || '');
+  if (!a) return b;
+  if (!b) return a;
+  const ra = STAT_STATE_RANK[a] ?? 0;
+  const rb = STAT_STATE_RANK[b] ?? 0;
+  return rb >= ra ? b : a;
+}
+
+/**
+ * 合并失败计数与本次状态补丁。
+ * 调用方可能持有旧快照，补丁必须在「重读最新记录」之后应用，否则异常分支的
+ * lastState/lastMsg/lastRun 会被最新记录覆盖掉。
+ */
+function mergeFailStreak(target, state, patch) {
+  if (patch && typeof patch === 'object') Object.assign(target, patch);
+  const was = Number(target.failStreak) || 0;
+  const next = FAIL_STATES.has(state) ? was + 1 : OK_STATES.has(state) ? 0 : was;
+  target.failStreak = next;
+  return { was, next };
+}
+
+/**
  * 造一个平台的公共管道。spec 里只有真正的差异项：
  *   name       平台标识（日志用）
  *   kv         (env) => 带前缀的 KV 视图
@@ -398,7 +455,7 @@ function makePlatformKit(spec) {
    * 账号级锁：所有“读整条记录 → 修改 → 写回”的入口都应在锁内重读，
    * 避免后写者用旧快照覆盖刚轮换的 refreshToken。
    */
-  async function withAccountLock(env, id, fn, ttlMs = 120000) {
+  async function withAccountLock(env, id, fn, ttlMs = 300000) {
     return withKvLock(kv(env), 'acct:' + id, async () => {
       const fresh = await getAccount(env, id).catch(() => null);
       return fn(fresh);
@@ -409,7 +466,18 @@ function makePlatformKit(spec) {
   async function runSigninLocked(env, acct, opts = {}) {
     const locked = await withAccountLock(env, acct.id, async (fresh) => {
       if (!fresh) return { id: acct.id, label: acct.label, state: 'error', msg: '账号不存在或已删除' };
-      return signin(env, fresh, opts);
+      const r = await signin(env, fresh, opts);
+      // 失败计数也在锁内合并：锁外「读最新→写回」会与并发签到互相覆盖。
+      // signin 已经把最新记录写回 KV，这里只补 failStreak，且只在变化时写。
+      if (r && r.state && r.state !== 'busy') {
+        const latest = await getAccount(env, acct.id).catch(() => null);
+        if (latest) {
+          const { was, next } = mergeFailStreak(latest, r.state);
+          r.failStreak = next;
+          if (next !== was) await putAccount(env, latest);
+        }
+      }
+      return r;
     });
     if (locked.busy) {
       return { id: acct.id, label: acct.label, state: 'busy', msg: '另一个任务正在处理该账号' };
@@ -540,7 +608,9 @@ function makePlatformKit(spec) {
     const apply = async () => {
       let box = {};
       const raw = await kv(env).get(key);
-      if (raw) box = JSON.parse(raw) || {};
+      if (raw) {
+        try { box = JSON.parse(raw) || {}; } catch { box = {}; }
+      }
       const bucket = box[day] || (box[day] = {});
       for (const r of rows) {
         const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
@@ -554,12 +624,13 @@ function makePlatformKit(spec) {
         // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
         // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
         bucket[r.id] = [
-          String(r.state || ''),
+          mergeStatState(prev ? prev[0] : '', r.state),
           Math.max(prevPt, pt),
           balNow == null ? prevBal : balNow,
           label || (prev ? prev[3] || '' : ''),
         ];
       }
+      box.__at = Date.now();
       await kv(env).put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
     };
     try {
@@ -593,7 +664,7 @@ function makePlatformKit(spec) {
   }
 
   /** 连续失败计数：失败 +1，成功清零，限流/待确认等中间状态不变；用来提醒"反复失败需要人工处理" */
-  async function trackFailStreak(env, acct, state, forcePersist = false) {
+  async function trackFailStreak(env, acct, state, forcePersist = false, patch = null) {
     // 调用方可能持有递归重试前的旧快照。这里重读最新记录，只合并 failStreak 字段，
     // 避免把内层刚写入的新 refreshToken / lastOkDate 用旧对象覆盖。
     let latest;
@@ -608,37 +679,10 @@ function makePlatformKit(spec) {
       return;
     }
     const target = latest || acct;
-    const was = Number(target.failStreak) || 0;
-    const next = FAIL_STATES.has(state) ? was + 1 : OK_STATES.has(state) ? 0 : was;
-    target.failStreak = next;
+    // 异常分支的 lastState/lastMsg/lastRun 也要跟着落盘，否则重读最新记录时会被丢掉
+    const { was, next } = mergeFailStreak(target, state, patch);
     acct.failStreak = next;
     if (forcePersist || next !== was) await putAccount(env, target);
-  }
-
-  /**
-   * 单账号自请求：Cloudflare 的子请求数按单次调用算，账号一多就会触顶。
-   * 每个账号发一次真正的 HTTP 自请求回本 Worker 的 /api/run-one，
-   * 就各自拿到独立的子请求配额；本次调用里每个账号只占 1 个子请求。
-   */
-  async function selfRunOne(origin, env, id, force) {
-    const path = selfPrefix + '/api/run-one';
-    const token = await signSelfToken(env, 'POST', path);
-    if (!token) throw new Error('未配置 INTERNAL_SECRET，改用本地执行');
-    // 自请求这一跳也要有上限，否则一个账号卡住会把整批拖到超时
-    const res = await fetchWithTimeout(
-      origin + path,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
-        body: JSON.stringify({ id, force, stats: false }),
-      },
-      60000
-    );
-    let data = null;
-    try { data = await res.json(); } catch { console.error('selfRunOne JSON parse error'); }
-    if (!data) throw new Error('自请求失败 HTTP ' + res.status);
-    if (data.error) throw new Error(data.error);
-    return data;
   }
 
   /**
@@ -656,7 +700,8 @@ function makePlatformKit(spec) {
         headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
         body: JSON.stringify({ ids, force, stats: false }),
       },
-      90000
+      runBatchTimeoutMs(env),
+      selfFetchImpl(env)
     );
     let data = null;
     try { data = await res.json(); } catch { console.error('selfRunBatch JSON parse error'); }
@@ -679,8 +724,6 @@ function makePlatformKit(spec) {
         }
         label = acct.label || id;
         const r = await runSigninLocked(env, acct, { force });
-        await trackFailStreak(env, acct, r.state);
-        r.failStreak = acct.failStreak || 0;
         results.push(r);
       } catch (e) {
         results.push({ id, label, state: 'error', msg: friendlyError(e) });
@@ -692,15 +735,17 @@ function makePlatformKit(spec) {
   /** 内部批量签到：只接受父调用的分片请求，统计由父调用统一记录 */
   async function handleRunBatch(request, env) {
     const body = await readBody(request);
-    const ids = (Array.isArray(body.ids) ? body.ids : [])
+    const all = (Array.isArray(body.ids) ? body.ids : [])
       .map((x) => String(x ?? '').trim())
-      .filter(Boolean)
-      .slice(0, RUN_BATCH_SIZE);
+      .filter(Boolean);
+    const limit = runBatchSize(env);
+    const ids = all.slice(0, limit);
+    const ignoredIds = all.slice(limit);
     if (!ids.length) return json({ error: '缺少 ids' }, 400);
     const force = body.force === true || body.force === 1 || body.force === '1';
     const results = await runIdsLocally(env, ids, force);
     if (body.stats !== false) await recordStats(env, results);
-    return json({ results });
+    return json({ results, ...(ignoredIds.length ? { ignoredIds } : {}) });
   }
 
   /** 批量签到：按分片自请求（独立配额），自请求不通时只本地兜底一个分片 */
@@ -709,7 +754,8 @@ function makePlatformKit(spec) {
     const origin = new URL(request.url).origin;
     const deadline = Date.now() + runBudgetMs(env);
     const chunks = [];
-    for (let i = 0; i < list.length; i += RUN_BATCH_SIZE) chunks.push(list.slice(i, i + RUN_BATCH_SIZE));
+    const batch = runBatchSize(env);
+    for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
     let fallbackUsed = false;
 
     const grouped = await runPool(chunks, 2, async (chunk) => {
@@ -783,15 +829,18 @@ function makePlatformKit(spec) {
     let r;
     try {
       r = await runSigninLocked(env, acct, { force });
-      await trackFailStreak(env, acct, r.state);
     } catch (e) {
       acct.lastState = 'error';
       acct.lastMsg = friendlyError(e) || String(e);
       acct.lastRun = Date.now();
-      await trackFailStreak(env, acct, 'error', true);
+      await trackFailStreak(env, acct, 'error', true, {
+        lastState: acct.lastState,
+        lastMsg: acct.lastMsg,
+        lastRun: acct.lastRun,
+      });
       r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
     }
-    r.failStreak = acct.failStreak || 0;
+    if (r.failStreak == null) r.failStreak = Number(acct.failStreak) || 0;
     if (withStats) await recordStats(env, [r]);
     return json(r);
   }
@@ -880,63 +929,8 @@ function makePlatformKit(spec) {
   }
 
   /** 原生 Cron Trigger 没有 request、拿不到自己的域名，域名由外壳缓存在 env.SELF_ORIGIN */
-  async function scheduledRun(env) {
-    const list = await listAccounts(env);
-    const results = [];
-    const origin = env.SELF_ORIGIN || '';
-    const deadline = Date.now() + runBudgetMs(env);
-    const chunks = [];
-    for (let i = 0; i < list.length; i += RUN_BATCH_SIZE) chunks.push(list.slice(i, i + RUN_BATCH_SIZE));
-    let fallbackUsed = false;
-
-    for (const chunk of chunks) {
-      const busy = (msg) => chunk.map((meta) => ({
-        id: meta.id,
-        label: (meta.metadata && meta.metadata.label) || meta.id,
-        state: 'busy',
-        msg,
-      }));
-      if (Date.now() >= deadline) {
-        results.push(...busy('本次运行时间预算已到，留到下一轮'));
-        continue;
-      }
-      const ids = chunk.map((meta) => meta.id);
-      if (origin) {
-        try {
-          const got = await selfRunBatch(origin, env, ids, false);
-          const byId = new Map(got.map((r) => [String(r && r.id), r]));
-          results.push(...chunk.map((meta) => byId.get(meta.id) || {
-            id: meta.id,
-            label: (meta.metadata && meta.metadata.label) || meta.id,
-            state: 'error',
-            msg: '自请求没有返回这个账号的结果',
-          }));
-          continue;
-        } catch (e) {
-          if (fallbackUsed) {
-            results.push(...busy('自请求不可用，本次未执行：' + friendlyError(e)));
-            continue;
-          }
-          fallbackUsed = true;
-        }
-      }
-      // 没有域名或自请求失败：只本地跑一个分片，避免父调用子请求配额被打满
-      if (!origin) {
-        if (fallbackUsed) {
-          results.push(...busy('没有可用的自请求地址，本次未执行'));
-          continue;
-        }
-        fallbackUsed = true;
-      }
-      results.push(...await runIdsLocally(env, ids, false));
-    }
-    await recordStats(env, results);
-    return results;
-  }
-
   return {
     acctKey,
-    ACCT_PREFIX,
     sealRecord,
     openRecord,
     listAccounts,
@@ -948,7 +942,6 @@ function makePlatformKit(spec) {
     withAccountLock,
     runSigninLocked,
     reloadIfRotated,
-    selfRunOne,
     selfRunBatch,
     handleRun,
     handleRunOne,
@@ -956,25 +949,19 @@ function makePlatformKit(spec) {
     handleList,
     handleRemove,
     handleRename,
-    scheduledRun,
   };
 }
 
 /**
- * 模块入口：统一处理路径归一、/cron 口令、/api/* 管理员鉴权与异常兜底，
+ * 模块入口：统一处理路径归一、/api/* 管理员鉴权与异常兜底，
  * 各平台只交一张「方法 + 路径 → 处理函数」的路由表。
  */
-function makeModuleFetch({ cron, routes }) {
+function makeModuleFetch({ routes }) {
   return async function fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
     const method = request.method.toUpperCase();
     try {
-      if (path === '/cron') {
-        const c = requireCron(request, env);
-        if (!c.ok) return c.res;
-        return cron(request, env);
-      }
       if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
       const a = requireAdmin(request, env);
       if (!a.ok) return a.res;
@@ -2077,9 +2064,10 @@ function traeUidFromJwt(tok) {
 }
 
 /** 把扫码换到的令牌落成账号（设备密钥随账号一起加密保存，供续期签名） */
-async function saveScannedAccount(env, { label, refreshToken, device, clientId, platform }) {
+async function saveScannedAccount(env, { label, refreshToken, accessToken, device, clientId, platform }) {
   const rt = String(refreshToken || '').trim();
   if (!rt) throw new Error('登录响应里没有 refreshToken');
+  const at = String(accessToken || '').trim();
 
   // 同一个账号重复扫码时不要再建一条：按 refreshToken 里的稳定用户 id（老记录没有该字段
   // 就跳过）或完全相同的 refreshToken 判定为同一个账号，只把令牌和设备字段刷新一遍。
@@ -2091,6 +2079,7 @@ async function saveScannedAccount(env, { label, refreshToken, device, clientId, 
     const sameToken = String(old.refreshToken || '') === rt;
     if (!sameUid && !sameToken) continue;
     old.refreshToken = rt;
+    if (at) old.accessToken = at;
     old.uid = uid || old.uid || '';
     old.deviceId = String(device.deviceId || '');
     old.machineId = String(device.machineId || '');
@@ -2110,6 +2099,7 @@ async function saveScannedAccount(env, { label, refreshToken, device, clientId, 
     id: randomId(9),
     label: String(label || '').trim().slice(0, 40) || `Trae-${String(device.deviceId || '').slice(-4)}`,
     refreshToken: rt,
+    accessToken: at,
     uid,
     deviceId: String(device.deviceId || ''),
     machineId: String(device.machineId || ''),
@@ -2188,6 +2178,7 @@ async function completeLogin(env, sess, p) {
   const acct = await saveScannedAccount(env, {
     label,
     refreshToken,
+    accessToken: r.tokens.accessToken,
     device: sess,
     clientId: sess.clientId,
     platform: sess.platform,
@@ -2331,7 +2322,6 @@ async function handleLoginClaim(request, env) {
 
 const __mod = {
   fetch: makeModuleFetch({
-    cron: (request, env) => handleRun(request, env, false),
     routes: {
       'POST /api/login/start': handleLoginStart,
       'GET /api/login/poll': handleLoginPoll,
@@ -2347,12 +2337,9 @@ const __mod = {
   }),
 
   /** Cloudflare Cron Trigger 到点自动跑 */
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(kit.scheduledRun(env));
-  },
 };
 
-return { fetch: __mod.fetch, scheduled: __mod.scheduled };
+return { fetch: __mod.fetch };
 })();
 
 
@@ -2493,8 +2480,9 @@ async function refreshTokens(refreshToken, region = REGIONS.cn) {
       `刷新令牌失败 code=${json?.code} ${json?.msg ?? ''} (HTTP ${status})`
     );
     err.code = json?.code;
-    // 只有 401/403 才算令牌链路断了；5xx/网关抖动是临时故障，不能记成"需人工重抓"
-    err.fatal = status === 401 || status === 403;
+    // 只有 401/403 才算令牌链路断了；5xx/网关抖动是临时故障，不能记成"需人工重抓"。
+    // 业务码与 HTTP 状态都看一眼：有的网关会以 200 返回业务级鉴权失败。
+    err.fatal = status === 401 || status === 403 || json?.code === 401 || json?.code === 403;
     throw err;
   }
 
@@ -2634,11 +2622,11 @@ async function persistAccount(env, { refreshToken, label, accessToken, region = 
 const authHeader = (at) => ({ Authorization: `Bearer ${at}` });
 
 async function checkinStatus(at, region = REGIONS.cn) {
-  const { json } = await wbFetch(region, '/v2/billing/meter/checkin-activity-status', {
+  const { status, json } = await wbFetch(region, '/v2/billing/meter/checkin-activity-status', {
     headers: authHeader(at),
   });
   if (json?.code !== 0 || !json?.data) {
-    return { ok: false, code: json?.code, msg: json?.msg };
+    return { ok: false, status, code: json?.code, msg: json?.msg };
   }
   return { ok: true, data: json.data };
 }
@@ -2674,7 +2662,7 @@ async function doCheckin(at, region = REGIONS.cn) {
   if (json?.code === 10001) {
     return { state: 'already', credit: null };
   }
-  return { state: 'error', code: json?.code, msg: json?.msg };
+  return { state: 'error', status, code: json?.code, msg: json?.msg };
 }
 
 /* ------------------------------------------------------------------ */
@@ -2689,6 +2677,17 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   // 今天已成功过、且没要求强制，直接跳过（省一次请求，也避免无谓刷新）
   if (!force && acct.lastOkDate === today && acct.lastState !== 'error') {
     return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成' };
+  }
+
+  // 上轮被 429 冷却：冷却期内不再打上游，直接返回 rate，避免持续触发限流
+  if (!force && Number(acct.cooldownUntil || 0) > now) {
+    const left = Math.max(1, Math.ceil((Number(acct.cooldownUntil) - now) / 60000));
+    return {
+      id: acct.id,
+      label: acct.label,
+      state: 'rate',
+      msg: '限流冷却中，约 ' + left + ' 分钟后重试',
+    };
   }
 
   // 1) 拿一个可用的 accessToken：还没过期就直接用。
@@ -2761,6 +2760,25 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     acct.lastRun = now;
     await putAccount(env, acct);
     return { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
+  }
+
+  // accessToken 被上游拒绝（提前吊销、不透明令牌过期）时主动刷新一次再重试，
+  // 否则账号会每天重复失败，永远无法自愈。refreshToken 一次性，必须先落盘再用。
+  if (result.state === 'error' && (result.status === 401 || result.status === 403) && !retried) {
+    try {
+      const tokens = await refreshTokens(acct.refreshToken, region);
+      acct.accessToken = tokens.accessToken;
+      acct.refreshToken = tokens.refreshToken;
+      acct.tokenRefreshedAt = Date.now();
+      await putAccount(env, acct);
+      return signinOne(env, acct, { force, retried: true });
+    } catch (e) {
+      acct.lastState = e.fatal ? 'token_dead' : 'error';
+      acct.lastMsg = friendlyError(e);
+      acct.lastRun = now;
+      await putAccount(env, acct);
+      return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
+    }
   }
 
   let streak = null;
@@ -2961,7 +2979,6 @@ async function handleInfo(request, env) {
 
 const __mod = {
   fetch: makeModuleFetch({
-    cron: (request, env) => handleRun(request, env, false),
     routes: {
       'GET /api/list': handleList,
       'POST /api/login/start': handleLoginStart,
@@ -2976,13 +2993,10 @@ const __mod = {
   }),
 
   /** Cloudflare Cron Trigger 到点自动跑 */
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(kit.scheduledRun(env));
-  },
 };
 
 
-return { fetch: __mod.fetch, scheduled: __mod.scheduled };
+return { fetch: __mod.fetch };
 })();
 
 
@@ -3426,16 +3440,19 @@ async function persistAccount(env, { accessToken, refreshToken, userId, email, m
   const uid = String(userId || claims.sub || claims.uid || claims.userId || '').trim();
 
   // 同一个账号重新授权不该多出一条记录：userId + region 相同就只更新令牌。
-  if (uid) {
+  if (uid || refreshToken) {
     for (const meta of await listAccounts(env)) {
       const old = await getAccount(env, meta.id).catch(() => null);
       if (!old || regionOf(old.region).key !== reg.key) continue;
       const oldUid = String(old.userId || jwtClaims(old.accessToken).sub || jwtClaims(old.accessToken).uid || '').trim();
-      if (oldUid !== uid) continue;
+      // 令牌不是 JWT / 缺少 uid 时，用完全相同的 refreshToken 兜底，避免重复授权建重复账号
+      const sameUid = !!(uid && oldUid === uid);
+      const sameRt = !!(refreshToken && String(old.refreshToken || '') === String(refreshToken));
+      if (!sameUid && !sameRt) continue;
       old.accessToken = String(accessToken || '');
       if (refreshToken) old.refreshToken = String(refreshToken || '');
       if (machineId) old.machineId = String(machineId || '');
-      old.userId = uid;
+      if (uid) old.userId = uid;
       old.tokenRefreshedAt = Date.now();
       old.lastState = 'new';
       old.failStreak = 0;
@@ -3562,7 +3579,7 @@ function isClaimableRow(row) {
  * 领取优先级：先领明确的「权益下发」，再领「查看详情」类任务，最后才是其它类型。
  * 未知类型只有在 claimStatus 明确可领时才进入候选（见 isClaimableRow）。
  */
-const ACTION_PRIORITY = ['CLAIM_BENEFIT', 'DAILY_CHECKIN', 'SIGN_IN', 'VIEW_DETAILS'];
+const ACTION_PRIORITY = ['CLAIM_BENEFIT', 'DAILY_CHECKIN', 'SIGN_IN'];
 const actionRank = (t) => {
   const s = String(t || '').toLowerCase();
   const i = ACTION_PRIORITY.findIndex((x) => x.toLowerCase() === s);
@@ -3656,7 +3673,8 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   let failed = '';
   if (list.status === 429) {
     acct.cooldownUntil = now + COOLDOWN_MIN * 60000;
-    failed = 'error';
+    // 限流不是失败：不计 failStreak、不进失败率、通知不列失败
+    failed = 'rate';
     acct.lastMsg = '请求过于频繁（HTTP 429），' + COOLDOWN_MIN + ' 分钟后重试';
   } else if (list.status === 401 || list.status === 403) {
     failed = 'token_dead';
@@ -3675,7 +3693,11 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 
   const rows = campaignRows(list.json);
   // 不按 actionType 硬过滤：只认 CLAIM_BENEFIT 会把其它类型整排跳过，连「已领」都判不出来。
-  const claimed = rows.some((row) => row && isClaimedStatus(row.claimStatus));
+  const benefitRows = rows.filter((row) =>
+    /^(CLAIM_BENEFIT|DAILY_CHECKIN|SIGN_IN)$/i.test(String(row?.actionType || ''))
+  );
+  // 「今日已领」只认权益/签到行自身的 CLAIMED；营销卡已领不代表签到领到
+  const claimed = benefitRows.some((row) => row && isClaimedStatus(row.claimStatus));
   const target = rows
     .filter(isClaimableRow)
     .sort((a, b) => actionRank(a.actionType) - actionRank(b.actionType))[0] || null;
@@ -3690,24 +3712,17 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     const noId = missingId
       ? '；缺设备身份（QODER_MACHINE_TOKEN_INTL / QODER_MACHINE_TYPE_INTL，或在账号的「设备身份」里单独配置），国际版只发营销活动'
       : '';
-    // 绝不把营销卡的 CLAIMED 当成「今天已签」，否则会显示已签、实际一个 credits 都没拿到。
-    const hasBenefitRow = rows.some((row) => /^(CLAIM_BENEFIT|DAILY_CHECKIN|SIGN_IN)$/i.test(String(row?.actionType || '')));
-
     if (claimed) {
-      // 「营销卡已领」不等于「签到领到了」。列表里连 CLAIM_BENEFIT 都没有时不能写成已签，
-      // 否则顶栏显示「今日已签」，实际一分没到。
-      if (hasBenefitRow) {
-        acct.lastState = 'already';
-        acct.lastOkDate = today;
-        acct.lastMsg = '今日已领取（活动状态已是 CLAIMED）';
-      } else {
-        acct.lastState = 'wait';
-        acct.lastMsg = '今日没有签到活动，只有营销活动 · ' + digest + noId;
-      }
+      acct.lastState = 'already';
+      acct.lastOkDate = today;
+      acct.lastMsg = '今日已领取（权益活动状态已是 CLAIMED）';
+    } else if (benefitRows.length) {
+      acct.lastState = 'wait';
+      acct.lastMsg = '签到权益当前不可领取 · ' + digest + noId;
     } else {
       // 接口给了数据但没有可领项
       acct.lastState = 'wait';
-      acct.lastMsg = '没有可领取的活动 · ' + digest + noId;
+      acct.lastMsg = '今日没有签到活动，只有营销活动 · ' + digest + noId;
     }
     await putAccount(env, acct);
     return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
@@ -3781,7 +3796,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       acct.lastMsg = (amount != null ? '领取成功 +' + amount + ' credits' : '领取成功（上游未返回到账额度）') + typeTag;
     }
   } else if (claim.status === 429) {
-    acct.lastState = 'error';
+    acct.lastState = 'rate';
     acct.cooldownUntil = now + COOLDOWN_MIN * 60000;
     acct.lastMsg = '领取被限流（HTTP 429），稍后重试';
   } else if (claim.status === 401 || claim.status === 403) {
@@ -4047,7 +4062,6 @@ async function handleInspect(request, env) {
 
 const __mod = {
   fetch: makeModuleFetch({
-    cron: (request, env) => handleRun(request, env, false),
     routes: {
       'GET /api/list': handleList,
       'POST /api/login/start': handleLoginStart,
@@ -4064,12 +4078,9 @@ const __mod = {
   }),
 
   /** Cloudflare Cron Trigger 到点自动跑 */
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(kit.scheduledRun(env));
-  },
 };
 
-return { fetch: __mod.fetch, scheduled: __mod.scheduled };
+return { fetch: __mod.fetch };
 })();
 
 
@@ -4160,8 +4171,10 @@ function queryParams(acct) {
     pkg_type: 'release_version',
     runtime: 'web',
     runtime_version: RUNTIME_VERSION,
-    pc_version: acct.clientVersion || CLIENT_VERSION,
-    doubao_pc_version: acct.clientVersion || CLIENT_VERSION,
+    // 版本号统一取当前常量：账号记录里的旧 clientVersion 只是历史残留，
+    // 继续沿用会让升级后的 UPSTREAM_VERSIONS 对老账号永远不生效。
+    pc_version: CLIENT_VERSION,
+    doubao_pc_version: CLIENT_VERSION,
     'use-olympus-account': '1',
     language: 'zh',
     region: 'CN',
@@ -4394,7 +4407,8 @@ async function signinOne(env, acct, { force = false } = {}) {
     } else if (probe.state === 'already') {
       acct.lastState = 'already';
       acct.lastOkDate = today;
-      acct.lastCredit = probe.task.points;
+      // 活动详情里的奖励额度不一定是实际到账；已有当天到账值时不要覆盖
+      if (acct.lastCredit == null && probe.task.points != null) acct.lastCredit = probe.task.points;
       acct.lastStreak = probe.task.streak;
       acct.lastMsg = probe.msg;
       result = { ...base, state: 'already', msg: probe.msg };
@@ -4541,6 +4555,12 @@ async function handleAdd(request, env) {
       noClaimMsg: '',
       lastRun: Date.now(),
     };
+    // 重复提交同一登录态时，本次显式提供的备注/类型/自动领取也要生效，
+    // 否则用户改完设置再粘贴 Cookie 会以为保存了、实际还是旧值。
+    const labelIn = String(body.label || '').trim().slice(0, 40);
+    if (labelIn) candidate.label = labelIn;
+    if (body.kind === 'work' || body.kind === 'doubao') candidate.kind = body.kind;
+    if (body.autoClaim !== undefined) candidate.autoClaim = body.autoClaim === true;
     try {
       const p = await probeAccount(candidate);
       candidate.lastState = p.state;
@@ -4570,7 +4590,6 @@ async function handleAdd(request, env) {
     deviceId: String(pairs.device_id || pairs.deviceId || ''),
     webId: String(pairs.web_id || pairs.webId || ''),
     fingerprint: String(pairs.fp || pairs.s_v_web_id || ''),
-    clientVersion: CLIENT_VERSION,
     autoClaim: body.autoClaim === true,
     createdAt: Date.now(),
     lastState: 'new',
@@ -4746,7 +4765,6 @@ async function handleInspect(request, env) {
 
 const __mod = {
   fetch: makeModuleFetch({
-    cron: (request, env) => handleRun(request, env, false),
     routes: {
       'GET /api/list': handleList,
       'POST /api/add': handleAdd,
@@ -4761,12 +4779,9 @@ const __mod = {
     },
   }),
 
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(kit.scheduledRun(env));
-  },
 };
 
-return { fetch: __mod.fetch, scheduled: __mod.scheduled };
+return { fetch: __mod.fetch };
 })();
 
 
@@ -4785,14 +4800,15 @@ return { fetch: __mod.fetch, scheduled: __mod.scheduled };
 
 /* ---------------- 绑定适配 ---------------- */
 
-/** KV 操作偶尔会瞬时失败（Cloudflare 边缘节点抖动），给一次重试机会 */
+/** KV 操作偶尔会瞬时失败（Cloudflare 边缘节点抖动 / 单键写频率限制），给一次重试机会 */
 async function kvRetry(fn) {
   try {
     return await fn();
   } catch (e) {
     const msg = String(e.message || e);
-    if (msg.includes('Too many requests') || msg.includes('internal error')) {
-      await new Promise((r) => setTimeout(r, 200));
+    // 大小写不敏感，并覆盖 429/限流措辞；同一个键每秒只能写一次，等 1 秒再重试
+    if (/too many requests|rate.?limit|429|internal error/i.test(msg)) {
+      await new Promise((r) => setTimeout(r, 1000));
       return await fn();
     }
     throw e;
@@ -4845,6 +4861,8 @@ function traeEnv(env) {
     // 模块也要能用它验签，否则只配 SESSION_SECRET 的部署分片自请求全部 401。
     SESSION_SECRET: env.SESSION_SECRET,
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
+    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
+    SELF: env.SELF,
   };
 }
 
@@ -4857,6 +4875,8 @@ function wbEnv(env) {
     INTERNAL_SECRET: env.INTERNAL_SECRET,
     SESSION_SECRET: env.SESSION_SECRET,
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
+    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
+    SELF: env.SELF,
   };
 }
 
@@ -4869,6 +4889,8 @@ function qoderEnv(env) {
     INTERNAL_SECRET: env.INTERNAL_SECRET,
     SESSION_SECRET: env.SESSION_SECRET,
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
+    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
+    SELF: env.SELF,
     // 设备身份（可选）：让请求来自一台真实客户端。国际版必需，国内版不校验。
     // 由本机 Qoder 客户端 / qodercli 的 runtime-info 组件生成，Worker 造不出来。
     // 两个地区用各自客户端生成的身份；带 _INTL / _CN 的优先，未配置时回落到通用名。
@@ -4904,6 +4926,8 @@ function doubaoEnv(env) {
     INTERNAL_SECRET: env.INTERNAL_SECRET,
     SESSION_SECRET: env.SESSION_SECRET,
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
+    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
+    SELF: env.SELF,
   };
 }
 
@@ -5263,17 +5287,16 @@ function requireAdmin(request, env) {
 
 /** 管理员鉴权 + 按 IP 限流：guardAdmin 只接受会话；内部路径显式 allowInternal。 */
 async function guardAdmin(request, env, { allowInternal = false } = {}) {
+  // 先认有效会话/内部令牌：共享 NAT 下别人把 IP 锁了，不能连带已登录的管理员一起挡在门外。
+  const a = await checkAdmin(request, env, { allowInternal });
+  if (a.ok) return a;
   const ip = request.headers.get('CF-Connecting-IP') || '';
   const rl = await checkLoginRate(env, ip);
   if (rl.blocked) {
     return { ok: false, res: json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429) };
   }
-  const a = await checkAdmin(request, env, { allowInternal });
-  if (!a.ok) {
-    // 会话/内部密钥失败不计入密码错误桶，避免过期标签页或跨站请求锁死管理员。
-    return { ok: false, res: json({ error: '登录已失效，请重新登录' }, 401) };
-  }
-  return a;
+  // 会话/内部密钥失败不计入密码错误桶，避免过期标签页或跨站请求锁死管理员。
+  return { ok: false, res: json({ error: '登录已失效，请重新登录' }, 401) };
 }
 
 /** 子模块只认 request.url 上的 path，这里按前缀改写后转发 */
@@ -5308,13 +5331,19 @@ async function runAll(env, origin, force, keys = null) {
     ['doubao', Doubao, doubaoEnv(env)],
   ];
   const picked = keys ? all.filter(([k]) => keys.includes(k)) : all;
-  for (const [key, mod, e] of picked) {
-    try {
-      out[key] = await runPlatform(mod, e, origin, force);
-    } catch (err) {
-      out[key] = { error: err.message || String(err) };
+  const deadline = Date.now() + runBudgetMs(env);
+  // 四平台并行（并发 2）：串行时最坏总时长会超过 Cron 的 15 分钟墙钟。
+  const done = await runPool(picked, 2, async ([key, mod, e]) => {
+    if (Date.now() >= deadline) {
+      return [key, { error: '本次运行时间预算已到，留到下一轮' }];
     }
-  }
+    try {
+      return [key, await runPlatform(mod, e, origin, force)];
+    } catch (err) {
+      return [key, { error: err.message || String(err) }];
+    }
+  });
+  for (const [key, value] of done) out[key] = value;
   const result = {
     at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     ...out,
@@ -5322,11 +5351,16 @@ async function runAll(env, origin, force, keys = null) {
   // 通知放在最后：失败只记一笔，不能影响签到结果
   try {
     // 同一账号当天只推一次失败：08:40 补跑又失败时不再重复推送
-    const failuresFresh = await markFreshFailures(env, result);
+    let failuresFresh = true;
+    try {
+      failuresFresh = await markFreshFailures(env, result);
+    } catch {
+      // 去重失败不能让通知整条跳过，最多多推一次
+    }
     const n = await notifyRun(env, result, null, { failuresFresh });
     if (n && n.errors) result.notifyError = n.errors;
   } catch (err) {
-    result.notifyError = [String(err.message || err)];
+    result.notifyError = [redactNotifyError(env, String(err.message || err))];
   }
   return result;
 }
@@ -5562,7 +5596,7 @@ function envNotifyDefaults(env) {
   if (s('QQ_APP_ID') || s('QQ_OPENID')) {
     cfg.qq = { enabled: true, appId: s('QQ_APP_ID'), secret: s('QQ_APP_SECRET'),
       openid: s('QQ_OPENID'), sandbox: /^(1|true|yes)$/i.test(s('QQ_SANDBOX')),
-      onlyOnFailure: /^(1|true|yes)$/i.test(s('QQ_ONLY_ON_FAILURE')) };
+      onlyOnFailure: !/^(0|false|no)$/i.test(s('QQ_ONLY_ON_FAILURE') || '1') };
   }
   if (s('BARK_KEY')) {
     cfg.bark = {
@@ -5925,8 +5959,8 @@ async function sendCloudflareEmail(cfg, subject, text) {
   text = clipNotifyText(text, 10000);
   const html = '<pre style="font-family:ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;font-size:14px;line-height:1.6">'
     + String(text).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])) + '</pre>';
-  // fromName 是管理员手填的：去掉换行，避免被拼进邮件头造成注入
-  const fromName = String(cfg.fromName || '').replace(/[\r\n]+/g, ' ').trim();
+  // fromName 是管理员手填的：去掉换行与尖括号/引号，避免被拼进邮件头造成注入
+  const fromName = String(cfg.fromName || '').replace(/[\r\n<>"]/g, ' ').trim().slice(0, 64);
   const fromAddr = fromName ? `${fromName} <${cfg.from}>` : cfg.from;
   const r = await notifyFetch(
     `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfg.accountId)}/email/sending/send`,
@@ -6079,19 +6113,25 @@ async function notifyRun(env, result, only = null, { failuresFresh = true } = {}
   const text = summary.text;
   const jobs = [];
   const skippedOnSuccess = [];
+  // 通知失败重试一次：网络抖动/5xx 值得再试；4xx 是配置问题，重试只会重复失败
+  const retryOnce = (fn) => fn().catch((e) => {
+    const msg = String(e && e.message || e);
+    if (/HTTP 4\d\d/.test(msg) || /达到上限|正在发送|已跳过/.test(msg)) throw e;
+    return new Promise((r) => setTimeout(r, 800)).then(fn);
+  });
   // failuresFresh=false 表示这些失败今天已经推送过（例如 08:40 的补跑又失败），
   // 「只在失败时发」的渠道就不再重复推，避免同一天同一问题刷屏。
   const sendFail = summary.anyBad && failuresFresh;
   if (ch.telegram) {
     if (!ch.telegram.onlyOnFailure || sendFail) {
-      jobs.push(sendTelegram(ch.telegram, text).then(() => null, (e) => 'Telegram：' + (e.message || e)));
+      jobs.push(retryOnce(() => sendTelegram(ch.telegram, text)).then(() => null, (e) => 'Telegram：' + (e.message || e)));
     } else {
       skippedOnSuccess.push('telegram');
     }
   }
   if (ch.qq) {
     if (!ch.qq.onlyOnFailure || sendFail) {
-      jobs.push(sendQQ(env, ch.qq, text).then(() => null, (e) => 'QQ：' + (e.message || e)));
+      jobs.push(retryOnce(() => sendQQ(env, ch.qq, text)).then(() => null, (e) => 'QQ：' + (e.message || e)));
     } else {
       skippedOnSuccess.push('qq');
     }
@@ -6104,23 +6144,35 @@ async function notifyRun(env, result, only = null, { failuresFresh = true } = {}
   // Bark / 邮箱默认「只在有失败时才发」，省得每天刷屏；全部成功就安静跳过，不算错误
   if (ch.bark) {
     if (!ch.bark.onlyOnFailure || sendFail) {
-      jobs.push(sendBark(ch.bark, title, text).then(() => null, (e) => 'Bark：' + (e.message || e)));
+      jobs.push(retryOnce(() => sendBark(ch.bark, title, text)).then(() => null, (e) => 'Bark：' + (e.message || e)));
     } else {
       skippedOnSuccess.push('bark');
     }
   }
   if (ch.email) {
     if (!ch.email.onlyOnFailure || sendFail) {
-      jobs.push(sendCloudflareEmail(ch.email, title, text).then(() => null, (e) => '邮箱：' + (e.message || e)));
+      jobs.push(retryOnce(() => sendCloudflareEmail(ch.email, title, text)).then(() => null, (e) => '邮箱：' + (e.message || e)));
     } else {
       skippedOnSuccess.push('email');
     }
   }
 
-  const errors = (await Promise.all(jobs)).filter(Boolean);
+  const errors = (await Promise.all(jobs)).filter(Boolean).map((e) => redactNotifyError(env, e));
   const out = errors.length ? { errors } : { ok: true, channels: Object.keys(ch) };
   if (skippedOnSuccess.length) out.skippedOnSuccess = skippedOnSuccess;
   return out;
+}
+
+/** 通知错误脱敏：Telegram Bot Token 在 URL 里，网络错误可能把整条 URL 带出来 */
+function redactNotifyError(env, raw) {
+  let s = String(raw || '');
+  s = s.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<redacted>');
+  s = s.replace(/([?&](?:key|token|secret|api[_-]?token|client[_-]?secret)=)[^&\s]+/gi, '$1<redacted>');
+  for (const name of ['ADMIN_TOKEN', 'CRON_SECRET', 'INTERNAL_SECRET', 'MASTER_KEY', 'SESSION_SECRET']) {
+    const v = String((env && env[name]) || '');
+    if (v.length >= 6) s = s.split(v).join('<redacted>');
+  }
+  return s.slice(0, 500);
 }
 
 /**
@@ -6287,6 +6339,8 @@ async function buildStats(env, days) {
       const month = day.slice(0, 7);
       if (!boxes[p.key][month]) boxes[p.key][month] = {};
       const bucket = boxes[p.key][month][day] || (boxes[p.key][month][day] = {});
+      const mainAt = Number(boxes[p.key][month].__at) || 0;
+      const newer = (Number(delta.at) || 0) >= mainAt;
       for (const row of delta.rows) {
         if (!Array.isArray(row) || row.length < 2) continue;
         const [id, state, pts, bal, label] = row;
@@ -6295,11 +6349,15 @@ async function buildStats(env, days) {
         const prevPt = prev ? Number(prev[1]) || 0 : 0;
         const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
         const balNow = bal == null ? null : Number(bal);
+        // 比主记录更旧的 delta 不能覆盖状态/余额/备注，只补积分最大值
+        const nextState = newer
+          ? mergeStatState(prev ? prev[0] : '', state)
+          : (prev ? prev[0] : String(state || ''));
         bucket[id] = [
-          String(state || ''),
+          nextState,
           Math.max(prevPt, Number(pts) || 0),
-          Number.isFinite(balNow) ? balNow : prevBal,
-          String(label || (prev ? prev[3] || '' : '')),
+          newer && Number.isFinite(balNow) ? balNow : prevBal,
+          (newer ? String(label || '') : '') || (prev ? prev[3] || '' : ''),
         ];
       }
     }
@@ -6309,12 +6367,14 @@ async function buildStats(env, days) {
   const currentIds = {};
   await Promise.all(STAT_PLATFORMS.map(async (p) => {
     const prefix = p.key + ':acct:';
-    const ids = new Set();
+    const ids = new Map();
     try {
       let cursor;
       do {
         const r = await env.KV.list({ prefix, cursor });
-        for (const k of r.keys) ids.add(String(k.name).slice(prefix.length));
+        for (const k of r.keys) {
+          ids.set(String(k.name).slice(prefix.length), String((k.metadata && k.metadata.label) || ''));
+        }
         cursor = r.list_complete ? null : r.cursor;
       } while (cursor);
       currentIds[p.key] = ids;
@@ -6358,13 +6418,16 @@ async function buildStats(env, days) {
 
         // 已删除账号不参与排行（历史日汇总仍保留）
         if (currentIds[p.key] && !currentIds[p.key].has(id)) continue;
+        // 备注以当前账号记录为准：改名后历史统计里的旧备注不应继续显示
+        const currentLabel = currentIds[p.key] ? currentIds[p.key].get(id) : '';
 
         const k = p.key + '|' + id;
         const acc =
           accountMap.get(k) ||
-          { platform: p.key, id, label: label || id, points: 0, okDays: 0, failDays: 0, last: '', balance: null };
+          { platform: p.key, id, label: currentLabel || label || id, points: 0, okDays: 0, failDays: 0, last: '', balance: null };
         acc.points += pt;
-        if (label) acc.label = label;
+        if (currentLabel) acc.label = currentLabel;
+        else if (label) acc.label = label;
         if (good) acc.okDays++;
         if (bad) acc.failDays++;
         if (d > acc.last) acc.last = d;
@@ -6424,6 +6487,9 @@ async function buildStats(env, days) {
       today: today.total,
       week: sumOf(last7),
       month: sumOf(last30),
+      // month 是历史字段名，实际是「最近 30 天」；新代码/页面用 lastNDays 更准确
+      lastNDays: sumOf(last30),
+      windowDays: last30.length,
       all: grand,
       streak,
       successRate: okTotal + failTotal ? round2((okTotal / (okTotal + failTotal)) * 100) : null,
@@ -6735,6 +6801,10 @@ const PAGE_CSS = `
   code{font-family:var(--mono);font-size:11.5px;background:var(--idle-bg);color:var(--txt);padding:2px 6px;border-radius:6px}
   .empty{color:var(--dim);text-align:center;padding:26px 16px;font-size:13px}
   .err{color:var(--bad);font-size:13px;margin-top:10px;white-space:pre-wrap;max-height:180px;overflow:auto}
+  .broken-box{max-height:none}
+  .broken-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .broken-item{display:inline-flex;align-items:center;gap:6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px}
+  .broken-item button{font-size:12px;padding:1px 6px}
   .db-lab{display:block;font-family:var(--mono);font-size:10px;letter-spacing:.1em;text-transform:uppercase;
     color:var(--dim);margin:12px 0 6px}
   .db-inp{width:100%;font:inherit;font-size:13px;padding:9px 11px;border:1px solid var(--line-2);border-radius:10px;
@@ -6932,8 +7002,8 @@ const state = { tok:'', tab:'trae', data:{ trae:null, wb:null, qoder:null, douba
    这里先记住 10 分钟，列表回来时把「已签」补上，避免按钮又变回可点。 */
 const recentSign = new Map();
 
-function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
-  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
 }); }
 function fmt(n){ return n==null||n==='' ? '—' : esc(String(n)); }
 /* 连续失败≥3次时在状态下方补一行红字提醒，不管当前 state 是什么都显示，方便一眼看出"这个账号已经连续坏了" */
@@ -6946,9 +7016,6 @@ function failBadge(a){
 /* 状态由服务端按当天判定（signedToday / ranToday），前端不自行推测 */
 function bjToday(){
   return new Date(Date.now() + 8*3600e3).toISOString().slice(0,10);
-}
-function bjHour(){
-  return new Date(Date.now() + 8*3600e3).getUTCHours();
 }
 
 function tagTrae(a, now){
@@ -7032,15 +7099,17 @@ function msgDoubao(a){
 }
 function opsHtmlDoubao(a){
   const id = esc(a.id);
-  return '<button class="go" data-one="doubao|' + id + '|0">' + ICON_CHECK + (a.autoClaim ? '签到' : '查询') + '</button>'
+  const signed = !!a.signedToday;
+  return '<button class="go" data-one="doubao|' + id + '|0"'
+    + (signed ? ' disabled title="今日已完成，点「重签」可强制再查一次"' : '')
+    + '>' + ICON_CHECK + (a.autoClaim ? '签到' : '查询') + '</button>'
     + (a.autoClaim ? '<button class="re" data-one="doubao|' + id + '|1" title="忽略今日已签重新查询；今天已尝试领取则不会重复提交">' + ICON_REFRESH + '重签</button>' : '')
     + '<button data-cookie="' + id + '" title="更新 Cookie">' + ICON_COOKIE + 'Cookie</button>'
     + '<button data-mode="' + id + '" data-on="' + (a.autoClaim ? '1' : '0') + '" title="切换自动领取">'
       + ICON_TOGGLE + (a.autoClaim ? '自动：开' : '自动：关') + '</button>'
     + '<button data-bal="doubao|' + id + '" title="查询活动里带的最新余额（只读，不会领取）">' + ICON_BAL + '查余额</button>'
     + '<button data-info="doubao|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
-    + '<button data-del="doubao|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>'
-    + '<button data-more="doubao|' + id + '" title="更多操作（触屏/键盘可用）">⋯</button>';
+    + '<button data-more="doubao|' + id + '" title="更多操作（含删除，触屏/键盘可用）">⋯</button>';
 }
 
 function api(path, opts){
@@ -7051,7 +7120,15 @@ function api(path, opts){
     credentials: 'same-origin',
     headers: { 'Content-Type':'application/json' }
   }).then(function(res){
-    return res.json().catch(function(){ return { error:'响应无法解析' }; }).then(function(data){
+    return res.json().catch(function(){
+      // HTTP 200 但不是 JSON（网关错误页/空响应）不能当成成功对象继续渲染
+      if(res.status === 401){
+        const msg = '登录已失效，请重新登录';
+        logout(msg, false);
+        throw new Error(msg);
+      }
+      throw new Error('响应无法解析（HTTP ' + res.status + '）');
+    }).then(function(data){
       // 401 只在管理员密码失效时登出；业务错误（如 Cookie 失效）用 422 + code，不能把管理员踢下线
       if(res.status === 401 && data.code !== 'COOKIE_DEAD'){
         const msg = data.error || '登录已失效，请重新登录';
@@ -7129,6 +7206,10 @@ function logout(msg, notifyServer){
   state.tok = '';
   state.tab = 'trae';
   state.data = { trae:null, wb:null, qoder:null, doubao:null, stats:null };
+  // 换账号登录时不能沿用上一个账号的乐观签到状态/迁移标记
+  recentSign.clear();
+  traeBackfilled.clear();
+  for(const k in loadSeq) loadSeq[k] = 0;
   $('#pwd').value = '';
   $('#list-trae').innerHTML = '<div class="empty">加载中…</div>';
   $('#list-wb').innerHTML = '<div class="empty">加载中…</div>';
@@ -7154,7 +7235,6 @@ function lastRunOf(list){
 const ICON_CHECK = '<svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>';
 const ICON_REFRESH = '<svg viewBox="0 0 24 24"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>';
 const ICON_INFO = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>';
-const ICON_TRASH = '<svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
 const ICON_COOKIE = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0"/></svg>';
 const ICON_TOGGLE = '<svg viewBox="0 0 24 24"><rect x="1" y="5" width="22" height="14" rx="7"/><circle cx="16" cy="12" r="3"/></svg>';
 const ICON_SORT = '<svg class="sort-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path class="si-up" d="M7 10l5-5 5 5"/><path class="si-dn" d="M7 14l5 5 5-5"/></svg>';
@@ -7165,10 +7245,12 @@ function opsHtml(p, a){
   const id = esc(a.id);
   const signed = !!a.signedToday;
   const machine = p === 'qoder'
-    ? '<button data-machine="' + id + '"' + (a.machine && !a.machine.own ? ' class="shared"' : '')
+    ? '<button data-machine="' + id + '"' + (a.machine && a.machine.configured && !a.machine.own ? ' class="shared"' : '')
       + ' title="' + (a.machine && a.machine.own
         ? '这个账号有自己的设备身份，点这里查看或修改'
-        : '这个账号正在共用本地区的默认设备身份，国际版同一天只会有一个账号领到；点这里单独配一份') + '">'
+        : a.machine && a.machine.configured
+          ? '这个账号正在共用本地区的默认设备身份，国际版同一天只会有一个账号领到；点这里单独配一份'
+          : '这个账号还没有设备身份，点这里单独配一份（国际版必需）') + '">'
       + ICON_MACHINE + '设备身份</button>'
     : '';
   const balText = (p === 'wb' || p === 'qoder') ? '刷新' : '查余额';
@@ -7184,8 +7266,7 @@ function opsHtml(p, a){
     + machine
     + '<button data-bal="' + p + '|' + id + '" title="' + balTitle + '">' + ICON_BAL + balText + '</button>'
     + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
-    + '<button data-del="' + p + '|' + id + '" title="删除此账号">' + ICON_TRASH + '删除</button>'
-    + '<button data-more="' + p + '|' + id + '" title="更多操作（触屏/键盘可用）">⋯</button>';
+    + '<button data-more="' + p + '|' + id + '" title="更多操作（含删除，触屏/键盘可用）">⋯</button>';
 }
 
 /* 统计分母：永远不会签到的账号（如豆包工作号 inactive）不计入 */
@@ -7197,12 +7278,32 @@ function signedCount(list){
   return c.filter(function(a){ return a.signedToday; }).length + '/' + c.length;
 }
 
+/* 无法解密的账号记录：列表接口会返回 broken / brokenIds，之前完全不可见；
+   这里给一条提示和逐条删除入口，避免坏记录永远占着 KV 又无法处理。 */
+function brokenBanner(p, d){
+  const n = Number(d && d.broken) || 0;
+  if(!n) return '';
+  const ids = (d && Array.isArray(d.brokenIds)) ? d.brokenIds : [];
+  const more = n > ids.length ? '（仅列出前 ' + ids.length + ' 条）' : '';
+  const items = ids.map(function(id){
+    return '<span class="broken-item"><code>' + esc(id) + '</code>'
+      + '<button class="re" type="button" data-del="' + p + '|' + esc(id) + '" title="删除这条无法解密的记录">删除</button></span>';
+  }).join('');
+  return '<div class="err broken-box" role="status">有 ' + n
+    + ' 条账号记录无法解密（可能换过 MASTER_KEY 或记录损坏），未显示在列表中。' + more
+    + (items ? '<div class="broken-list">' + items + '</div>' : '') + '</div>';
+}
+
 function renderTrae(d){
   const box = $('#list-trae'), now = Date.now();
   state.data.trae = d;
   $('#lastRun-trae').textContent = lastRunOf(d.accounts);
   $('#cntTrae').textContent = signedCount(d.accounts);
-  if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
+  if(!d.accounts.length){
+    box.innerHTML = brokenBanner('trae', d) + '<div class="empty">还没有账号，右侧扫码添加</div>';
+    bindDel();
+    return;
+  }
   const cols = [
     { key:'label', label:'备注' },
     { key:'state', label:'状态' },
@@ -7211,7 +7312,8 @@ function renderTrae(d){
     { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
-  box.innerHTML = '<table><thead><tr>'
+  box.innerHTML = brokenBanner('trae', d)
+    + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
@@ -7247,7 +7349,11 @@ function renderWb(d){
   state.data.wb = d;
   $('#lastRun-wb').textContent = lastRunOf(d.accounts);
   $('#cntWb').textContent = signedCount(d.accounts);
-  if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
+  if(!d.accounts.length){
+    box.innerHTML = brokenBanner('wb', d) + '<div class="empty">还没有账号，右侧扫码添加</div>';
+    bindDel();
+    return;
+  }
   const cols = [
     { key:'label', label:'备注' },
     { key:'state', label:'状态' },
@@ -7257,7 +7363,8 @@ function renderWb(d){
     { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
-  box.innerHTML = '<table><thead><tr>'
+  box.innerHTML = brokenBanner('wb', d)
+    + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
@@ -7288,7 +7395,11 @@ function renderQoder(d){
   state.data.qoder = d;
   $('#lastRun-qoder').textContent = lastRunOf(d.accounts);
   $('#cntQoder').textContent = signedCount(d.accounts);
-  if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>'; return; }
+  if(!d.accounts.length){
+    box.innerHTML = brokenBanner('qoder', d) + '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>';
+    bindDel();
+    return;
+  }
   let warn = '';
   const noId = d.accounts.filter(function(a){ return a.region === 'intl' && a.machine && !a.machine.configured; });
   if(noId.length){
@@ -7305,7 +7416,7 @@ function renderQoder(d){
     { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
-  box.innerHTML = warn
+  box.innerHTML = brokenBanner('qoder', d) + warn
     + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
@@ -7491,7 +7602,10 @@ function bindSort(box, accounts, platform){
       return m ? Number(m[0].replace(/,/g, '')) : -Infinity;
     }
     if(key === 'lastRun'){
-      return txt === '—' ? '' : txt;
+      // 显示的是 MM-DD HH:mm，跨年按文本排序会错；用原始 ISO 时间戳比较
+      const a = accounts.find(function(x){ return x.id === tr.dataset.id; });
+      const t = a && a.lastRun ? Date.parse(a.lastRun) : NaN;
+      return Number.isFinite(t) ? t : -Infinity;
     }
     if(key === 'state'){
       const tag = td.querySelector('.tag');
@@ -7748,7 +7862,8 @@ function renderDoubao(d){
   $('#lastRun-doubao').textContent = lastRunOf(d.accounts);
   $('#cntDoubao').textContent = signedCount(d.accounts);
   if(!d.accounts.length){
-    box.innerHTML = '<div class="empty">还没有账号，右侧粘贴 Cookie 添加</div>';
+    box.innerHTML = brokenBanner('doubao', d) + '<div class="empty">还没有账号，右侧粘贴 Cookie 添加</div>';
+    bindDel();
     return;
   }
   const risky = d.accounts.filter(function(a){ return a.autoClaim; }).length;
@@ -7763,7 +7878,7 @@ function renderDoubao(d){
     { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
-  box.innerHTML = warn
+  box.innerHTML = brokenBanner('doubao', d) + warn
     + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
@@ -8257,19 +8372,42 @@ function backfillTraeRows(d){
   next(); next(); // 两路并发即可，别一次把上游打满
 }
 
+/* 每个平台独立的加载序号：慢请求回来时如果已有更新的请求，就丢弃旧响应，
+   避免「先发后到」把新列表覆盖成旧数据。 */
+const loadSeq = { trae:0, wb:0, qoder:0, doubao:0 };
 function load(p){
+  const seq = ++loadSeq[p];
   return api(API_URL.list[p])
     .then(function(d){
+      if(seq !== loadSeq[p]) return;
       mergeRecentSigns(p, d);
       renderPlatform(p, d);
       renderStat();
       if(p === 'trae') backfillTraeRows(d);
     })
-    .catch(function(e){ showErr(p, e); renderStat(); });
+    .catch(function(e){
+      if(seq !== loadSeq[p]) return;
+      showErr(p, e);
+      renderStat();
+    });
 }
 
 function loadAll(){
+  loadCronStatus();
   return Promise.all([load('trae'), load('wb'), load('qoder'), load('doubao'), loadStats(null, true)]);
+}
+
+/* Cron 最近一次运行状态：由服务端 scheduled 写入 KV，控制台只读展示 */
+function loadCronStatus(){
+  api('/api/version').then(function(d){
+    const el = document.getElementById('cronStatus');
+    if(!el) return;
+    const c = d && d.lastCron;
+    if(!c){ el.textContent = '定时任务状态：还没有 Cron 运行记录'; return; }
+    const t = new Date(Number(c.at || 0) + 8*3600e3).toISOString().replace('T',' ').slice(0,16);
+    el.textContent = '定时任务：' + (c.ok ? '最近一次成功' : '最近一次失败') + ' · ' + t
+      + (c.error ? ' · ' + c.error : '');
+  }).catch(function(){ /* 状态读取失败不影响列表 */ });
 }
 
 function runPlatform(p, force){
@@ -8482,7 +8620,12 @@ $('#statExport').onclick = function(){
     '合计', '成功', '失败',
     ...keys.map(function(k){ return names[k] + '失败'; }),
   ].join(',')];
-  const csvCell = function(v){ return '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"'; };
+  // 防止 CSV 公式注入：以 = + - @ 开头的单元格前加单引号
+  const csvCell = function(v){
+    let s = String(v == null ? '' : v);
+    if(/^[=+\-@]/.test(s)) s = "'" + s;
+    return '"' + s.replace(/"/g, '""') + '"';
+  };
   d.days.forEach(function(r){
     let total = 0, ok = 0, fail = 0;
     keys.forEach(function(k){
@@ -8814,9 +8957,18 @@ function statusText(configured, onlyOnFailure){
   return '已配置' + (onlyOnFailure === false ? ' · 每次都发' : ' · 仅失败时发');
 }
 
+let nvReady = false;
+function nvSetBusy(busy){
+  ['nvSave','nvTest'].forEach(function(id){
+    const b = document.getElementById(id);
+    if(b) b.disabled = busy;
+  });
+}
 function nvOpen(){
   $('#nvModal').hidden = false;
-  $('#nvMsg').textContent = '';
+  $('#nvMsg').textContent = '加载配置…';
+  nvReady = false;
+  nvSetBusy(true);
   api('/api/notify').then(function(c){
     const tg = c.telegram || {}, qq = c.qq || {}, bk = c.bark || {}, em = c.email || {};
     $('#tgOn').checked = tg.enabled !== false;
@@ -8854,8 +9006,11 @@ function nvOpen(){
     $('#emailStatus').textContent = statusText(em.apiTokenSet && em.from && em.to, em.onlyOnFailure);
 
     if(c.fromEnv){ $('#nvMsg').textContent = '当前读的是环境变量，保存后会改存到 KV。'; }
+    else { $('#nvMsg').textContent = ''; }
+    nvReady = true;
+    nvSetBusy(false);
   }).catch(function(e){
-    $('#nvMsg').textContent = String(e.message || e);
+    $('#nvMsg').textContent = '配置加载失败：' + String(e.message || e) + '（重新打开本窗口可重试）';
   });
 }
 
@@ -8896,6 +9051,7 @@ function nvPayload(){
 }
 
 function nvSave(){
+  if(!nvReady) return Promise.reject(new Error('通知配置还在加载，请稍后再试'));
   return api('/api/notify', { method:'POST', body: JSON.stringify(nvPayload()) });
 }
 
@@ -8929,7 +9085,7 @@ function bindDetailModal(prefix, onCheckboxId, statusElId, statusFn){
   };
   if(testBtn) testBtn.onclick = function(){
     msgEl.textContent = '保存并发测试…';
-    nvSave().then(function(){ return api('/api/notify/test', { method:'POST' }); })
+    nvSave().then(function(){ return api('/api/notify/test?channel=' + encodeURIComponent(prefix), { method:'POST' }); })
       .then(function(r){
         if(r.skipped){ msgEl.textContent = '已跳过：这是「只在失败时发」在生效，测试消息本身带了一个失败示例，理论上不会跳过——如果看到这行请检查配置。'; }
         else if(r.errors && r.errors.length){ msgEl.textContent = '发送失败：' + r.errors.join('；'); }
@@ -9205,7 +9361,12 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
   const menu = document.getElementById('ctxMenu');
   let ctxTarget = null;
 
-  function hideCtx(){ menu.classList.remove('show'); setTimeout(function(){ menu.hidden = true; }, 130); }
+  let ctxTimer = 0;
+  function hideCtx(){
+    menu.classList.remove('show');
+    clearTimeout(ctxTimer);
+    ctxTimer = setTimeout(function(){ menu.hidden = true; }, 130);
+  }
 
   function openMenu(tr, x, y){
     const opsBtn = tr.querySelector('[data-one]');
@@ -9214,10 +9375,12 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
     const renameBtn = tr.querySelector('[data-rename]');
     if(!opsBtn && !delBtn) return;
 
+    // 行内已不放删除按钮时，用 data-one 的平台/ID 拼出同样的删除目标
+    const oneParts = opsBtn ? opsBtn.dataset.one.split('|') : null;
     ctxTarget = {
       platform: null, id: null, label: null,
-      oneParts: opsBtn ? opsBtn.dataset.one.split('|') : null,
-      delParts: delBtn ? delBtn.dataset.del.split('|') : null,
+      oneParts: oneParts,
+      delParts: delBtn ? delBtn.dataset.del.split('|') : (oneParts ? [oneParts[0], oneParts[1]] : null),
       infoParts: infoBtn ? infoBtn.dataset.info.split('|') : null,
       renameEl: renameBtn || null,
     };
@@ -9227,6 +9390,7 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
     ctxTarget.label = labEl ? labEl.textContent : '';
 
     document.getElementById('ctxLabel').textContent = ctxTarget.label || '账号操作';
+    clearTimeout(ctxTimer);
     menu.hidden = false;
     const mw = menu.offsetWidth, mh = menu.offsetHeight;
     const ww = window.innerWidth, wh = window.innerHeight;
@@ -9269,7 +9433,9 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
   document.getElementById('ctxSign').onclick = function(){
     if(!ctxTarget || !ctxTarget.oneParts) return;
     const b = document.querySelector('[data-one="' + ctxTarget.oneParts.join('|') + '"]');
-    if(b) b.click();
+    if(!b) return;
+    if(b.disabled){ toast('今日已签，需要再提交请用「重签」'); return; }
+    b.click();
   };
   document.getElementById('ctxResign').onclick = function(){
     if(!ctxTarget || !ctxTarget.oneParts) return;
@@ -9307,8 +9473,14 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
   };
   document.getElementById('ctxDelete').onclick = function(){
     if(!ctxTarget || !ctxTarget.delParts) return;
-    const b = document.querySelector('[data-del="' + ctxTarget.delParts.join('|') + '"]');
-    if(b) b.click();
+    const p = ctxTarget.delParts[0], id = ctxTarget.delParts[1];
+    if(!p || !id) return;
+    hideCtx();
+    uiConfirm('删除这个账号？删除后不可恢复。', function(){
+      api(API_URL.remove[p], { method:'POST', body: JSON.stringify({ id:id }) })
+        .then(function(){ return load(p); })
+        .catch(function(e){ showErr(p, e); });
+    });
   };
 })();
 `,
@@ -9319,6 +9491,7 @@ const PAGE_HTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
 <title>签到控制台 · Trae + WorkBuddy + Qoder + 豆包</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=${BUILD}">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=${BUILD}">
@@ -9350,7 +9523,7 @@ const PAGE_HTML = `<!DOCTYPE html>
     </div>
   </div>
 
-  <div id="mainView" hidden>
+  <div id="mainView" role="main" hidden>
     <header class="topbar">
       <div class="brand">
         <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
@@ -9371,7 +9544,7 @@ const PAGE_HTML = `<!DOCTYPE html>
       </div>
     </header>
 
-    <nav class="tabs">
+    <nav class="tabs" role="tablist" aria-label="平台与统计">
       <button class="tab on" data-tab="trae"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span>Trae <b id="cntTrae">0</b></button>
       <button class="tab" data-tab="wb"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>WorkBuddy <b id="cntWb">0</b></button>
       <button class="tab" data-tab="qoder"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>Qoder <b id="cntQoder">0</b></button>
@@ -9528,7 +9701,8 @@ const PAGE_HTML = `<!DOCTYPE html>
           </div>
         </div>
         <div id="statBody"><div class="empty">加载中…</div></div>
-        <div class="hint">只统计本工具实际领到的积分：当天已签但没有新增到账记 0，余额取平台返回值，不是官网实时余额。数据存在你自己的 KV 里，不上传任何地方。</div>
+        <div class="hint" id="cronStatus">定时任务状态：—</div>
+        <div class="hint">只统计本工具实际领到的积分：当天已签但没有新增到账记 0，余额取平台返回值，不是官网实时余额。不同平台的单位不同（Trae 积分 / WorkBuddy 积分 / Qoder credits / 豆包额度），合计只用于趋势参考。数据存在你自己的 KV 里，不上传任何地方。</div>
       </div>
     </section>
   </div>
@@ -9843,6 +10017,11 @@ export default {
       // 未鉴权的 /oauth/callback 已移除，避免账号注入与 host SSRF。
 
       if (path === '/api/ping' && (method === 'GET' || method === 'POST')) {
+        // 登录接口在鉴权前只接受很小的 JSON；大包直接拒绝，避免先把内存读满再丢弃
+        const cl = Number(request.headers.get('content-length') || 0);
+        if (Number.isFinite(cl) && cl > 64 * 1024) {
+          return json({ error: '登录请求体过大' }, 413);
+        }
         const ip = request.headers.get('CF-Connecting-IP') || '';
         const rl = await checkLoginRate(env, ip);
         if (rl.blocked) return json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429);
@@ -9916,12 +10095,26 @@ export default {
       if (path === '/api/version' && method === 'GET') {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
+        const weak = ['ADMIN_TOKEN', 'CRON_SECRET', 'INTERNAL_SECRET', 'SESSION_SECRET']
+          .filter((k) => {
+            const v = String(env[k] || '');
+            return v && v.length < 12;
+          });
+        let lastCron = null;
+        try {
+          const raw = env.KV ? await env.KV.get('system:cron:last') : null;
+          if (raw) lastCron = JSON.parse(raw);
+        } catch { /* 状态读不到不影响版本接口 */ }
         return json({
           build: BUILD,
           upstream: effectiveVersions(env),
+          lastCron,
+          warnings: weak.length
+            ? ['以下密钥长度不足 12 个字符，建议换成更长的随机值：' + weak.join('、')]
+            : [],
           overrides: {
             qoder: ['QODER_CLIENT_VERSION', 'QODER_CLIENT_VERSION_CN', 'QODER_CLIENT_VERSION_INTL'],
-            doubao: ['账号记录里的 clientVersion（添加/更新账号时写入）'],
+            doubao: ['无：账号记录里的旧 clientVersion 已忽略，统一用 UPSTREAM_VERSIONS.doubao'],
             trae: ['无：客户端升级后需要改 UPSTREAM_VERSIONS.trae'],
           },
         });
@@ -10005,7 +10198,7 @@ export default {
             openid: limPick(qIn, 'openid', prev.qq, 256),
             // 前端旧版本不传 sandbox：undefined 时保留旧值，避免保存一次就把沙箱关掉
             sandbox: qIn.sandbox !== undefined ? !!qIn.sandbox : !!prev.qq?.sandbox,
-            onlyOnFailure: boolIn(qIn, 'onlyOnFailure', prev.qq, false),
+            onlyOnFailure: boolIn(qIn, 'onlyOnFailure', prev.qq, true),
           },
           bark: {
             enabled: enabledIn(bkIn, prev.bark),
@@ -10077,32 +10270,16 @@ export default {
         const a = await guardAdmin(request, env, { allowInternal });
         if (!a.ok) return a.res;
         let fwd = request;
-        // 单账号入口先解析 id 再加 KV 锁：必须放在 new Request(request) 之前，
-        // 某些运行时在包装后再 clone 会抛 unusable，导致锁被静默跳过。
-        let runOneId = '';
-        if (subPath === '/api/run-one' && method === 'POST') {
-          try { runOneId = String((await request.clone().json()).id || ''); } catch { /* 解析失败就走原逻辑 */ }
-        }
         if (a.via !== 'password') {
           // 会话令牌/内部密钥只在入口有效；转发给模块前换成 ADMIN_TOKEN
           const h = new Headers(request.headers);
           h.set('X-Admin-Token', String(env.ADMIN_TOKEN || ''));
           fwd = new Request(request, { headers: h });
         }
+        // 不再加外层账号锁：模块 run-one 已经在 runSigninLocked 里用账号锁串行化，
+        // 外层锁键名不同、互不感知，只会多出 3~4 次 KV 写。
+        const res = await mod.fetch(repath(fwd, subPath), envFn(env), ctx);
         const platform = prefix.replace(/^\/|\/$/g, '');
-        // 单账号入口加 KV 锁：并发点击/Cron 同时跑时，避免两个请求同时轮换 refreshToken
-        let res;
-        if (runOneId) {
-          const locked = await withKvLock(env.KV, platform + ':acct:' + runOneId, () =>
-            mod.fetch(repath(fwd, subPath), envFn(env), ctx)
-          );
-          if (locked.busy) {
-            return json({ id: runOneId, state: 'busy', msg: '另一个任务正在处理该账号，请稍后重试' });
-          }
-          res = locked.value;
-        } else {
-          res = await mod.fetch(repath(fwd, subPath), envFn(env), ctx);
-        }
         // 手动签到失败同样要推送；run-batch 是内部分片，由 run-all/cron 汇总，不重复发
         if (method === 'POST' && (subPath === '/api/run' || subPath === '/api/run-one')) {
           try {
@@ -10117,7 +10294,9 @@ export default {
 
       return json({ error: 'not found' }, 404);
     } catch (e) {
-      return json({ error: e.message || String(e) }, 500);
+      // 未鉴权请求也能到这里：不要把内部错误原文回显出去，日志里保留完整堆栈
+      console.error('[fetch]', e && (e.stack || e.message || e));
+      return json({ error: '服务器内部错误' }, 500);
     }
   },
 
@@ -10125,19 +10304,46 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       (async () => {
-        let origin = String(env.WORKER_URL || '').replace(/\/+$/, '');
-        if (!origin && env.KV) {
-          try {
-            origin = (await env.KV.get(SELF_ORIGIN_KEY)) || '';
-          } catch {
-            /* 读不到就让模块降级为直接执行 */
+        const startedAt = Date.now();
+        try {
+          let origin = String(env.WORKER_URL || '').replace(/\/+$/, '');
+          if (!origin && env.KV) {
+            try {
+              origin = (await env.KV.get(SELF_ORIGIN_KEY)) || '';
+            } catch {
+              /* 读不到就让模块降级为直接执行 */
+            }
+          }
+          // 北京 08:10（UTC 00:10）四个平台全跑；08:40（UTC 00:40）再补跑一轮，
+          // 失败/待确认的账号会自动重试，已签的照旧跳过；北京 10:20（UTC 02:20）
+          // 只补 Qoder，它的活动 10:00 后才下发。
+          const keys = String(event?.cron || '') === '20 2 * * *' ? ['qoder'] : null;
+          const result = await runAll(env, origin, false, keys);
+          if (env.KV) {
+            await env.KV.put('system:cron:last', JSON.stringify({
+              at: startedAt,
+              cron: String(event?.cron || ''),
+              ok: true,
+              result: {
+                trae: result.trae && result.trae.count,
+                wb: result.wb && result.wb.count,
+                qoder: result.qoder && result.qoder.count,
+                doubao: result.doubao && result.doubao.count,
+              },
+            }), { expirationTtl: 7 * 86400 }).catch(() => null);
+          }
+        } catch (e) {
+          // 未预期的 rejection 不能只进 Cloudflare 日志：留一条 KV 状态，控制台可见
+          console.error('[scheduled]', e && (e.stack || e.message || e));
+          if (env.KV) {
+            await env.KV.put('system:cron:last', JSON.stringify({
+              at: startedAt,
+              cron: String(event?.cron || ''),
+              ok: false,
+              error: String((e && e.message) || e).slice(0, 300),
+            }), { expirationTtl: 7 * 86400 }).catch(() => null);
           }
         }
-        // 北京 08:10（UTC 00:10）四个平台全跑；08:40（UTC 00:40）再补跑一轮，
-        // 失败/待确认的账号会自动重试，已签的照旧跳过；北京 10:20（UTC 02:20）
-        // 只补 Qoder，它的活动 10:00 后才下发。
-        const keys = String(event?.cron || '') === '20 2 * * *' ? ['qoder'] : null;
-        await runAll(env, origin, false, keys);
       })()
     );
   },
@@ -10161,6 +10367,11 @@ export const __test = {
   hashHex,
   sanitizeInspect,
   runBudgetMs,
+  runBatchSize,
+  runBatchTimeoutMs,
+  mergeFailStreak,
+  mergeStatState,
+  redactNotifyError,
   pageAssets,
   runPool,
   withKvLock,

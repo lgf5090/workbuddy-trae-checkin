@@ -99,6 +99,22 @@ test('ADMIN_TOKEN 本身不能直接访问管理接口，INTERNAL_SECRET 只用�
   assert.equal(statsWithInternal.status, 401);
 });
 
+test('run-batch 超过分片上限时返回 ignoredIds，不静默丢账号', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const ids = Array.from({ length: 7 }, (_, i) => 'missing-' + i);
+  const res = await h.fetch('/doubao/api/run-batch', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ ids, stats: false }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.results.length, 6);
+  assert.deepEqual(data.ignoredIds, ['missing-6']);
+});
+
 test('每个平台都带 INFO 配置，坏记录不会串平台', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());

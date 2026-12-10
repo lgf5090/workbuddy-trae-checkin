@@ -43,4 +43,15 @@ test('scheduled 入口能通过真实 KV 环境执行', async (t) => {
   await worker.scheduled({ cron: '10 0 * * *', scheduledTime: Date.now() }, env, ctx);
   assert.ok(pending);
   await pending;
+
+  const raw = await h.kv.get('system:cron:last');
+  assert.ok(raw, 'scheduled 应写入最近一次运行状态');
+  const status = JSON.parse(raw);
+  assert.equal(status.ok, true);
+  assert.equal(status.cron, '10 0 * * *');
+  assert.equal(typeof status.at, 'number');
+
+  const { cookie } = await h.login();
+  const version = await (await h.fetch('/api/version', { headers: { Cookie: cookie } })).json();
+  assert.equal(version.lastCron.ok, true);
 });

@@ -291,3 +291,71 @@ test('豆包 burnGuard 保留当天真实原因，不折叠成需客户端', asy
   assert.equal(data.state, 'confirming');
   assert.match(data.msg, /未确认到账/);
 });
+
+test('豆包重复添加会更新本次提交的 kind/autoClaim/label', async (t) => {
+  const h = await createHarness({ outbound: doubaoMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('doubao', {
+    id: 'doubao-merge',
+    label: '旧备注',
+    kind: 'doubao',
+    cookie: 'sessionid=merge-session',
+    autoClaim: false,
+    lastState: 'new',
+    noClaimDate: '',
+  });
+
+  const res = await h.fetch('/doubao/api/add', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({
+      cookie: 'sessionid=merge-session',
+      kind: 'work',
+      autoClaim: true,
+      label: '新备注',
+    }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.account.kind, 'work');
+  assert.equal(data.account.autoClaim, true);
+  assert.equal(data.account.label, '新备注');
+
+  const saved = await readDoubaoAccount(h, 'doubao-merge');
+  assert.equal(saved.kind, 'work');
+  assert.equal(saved.autoClaim, true);
+  assert.equal(saved.label, '新备注');
+});
+
+test('豆包请求使用当前全局 clientVersion，忽略账号里的旧值', async (t) => {
+  let seenVersion = '';
+  const base = doubaoMock();
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (!seenVersion) seenVersion = u.searchParams.get('pc_version') || '';
+      return base(request);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('doubao', {
+    id: 'doubao-version',
+    label: '豆包旧版本',
+    kind: 'doubao',
+    cookie: 'sessionid=version-session',
+    clientVersion: '1.0.0-old',
+    autoClaim: false,
+    lastState: 'new',
+    noClaimDate: '',
+  });
+
+  const res = await h.fetch('/doubao/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'doubao-version' }),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(seenVersion, '2.33.5', '应使用当前 UPSTREAM_VERSIONS，而不是账号旧值');
+});

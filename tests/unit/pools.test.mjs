@@ -37,3 +37,39 @@ test('runBudgetMs 读取环境变量并限制在安全区间', () => {
   assert.equal(__test.runBudgetMs({ RUN_BUDGET_MS: '9999999' }), 840000);
   assert.equal(__test.runBudgetMs({ RUN_BUDGET_MS: 'abc' }), 240000);
 });
+
+test('runBatchSize 可配置并限制在安全区间', () => {
+  assert.equal(__test.runBatchSize({}), 6);
+  assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE: '4' }), 4);
+  assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE: '0' }), 6);
+  assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE: 'abc' }), 6);
+  assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE: '999' }), 20);
+});
+
+test('runBatchTimeoutMs 覆盖分片串行耗时且不短于 90 秒', () => {
+  assert.equal(__test.runBatchTimeoutMs({}), 240000);
+  assert.equal(__test.runBatchTimeoutMs({ RUN_BUDGET_MS: '30000' }), 90000);
+  assert.equal(__test.runBatchTimeoutMs({ RUN_BUDGET_MS: '120000' }), 120000);
+  assert.equal(__test.runBatchTimeoutMs({ RUN_BUDGET_MS: '9999999' }), 240000);
+});
+
+test('mergeFailStreak 先应用状态补丁再累计失败次数', () => {
+  const latest = { id: 'a1', failStreak: 2, lastState: 'checked', lastMsg: '旧消息' };
+  const r = __test.mergeFailStreak(latest, 'error', {
+    lastState: 'error',
+    lastMsg: '新错误',
+    lastRun: 123,
+  });
+  assert.equal(r.was, 2);
+  assert.equal(r.next, 3);
+  assert.equal(latest.failStreak, 3);
+  assert.equal(latest.lastState, 'error');
+  assert.equal(latest.lastMsg, '新错误');
+  assert.equal(latest.lastRun, 123);
+
+  const ok = __test.mergeFailStreak({ failStreak: 5 }, 'checked', null);
+  assert.equal(ok.next, 0);
+
+  const middle = __test.mergeFailStreak({ failStreak: 4 }, 'rate', null);
+  assert.equal(middle.next, 4, '限流/待确认不改变失败计数');
+});

@@ -30,6 +30,16 @@ test('summarizeResult 只有可领取账号时也要显示原因', () => {
   assert.match(r.text, /可领取/);
 });
 
+test('mergeStatState 保证签到成功不被后续失败/限流降级', () => {
+  assert.equal(__test.mergeStatState('checked', 'error'), 'checked');
+  assert.equal(__test.mergeStatState('already', 'rate'), 'already');
+  assert.equal(__test.mergeStatState('error', 'checked'), 'checked');
+  assert.equal(__test.mergeStatState('', 'rate'), 'rate');
+  assert.equal(__test.mergeStatState('rate', ''), 'rate');
+  assert.equal(__test.mergeStatState('pending', 'error'), 'pending');
+  assert.equal(__test.mergeStatState('error', 'rate'), 'rate');
+});
+
 test('buildStats：rate 不计失败，已删除账号不进排行', async () => {
   const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
   const month = today.slice(0, 7);
