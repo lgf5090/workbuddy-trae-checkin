@@ -38,7 +38,8 @@
 | Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求优先用它，未配置时登录成功会自动学习 origin |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
 | Variable        | `RUN_BUDGET_MS` | （可选）单次批量/Cron 的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮，避免整轮被墙钟限制截断 |
-| Variable        | `RUN_BATCH_SIZE` | （可选）每个分片自请求处理几个账号，默认 6；账号重试多、上游慢时可调小（如 4），避免单次调用子请求触顶 |
+| Variable        | `RUN_BATCH_SIZE` | （可选）每个分片自请求处理几个账号，默认 6（Trae 默认 4，因为它每账号要打 5~8 个上游请求）；账号重试多、上游慢时可调小，避免单次调用子请求触顶 |
+| Variable        | `RUN_BATCH_SIZE_BY_PLATFORM` | （可选）按平台覆盖分片大小，JSON 形如 `{"trae":4,"wb":8}`，优先于 `RUN_BATCH_SIZE` |
 | Variable        | `LOG_LEVEL` | （可选）结构化日志级别：`debug` / `info` / `warn` / `error` / `silent`，默认 `info`；`silent` 关闭 |
 | Analytics Engine 绑定 | `METRICS` | （可选）运行指标数据集；不绑定自动关闭，见「运行指标」 |
 | Rate Limiting 绑定 | `LOGIN_LIMITER` | （可选，推荐）登录边缘限流，按 IP 计数；`wrangler.jsonc` 已给出 10 次/60 秒示例，不配时自动退回 KV 限流 |
@@ -423,7 +424,7 @@ UI 保存的配置优先于环境变量；密钥类字段在 UI 中只显示“�
 | 一直没动静                                  | 检查 cron 是否配了，注意填的是 UTC                    |
 | 令牌失效                                   | 改过密码或在别处登出，删掉账号重新添加                       |
 | 统计页是空的                                 | 统计从这一版才开始记，之前的签到补不回来；跑一次签到就有数据            |
-| 批量签到报 `Too many subrequests`             | 本版已按 6 个账号一片分片自请求；确认登录过控制台或配置 `WORKER_URL`，免费版单次 50 子请求，账号很多时升级套餐或分多轮跑 |
+| 批量签到报 `Too many subrequests`             | 本版已按 6 个账号一片（Trae 4 个）分片自请求；确认登录过控制台或配置 `WORKER_URL`，免费版单次 50 子请求，账号很多时升级套餐或分多轮跑 |
 | 报 `1102 Worker exceeded CPU time limit`      | 免费版单次只有 10ms CPU；升级 Workers Paid，或调小 `RUN_BATCH_SIZE`、统计改看 30 天，见「免费版 CPU 与账号规模」 |
 | 国际版账号一直「无可领」                           | 国际版活动按账号灰度开放，接口返回空就是没活动，不是脚本失败            |
 | 点「签到」提示今日已完成                           | 正常，智能模式会跳过已签账号；要重新提交就点同一行的「重签」            |
@@ -471,7 +472,7 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 
 四个平台的账号存储、列表摘要、改名删除、单账号自请求、批量执行、每日统计和模块路由都由同一个 `makePlatformKit` 提供，平台只描述自己的差异项（KV 绑定、HKDF info、签到函数、对外字段）。所以改一次并发/锁/鉴权逻辑，四个平台同时生效，不用再改四遍。
 
-控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到按 6 个账号一片发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；单账号入口带 KV 锁，降低并发轮换令牌的概率。
+控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到按 6 个账号一片（Trae 4 个）发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；单账号入口带 KV 锁，降低并发轮换令牌的概率。
 
 `/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 只认会话 Cookie；内部 HMAC 令牌只用于 `/<platform>/api/run-one` 与 `/<platform>/api/run-batch`。
 

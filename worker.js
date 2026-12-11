@@ -194,14 +194,27 @@ function runBudgetMs(env) {
 
 /**
  * 一次自请求最多处理几个账号。
- * 每个账号签到会打 2~5 个上游请求，6 个账号仍在免费版 50 子请求以内；
+ * 子调用各自拥有独立的 50 子请求配额，所以分片大小要看「每账号请求数 × 账号数」：
+ *   Trae 走 checked 路径是 status → 签到前余额 → claim → status → 签到后余额
+ *   （必要时再查一次）共 5~8 个，刷新令牌再加 1~3 个，5xx 还会重试一次，
+ *   所以 Trae 默认 4 个；WorkBuddy / Qoder / 豆包请求数少，保持 6 个。
  * 父调用只为每个分片花 1 个子请求，账号多时不会把父调用的配额打满。
- * 账号重试多、上游慢时可用 RUN_BATCH_SIZE 调小（例如 4），避免单分片触顶。
+ * 可用 RUN_BATCH_SIZE（全局）或 RUN_BATCH_SIZE_BY_PLATFORM='{"trae":4,"wb":8}' 覆盖。
  */
 const RUN_BATCH_SIZE = 6;
-function runBatchSize(env) {
-  const n = Number(env && env.RUN_BATCH_SIZE);
-  if (!Number.isFinite(n) || n < 1) return RUN_BATCH_SIZE;
+const RUN_BATCH_SIZE_DEFAULT = { trae: 4 };
+function runBatchSize(env, platform) {
+  let n = Number(env && env.RUN_BATCH_SIZE);
+  if (platform && env && env.RUN_BATCH_SIZE_BY_PLATFORM) {
+    try {
+      const map = JSON.parse(env.RUN_BATCH_SIZE_BY_PLATFORM);
+      const v = Number(map && map[platform]);
+      if (Number.isFinite(v) && v >= 1) n = v;
+    } catch {
+      /* 解析失败就按全局值 */
+    }
+  }
+  if (!Number.isFinite(n) || n < 1) n = (platform && RUN_BATCH_SIZE_DEFAULT[platform]) || RUN_BATCH_SIZE;
   return Math.min(Math.floor(n), 20);
 }
 
@@ -1023,7 +1036,7 @@ function makePlatformKit(spec) {
     const all = (Array.isArray(body.ids) ? body.ids : [])
       .map((x) => String(x ?? '').trim())
       .filter(Boolean);
-    const limit = runBatchSize(env);
+    const limit = runBatchSize(env, platform);
     const ids = all.slice(0, limit);
     const ignoredIds = all.slice(limit);
     if (!ids.length) return json({ error: '缺少 ids' }, 400);
@@ -1039,7 +1052,7 @@ function makePlatformKit(spec) {
     const origin = new URL(request.url).origin;
     const deadline = Date.now() + runBudgetMs(env);
     const chunks = [];
-    const batch = runBatchSize(env);
+    const batch = runBatchSize(env, platform);
     for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
     let fallbackUsed = false;
 
@@ -5427,6 +5440,7 @@ function traeEnv(env) {
     SESSION_SECRET: env.SESSION_SECRET,
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
+    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
     LOG_LEVEL: env.LOG_LEVEL,
     METRICS: env.METRICS,
     SELF: env.SELF,
@@ -5444,6 +5458,7 @@ function wbEnv(env) {
     SESSION_SECRET: env.SESSION_SECRET,
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
+    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
     LOG_LEVEL: env.LOG_LEVEL,
     METRICS: env.METRICS,
     SELF: env.SELF,
@@ -5461,6 +5476,7 @@ function qoderEnv(env) {
     SESSION_SECRET: env.SESSION_SECRET,
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
+    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
     LOG_LEVEL: env.LOG_LEVEL,
     METRICS: env.METRICS,
     SELF: env.SELF,
@@ -5501,6 +5517,7 @@ function doubaoEnv(env) {
     SESSION_SECRET: env.SESSION_SECRET,
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
+    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
     LOG_LEVEL: env.LOG_LEVEL,
     METRICS: env.METRICS,
     SELF: env.SELF,

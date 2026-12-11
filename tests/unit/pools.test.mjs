@@ -46,6 +46,31 @@ test('runBatchSize 可配置并限制在安全区间', () => {
   assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE: '999' }), 20);
 });
 
+test('runBatchSize 支持按平台覆盖，Trae 默认更小', () => {
+  // Trae 每账号 5~8 个上游请求，默认分片更小，避免单分片超过 50 个子请求
+  assert.equal(__test.runBatchSize({}, 'trae'), 4);
+  assert.equal(__test.runBatchSize({}, 'wb'), 6);
+  // 显式的全局值优先于平台默认值
+  assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE: '8' }, 'trae'), 8);
+  // 按平台覆盖优先于全局值
+  assert.equal(__test.runBatchSize({
+    RUN_BATCH_SIZE: '8',
+    RUN_BATCH_SIZE_BY_PLATFORM: '{"trae":3,"wb":10}',
+  }, 'trae'), 3);
+  assert.equal(__test.runBatchSize({
+    RUN_BATCH_SIZE: '8',
+    RUN_BATCH_SIZE_BY_PLATFORM: '{"trae":3,"wb":10}',
+  }, 'wb'), 10);
+  // 没列到的平台回落到全局值；JSON 写坏了也回落到全局值
+  assert.equal(__test.runBatchSize({
+    RUN_BATCH_SIZE: '8',
+    RUN_BATCH_SIZE_BY_PLATFORM: '{"trae":3}',
+  }, 'qoder'), 8);
+  assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE_BY_PLATFORM: 'not-json' }, 'wb'), 6);
+  // 覆盖值同样受上限约束
+  assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE_BY_PLATFORM: '{"trae":999}' }, 'trae'), 20);
+});
+
 test('runBatchTimeoutMs 覆盖分片串行耗时且不短于 90 秒', () => {
   assert.equal(__test.runBatchTimeoutMs({}), 240000);
   assert.equal(__test.runBatchTimeoutMs({ RUN_BUDGET_MS: '30000' }), 90000);
