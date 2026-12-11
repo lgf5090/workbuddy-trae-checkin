@@ -313,3 +313,36 @@ test('移动端可以用下拉框排序（表头在 ≤640px 时被隐藏）', a
   await expect(page.locator('#list-trae tbody tr').first()).toHaveAttribute('data-id', 'a20');
   expect(errors).toEqual([]);
 });
+
+test('可访问性：关闭按钮、输入框与对话框都有可读名称，登录区是真正的表单', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await installMocks(page);
+  await page.goto('/');
+
+  // 跳转链接 + main 地标
+  await expect(page.locator('a.skip')).toHaveCount(1);
+  await expect(page.locator('main#mainView')).toHaveCount(1);
+
+  // 通知弹窗里的关闭按钮与输入框
+  await page.click('#notifyOpen');
+  await expect(page.locator('#nvModal .nv-x')).toHaveAttribute('aria-label', '关闭');
+  const labelled = await page.evaluate(() => {
+    const rows = Array.from(document.querySelectorAll('#nvModal .nv-row'));
+    return rows
+      .map((r) => ({ span: r.querySelector('span'), input: r.querySelector('input,select,textarea') }))
+      .filter((x) => x.span && x.input && x.input.type !== 'checkbox')
+      .every((x) => !!x.input.getAttribute('aria-label'));
+  });
+  expect(labelled).toBe(true);
+
+  // 对话框标题关联
+  const labelledBy = await page.getAttribute('#nvModal', 'aria-labelledby');
+  expect(labelledBy).toBeTruthy();
+  await expect(page.locator('#' + labelledBy)).toHaveCount(1);
+
+  // 登录区是 form（密码管理器友好）
+  await page.evaluate(() => { document.getElementById('mainView').hidden = true; document.getElementById('loginView').hidden = false; });
+  await expect(page.locator('form#loginForm input#pwd')).toHaveCount(1);
+  expect(errors).toEqual([]);
+});

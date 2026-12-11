@@ -7931,6 +7931,10 @@ const PAGE_CSS = `
   }
   *{box-sizing:border-box}
   [hidden]{display:none!important}
+  /* 跳转链接：平时移出视口，键盘聚焦时出现 */
+  .skip{position:absolute;left:-9999px;top:10px;z-index:200;padding:8px 12px;border-radius:8px;
+        background:var(--surface);color:var(--txt);border:1px solid var(--line-2);text-decoration:none}
+  .skip:focus{left:12px}
   body{margin:0;background:var(--bg);color:var(--txt);-webkit-font-smoothing:antialiased;
        font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
   body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
@@ -10467,8 +10471,10 @@ bindDoubaoAdd();
 
 /* ---------------- 事件绑定 ---------------- */
 
-$('#loginbtn').onclick = function(){ login($('#pwd').value); };
-$('#pwd').onkeydown = function(e){ if(e.key === 'Enter' && !$('#loginbtn').disabled) login($('#pwd').value); };
+$('#loginForm').onsubmit = function(e){
+  e.preventDefault();
+  if(!$('#loginbtn').disabled) login($('#pwd').value);
+};
 $('#logout').onclick = function(){ uiConfirm('退出登录？', function(){ logout(''); }); };
 /* ---------------- 通用弹窗：确认 / 长文本输入 ---------------- */
 let uiModalCleanup = null;
@@ -11210,6 +11216,36 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
     });
   };
 })();
+
+/* 可访问性补全：这些关联关系用运行时补，避免在 HTML 里逐个手写 */
+(function(){
+  // 1) .nv-row 里的 <span> 标签与输入框没有关联：点标签不会聚焦，读屏也读不到字段名
+  document.querySelectorAll('.nv-row').forEach(function(row){
+    const lab = row.querySelector('span');
+    if(!lab) return;
+    row.querySelectorAll('input,select,textarea').forEach(function(el){
+      if(el.type === 'checkbox' || el.type === 'radio') return;
+      if(!el.getAttribute('aria-label')) el.setAttribute('aria-label', lab.textContent.trim());
+    });
+  });
+  // 2) 对话框的 aria-labelledby 指向自己的标题
+  document.querySelectorAll('.nv-mask[role=dialog]').forEach(function(mask, i){
+    const h = mask.querySelector('.nv-head h3');
+    if(!h) return;
+    if(!h.id) h.id = 'dlgTitle' + i;
+    mask.setAttribute('aria-labelledby', h.id);
+  });
+  // 3) 标签页上的数字徽标只有裸数字，读屏读不出含义
+  document.querySelectorAll('.tab b').forEach(function(b){
+    const tab = b.closest('.tab');
+    const name = tab ? tab.textContent.replace(b.textContent, '') : '';
+    b.setAttribute('aria-label', name.trim() + ' ' + b.textContent.trim());
+  });
+  // 4) 「⋯」按钮是纯文本，读屏只会念省略号；它是移动端通往「删除」的唯一入口
+  document.querySelectorAll('[data-more]').forEach(function(b){
+    b.setAttribute('aria-label', '更多操作');
+  });
+})();
 `,
 ].join('\n');
 
@@ -11239,18 +11275,19 @@ const PAGE_HTML = `<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="login-card">
+    <form class="login-card" id="loginForm">
       <label class="lbl" for="pwd">登录密码</label>
       <div class="field">
         <input id="pwd" type="password" placeholder="输入登录密码" autocomplete="current-password">
-        <button id="loginbtn" class="pri">登录</button>
+        <button id="loginbtn" class="pri" type="submit">登录</button>
       </div>
       <div class="hint">密码即后台的 <code>ADMIN_TOKEN</code>。登录状态存在本机浏览器，公共电脑用完请点「退出登录」。</div>
       <div class="err" id="loginErr"></div>
-    </div>
+    </form>
   </div>
 
-  <div id="mainView" role="main" hidden>
+  <a class="skip" href="#mainView">跳到主内容</a>
+  <main id="mainView" tabindex="-1" hidden>
     <header class="topbar">
       <div class="brand">
         <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
@@ -11307,7 +11344,7 @@ const PAGE_HTML = `<!DOCTYPE html>
             </div>
             <div class="hint" id="traeQrStatus">点按钮打开官方登录页，用抖音扫码。登录完成后浏览器会停在一个打不开的本地页面，把地址栏里的整段链接复制过来即可。</div>
             <div id="traeQrFallback" style="margin-top:10px">
-              <input id="traeQrUrl" placeholder="粘贴登录后地址栏的整段链接（127.0.0.1:17388/…）">
+              <input id="traeQrUrl" aria-label="Trae 回调地址" placeholder="粘贴登录后地址栏的整段链接（127.0.0.1:17388/…）">
               <div class="row" style="margin-top:8px">
                 <button id="traeQrClaim">绑定账号</button>
               </div>
@@ -11447,7 +11484,7 @@ const PAGE_HTML = `<!DOCTYPE html>
         <div class="hint">只统计本工具实际领到的积分：当天已签但没有新增到账记 0，余额取平台返回值，不是官网实时余额。不同平台的单位不同（Trae 积分 / WorkBuddy 积分 / Qoder credits / 豆包额度），合计只用于趋势参考。数据存在你自己的 KV 里，不上传任何地方。</div>
       </div>
     </section>
-  </div>
+  </main>
 
 </div>
 
@@ -11457,7 +11494,7 @@ const PAGE_HTML = `<!DOCTYPE html>
     <div class="nv-card">
       <div class="nv-head">
         <h3>签到结果通知</h3>
-        <button type="button" class="nv-x" id="nvClose">×</button>
+        <button type="button" class="nv-x" aria-label="关闭" id="nvClose">×</button>
       </div>
       <div class="nv-body">
         <section class="nv-sec">
@@ -11533,7 +11570,7 @@ const PAGE_HTML = `<!DOCTYPE html>
     <div class="nv-card" style="width:min(420px,100%)">
       <div class="nv-head">
         <h3 id="infoTitle">账户信息</h3>
-        <button type="button" class="nv-x" id="infoClose">×</button>
+        <button type="button" class="nv-x" aria-label="关闭" id="infoClose">×</button>
       </div>
       <div class="nv-body" id="infoBody"></div>
       <div class="nv-foot" id="infoFoot"></div>
@@ -11545,11 +11582,11 @@ const PAGE_HTML = `<!DOCTYPE html>
     <div class="nv-card" style="width:min(460px,100%)">
       <div class="nv-head">
         <h3 id="uiModalTitle">提示</h3>
-        <button type="button" class="nv-x" id="uiModalClose">×</button>
+        <button type="button" class="nv-x" aria-label="关闭" id="uiModalClose">×</button>
       </div>
       <div class="nv-body">
         <p class="nv-tip" id="uiModalText" style="white-space:pre-wrap"></p>
-        <textarea id="uiModalInput" spellcheck="false" style="display:none;width:100%;min-height:120px;padding:10px;border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);color:var(--txt);font-family:var(--mono);font-size:12px;resize:vertical"></textarea>
+        <textarea id="uiModalInput" aria-label="输入内容" spellcheck="false" style="display:none;width:100%;min-height:120px;padding:10px;border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);color:var(--txt);font-family:var(--mono);font-size:12px;resize:vertical"></textarea>
       </div>
       <div class="nv-foot">
         <span class="nv-msg" id="uiModalMsg"></span>
@@ -11564,7 +11601,7 @@ const PAGE_HTML = `<!DOCTYPE html>
     <div class="nv-card">
       <div class="nv-head">
         <h3>Bark 详细设置</h3>
-        <button type="button" class="nv-x" id="barkModalClose">×</button>
+        <button type="button" class="nv-x" aria-label="关闭" id="barkModalClose">×</button>
       </div>
       <div class="nv-body">
         <section class="nv-sec">
@@ -11591,7 +11628,7 @@ const PAGE_HTML = `<!DOCTYPE html>
     <div class="nv-card">
       <div class="nv-head">
         <h3>邮箱推送详细设置 · Cloudflare Email Service</h3>
-        <button type="button" class="nv-x" id="emailModalClose">×</button>
+        <button type="button" class="nv-x" aria-label="关闭" id="emailModalClose">×</button>
       </div>
       <div class="nv-body">
         <section class="nv-sec">
@@ -11622,7 +11659,7 @@ const PAGE_HTML = `<!DOCTYPE html>
     <div class="nv-card">
       <div class="nv-head">
         <h3 id="qdMachineTitle">设备身份 · Qoder</h3>
-        <button type="button" class="nv-x" id="qdMachineClose">×</button>
+        <button type="button" class="nv-x" aria-label="关闭" id="qdMachineClose">×</button>
       </div>
       <div class="nv-body">
         <section class="nv-sec">
@@ -11653,7 +11690,7 @@ const PAGE_HTML = `<!DOCTYPE html>
     <div class="nv-card">
       <div class="nv-head">
         <h3>账号备份 · 加密导出 / 导入</h3>
-        <button type="button" class="nv-x" id="backupClose">×</button>
+        <button type="button" class="nv-x" aria-label="关闭" id="backupClose">×</button>
       </div>
       <div class="nv-body">
         <section class="nv-sec">
@@ -11682,7 +11719,7 @@ const PAGE_HTML = `<!DOCTYPE html>
   <div class="ctx-sep"></div>
   <button class="ctx-item" role="menuitem" id="ctxCopy"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>复制账号名</button>
   <div class="ctx-sep"></div>
-  <button class="ctx-item danger" id="ctxDelete"><svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>删除账号</button>
+  <button class="ctx-item danger" id="ctxDelete" role="menuitem"><svg viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>删除账号</button>
 </div>
 
 
