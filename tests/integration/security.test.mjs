@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ReadableStream } from 'node:stream/web';
-import { createHarness, cookieHeader, internalToken, jsonResponse, INTERNAL_SECRET } from './helpers.mjs';
+import { createHarness, cookieHeader, internalToken, jsonResponse, CRON_SECRET, INTERNAL_SECRET } from './helpers.mjs';
 
 test('Trae 回调 URL 的 host 不能被用于外送 AuthCode', async (t) => {
   const calls = [];
@@ -112,4 +112,46 @@ test('超限请求体被流式截断，不会先读进内存再丢弃', async (t
 
   // 实例仍然健康，后续请求不受影响
   assert.equal((await h.fetch('/health')).status, 200);
+});
+
+test('写接口拒绝跨站请求（Origin / Sec-Fetch-Site / 表单 Content-Type）', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const base = { ...cookieHeader(cookie), 'content-type': 'application/json' };
+  const body = JSON.stringify({ id: 'csrf-1' });
+
+  // 浏览器跨站 POST：Origin 不匹配
+  assert.equal((await h.fetch('/trae/api/remove', {
+    method: 'POST', headers: { ...base, Origin: 'https://evil.example' }, body,
+  })).status, 403);
+
+  // 浏览器跨站 POST：Sec-Fetch-Site 明确声明跨站
+  assert.equal((await h.fetch('/trae/api/remove', {
+    method: 'POST', headers: { ...base, 'Sec-Fetch-Site': 'cross-site' }, body,
+  })).status, 403);
+
+  // 跨站 HTML 表单只能发出的 Content-Type
+  for (const ct of ['text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data']) {
+    assert.equal((await h.fetch('/trae/api/remove', {
+      method: 'POST', headers: { ...cookieHeader(cookie), 'content-type': ct }, body,
+    })).status, 403, ct);
+  }
+
+  // 同源请求不受影响（业务上返回 400/404，但不会 403）
+  const same = await h.fetch('/trae/api/remove', {
+    method: 'POST', headers: { ...base, Origin: 'https://worker.test', 'Sec-Fetch-Site': 'same-origin' }, body,
+  });
+  assert.notEqual(same.status, 403);
+
+  // 非浏览器客户端（curl / 外部调度器）不带这两个头，同样放行
+  const cli = await h.fetch('/trae/api/remove', { method: 'POST', headers: base, body });
+  assert.notEqual(cli.status, 403);
+});
+
+test('CSRF 闸门不影响 /cron 与内部自请求', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const res = await h.fetch('/cron', { method: 'POST', headers: { 'x-cron-secret': CRON_SECRET } });
+  assert.equal(res.status, 200);
 });

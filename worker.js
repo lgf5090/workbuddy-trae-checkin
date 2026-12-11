@@ -11229,11 +11229,47 @@ function rememberSelfOrigin(env, ctx, origin) {
   })());
 }
 
+/**
+ * CSRF 纵深防御（SameSite=Strict 之外的第二道闸门）。
+ * 只看浏览器一定会带的头：非浏览器客户端（curl、外部调度器、Worker 自请求）不带
+ * Sec-Fetch-Site / Origin，因此不会被误伤。
+ * 返回 null 表示放行，否则返回拒绝原因。
+ */
+const FORM_CONTENT_TYPES = new Set([
+  'application/x-www-form-urlencoded',
+  'multipart/form-data',
+  'text/plain',
+]);
+
+function checkCrossSite(request, url) {
+  const site = request.headers.get('Sec-Fetch-Site');
+  if (site && site !== 'same-origin' && site !== 'none') {
+    return '跨站请求被拒绝（Sec-Fetch-Site: ' + site + '）';
+  }
+  const origin = request.headers.get('Origin');
+  if (origin && origin !== url.origin) {
+    return '跨站请求被拒绝（Origin 不匹配）';
+  }
+  // 跨站 HTML 表单只能发出这三种 Content-Type，直接拒掉
+  const ct = String(request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (ct && FORM_CONTENT_TYPES.has(ct)) {
+    return '写接口只接受 application/json';
+  }
+  return null;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
     const method = request.method.toUpperCase();
+
+    // 所有非安全方法都要过 CSRF 闸门：目前 Cookie 是 SameSite=Strict 能挡住跨站，
+    // 但一旦有人为了外链跳转把 Cookie 放宽成 Lax，所有写接口会立刻暴露。
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+      const denied = checkCrossSite(request, url);
+      if (denied) return json({ error: denied }, 403);
+    }
 
     // 请求体上限：所有写接口共用，避免超大 body 直接进 JSON 解析。
     // Content-Length 缺失（chunked）时交给 readBody 流式限长；存在但不是合法数字时直接拒绝，
