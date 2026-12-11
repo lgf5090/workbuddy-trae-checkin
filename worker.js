@@ -2541,7 +2541,20 @@ function traeUidFromJwt(tok) {
 }
 
 /** 把扫码换到的令牌落成账号（设备密钥随账号一起加密保存，供续期签名） */
-async function saveScannedAccount(env, { label, refreshToken, accessToken, device, clientId, platform }) {
+/**
+ * 「查重 + 写入」必须在同一把锁里：两个并发提交（重复轮询、用户双击）会各自查不到
+ * 对方，然后各建一条记录，之后每天被签到两次、统计两次。
+ * 锁键用稳定标识的哈希，不能把 refreshToken 明文放进 KV 键名。
+ */
+async function saveScannedAccount(env, args) {
+  const rt = String(args.refreshToken || '').trim();
+  const identity = traeUidFromJwt(rt) || rt;
+  const locked = await withKvLock(env.TRAE_KV, 'add:' + hashHex(identity), () => saveScannedAccountInner(env, args), 60000);
+  if (locked.busy) throw new Error('正在添加同一个账号，请稍后重试');
+  return locked.value;
+}
+
+async function saveScannedAccountInner(env, { label, refreshToken, accessToken, device, clientId, platform }) {
   const rt = String(refreshToken || '').trim();
   if (!rt) throw new Error('登录响应里没有 refreshToken');
   const at = String(accessToken || '').trim();
@@ -3084,7 +3097,15 @@ function accountUid(acct) {
 }
 
 /** 把一条令牌落成账号记录（加密存 KV） */
-async function persistAccount(env, { refreshToken, label, accessToken, region = 'cn' }) {
+/** 「查重 + 写入」放在同一把锁里，避免并发提交同一个账号产生两条记录 */
+async function persistAccount(env, args) {
+  const identity = accountUid({ accessToken: args.accessToken }) || String(args.refreshToken || '');
+  const locked = await withKvLock(env.WB_KV, 'add:' + hashHex(identity), () => persistAccountInner(env, args), 60000);
+  if (locked.busy) throw new Error('正在添加同一个账号，请稍后重试');
+  return locked.value;
+}
+
+async function persistAccountInner(env, { refreshToken, label, accessToken, region = 'cn' }) {
   const reg = regionOf(region);
   const id = randomId(9);
   let name = String(label ?? '').trim().slice(0, 40);
@@ -4014,7 +4035,15 @@ async function handleLoginPoll(request, env) {
 }
 
 /** 把一条令牌落成账号记录（加密存 KV；同一账号重复授权时更新已有记录） */
-async function persistAccount(env, { accessToken, refreshToken, userId, email, machineId, region = 'cn' }) {
+/** 「查重 + 写入」放在同一把锁里，避免并发授权同一个账号产生两条记录 */
+async function persistAccount(env, args) {
+  const identity = String(args.userId || '').trim() || String(args.refreshToken || '').trim();
+  const locked = await withKvLock(env.QODER_KV, 'add:' + hashHex(identity), () => persistAccountInner(env, args), 60000);
+  if (locked.busy) throw new Error('正在添加同一个账号，请稍后重试');
+  return locked.value;
+}
+
+async function persistAccountInner(env, { accessToken, refreshToken, userId, email, machineId, region = 'cn' }) {
   const reg = regionOf(region);
   const claims = jwtClaims(accessToken);
   const uid = String(userId || claims.sub || claims.uid || claims.userId || '').trim();
@@ -5140,6 +5169,15 @@ async function handleAdd(request, env) {
   if (!hasSession(pairs)) {
     return json({ error: 'Cookie 里必须包含 sessionid 或 sessionid_ss' }, 400);
   }
+  // 「查重 + 写入」放在同一把锁里：并发提交同一 Cookie 会各建一条记录，
+  // 之后每天被签到两次、统计两次。
+  const identity = pairs.sessionid || pairs.sessionid_ss || '';
+  const locked = await withKvLock(env.DOUBAO_KV, 'add:' + hashHex(identity), () => handleAddInner(env, body, cookie, pairs), 60000);
+  if (locked.busy) return json({ error: '正在添加同一个账号，请稍后重试' }, 409);
+  return locked.value;
+}
+
+async function handleAddInner(env, body, cookie, pairs) {
   const kind = body.kind === 'work' ? 'work' : 'doubao';
   const label =
     String(body.label || '').trim().slice(0, 40) ||

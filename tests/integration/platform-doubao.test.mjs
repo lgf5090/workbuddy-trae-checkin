@@ -405,3 +405,26 @@ test('豆包重复添加先回退再走索引合并，删除账号会清理索�
   const r3 = await (await add()).json();
   assert.notEqual(r3.account.id, 'doubao-dedup');
 });
+
+test('并发添加同一 Cookie 只产生一条账号', async (t) => {
+  const h = await createHarness({ outbound: doubaoMock() });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
+  const add = () => h.fetch('/doubao/api/add', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ cookie: 'sessionid=race-session', label: '并发号' }),
+  });
+
+  // 两个请求同时提交：锁让其中一个拿到 409，另一个正常写入，绝不能出现两条记录
+  const [a, b] = await Promise.all([add(), add()]);
+  const statuses = [a.status, b.status].sort();
+  assert.ok(
+    statuses[0] === 200 && (statuses[1] === 200 || statuses[1] === 409),
+    '期望 200 + (200|409)，实际 ' + statuses.join('/'),
+  );
+
+  const list = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.count, 1, '并发提交同一登录态只能有一条记录');
+});
