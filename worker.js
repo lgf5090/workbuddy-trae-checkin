@@ -6665,7 +6665,9 @@ function envNotifyDefaults(env) {
   const cfg = {};
   if (s('TG_BOT_TOKEN') || s('TG_CHAT_ID')) {
     cfg.telegram = { enabled: true, token: s('TG_BOT_TOKEN'), chatId: s('TG_CHAT_ID'),
-      onlyOnFailure: /^(1|true|yes)$/i.test(s('TG_ONLY_ON_FAILURE')) };
+      // 四个渠道默认值统一为「只在失败时发」：三个 Cron 每天最多跑三轮，
+      // 每轮都推汇总会刷屏，而且 10:20 那轮只有 Qoder，其它平台显示为空容易误解。
+      onlyOnFailure: !/^(0|false|no)$/i.test(s('TG_ONLY_ON_FAILURE') || '1') };
   }
   if (s('QQ_APP_ID') || s('QQ_OPENID')) {
     cfg.qq = { enabled: true, appId: s('QQ_APP_ID'), secret: s('QQ_APP_SECRET'),
@@ -11904,9 +11906,12 @@ export default {
           const v = String(next?.[key] ?? '').trim();
           return v || String(fallback?.[key] ?? '');
         };
+        const truthy = (v) => v === true || v === 1 || v === '1' || v === 'true';
+        const falsy = (v) => v === false || v === 0 || v === '0' || v === 'false';
         const boolIn = (next, key, fallback, def) => {
-          if (next && next[key] !== undefined) return next[key] === true || next[key] === 'true';
-          if (fallback && fallback[key] !== undefined) return fallback[key] === true;
+          // 以前只认 true / 'true'，传 1 会被静默当成 false
+          if (next && next[key] !== undefined) return truthy(next[key]) ? true : falsy(next[key]) ? false : def;
+          if (fallback && fallback[key] !== undefined) return !!fallback[key];
           return def;
         };
         const enabledIn = (next, fallback) => {
@@ -11935,7 +11940,7 @@ export default {
             enabled: enabledIn(tIn, prev.telegram),
             token: limPick(tIn, 'token', prev.telegram, 512),
             chatId: limPick(tIn, 'chatId', prev.telegram, 128),
-            onlyOnFailure: boolIn(tIn, 'onlyOnFailure', prev.telegram, false),
+            onlyOnFailure: boolIn(tIn, 'onlyOnFailure', prev.telegram, true),
           },
           qq: {
             enabled: enabledIn(qIn, prev.qq),

@@ -363,3 +363,40 @@ test('/cron 定时签到失败时按「只在失败时发」推送 Bark', async 
   assert.equal(barkHits.length, 1);
   assert.match(barkHits[0].body, /Trae 定时失败号/);
 });
+
+test('四个渠道的「只在失败时发」默认值统一为 true', async (t) => {
+  const h = await createHarness({
+    bindings: {
+      TG_BOT_TOKEN: '123:abc',
+      TG_CHAT_ID: '8888',
+      QQ_APP_ID: 'app',
+      QQ_APP_SECRET: 'secret',
+      QQ_OPENID: 'openid',
+      BARK_KEY: 'bark-key',
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const cfg = await (await h.fetch('/api/notify', { headers: cookieHeader(cookie) })).json();
+  for (const ch of ['telegram', 'qq', 'bark']) {
+    assert.equal(cfg[ch].onlyOnFailure, true, ch + ' 默认应只在失败时发');
+  }
+});
+
+test('保存配置时 onlyOnFailure 接受 1 / 0，不再静默当成 false', async (t) => {
+  const h = await createHarness({ outbound: notifyOutbound });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+
+  assert.equal((await saveConfig(h, cookie, {
+    telegram: { enabled: true, token: '123:abc', chatId: '8888', onlyOnFailure: 1 },
+  })).status, 200);
+  let cfg = await (await h.fetch('/api/notify', { headers: cookieHeader(cookie) })).json();
+  assert.equal(cfg.telegram.onlyOnFailure, true, '数字 1 应解析为 true');
+
+  assert.equal((await saveConfig(h, cookie, {
+    telegram: { enabled: true, token: '', chatId: '', onlyOnFailure: 0 },
+  })).status, 200);
+  cfg = await (await h.fetch('/api/notify', { headers: cookieHeader(cookie) })).json();
+  assert.equal(cfg.telegram.onlyOnFailure, false, '数字 0 应解析为 false');
+});
