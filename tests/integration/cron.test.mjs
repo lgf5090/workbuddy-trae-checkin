@@ -22,12 +22,9 @@ test('/cron 拒绝查询参数口令，正确 Header 可触发', async (t) => {
   assert.equal(query.status, 401);
 
   const ok = await h.fetch('/cron', { method: 'POST', headers: { 'X-Cron-Secret': CRON_SECRET } });
-  assert.equal(ok.status, 200);
+  assert.equal(ok.status, 202, '外部触发应立即返回 202，结果在后台跑');
   const data = await ok.json();
-  assert.equal(typeof data.at, 'string');
-  for (const key of ['trae', 'wb', 'qoder', 'doubao']) {
-    assert.ok(data[key], key + ' result');
-  }
+  assert.equal(data.accepted, true);
 });
 
 test('scheduled 入口能通过真实 KV 环境执行', async (t) => {

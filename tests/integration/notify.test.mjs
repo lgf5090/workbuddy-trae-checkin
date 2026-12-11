@@ -358,8 +358,8 @@ test('/cron 定时签到失败时按「只在失败时发」推送 Bark', async 
     method: 'POST',
     headers: { 'x-cron-secret': CRON_SECRET },
   });
-  assert.equal(res.status, 200);
-  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(res.status, 202, '外部触发立即返回，后台继续跑');
+  await new Promise((r) => setTimeout(r, 1500));
   assert.equal(barkHits.length, 1);
   assert.match(barkHits[0].body, /Trae 定时失败号/);
 });

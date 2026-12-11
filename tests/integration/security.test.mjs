@@ -158,5 +158,5 @@ test('CSRF 闸门不影响 /cron 与内部自请求', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());
   const res = await h.fetch('/cron', { method: 'POST', headers: { 'x-cron-secret': CRON_SECRET } });
-  assert.equal(res.status, 200);
+  assert.equal(res.status, 202, 'CSRF 闸门不应拦下 /cron');
 });

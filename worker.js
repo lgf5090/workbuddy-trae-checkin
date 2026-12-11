@@ -6349,6 +6349,68 @@ function cronPlatforms(env, cron) {
   return String(cron || '') === '20 2 * * *' ? ['qoder'] : null;
 }
 
+/**
+ * Cloudflare Cron Trigger 与外部 /cron 共用的一轮运行。
+ * 结果写进 system:cron:last（/api/version 与统计页可见），调用方用 waitUntil 承接。
+ */
+async function runCronJob(env, cron) {
+  const startedAt = Date.now();
+  logEvent(env, 'info', 'cron.start', { cron });
+  try {
+    let origin = String(env.WORKER_URL || '').replace(/\/+$/, '');
+    if (!origin && env.KV) {
+      try {
+        origin = (await env.KV.get(SELF_ORIGIN_KEY)) || '';
+      } catch {
+        /* 读不到就让模块降级为直接执行 */
+      }
+    }
+    // 北京 08:10（UTC 00:10）四个平台全跑；08:40（UTC 00:40）再补跑一轮，
+    // 失败/待确认的账号会自动重试，已签的照旧跳过；北京 10:20（UTC 02:20）
+    // 只补 Qoder，它的活动 10:00 后才下发。
+    // 映射由 CRON_PLATFORMS 配置；没配时回退到「'20 2 * * *' 只跑 Qoder」。
+    const keys = cronPlatforms(env, cron);
+    const result = await runAll(env, origin, false, keys);
+    const elapsed = Date.now() - startedAt;
+    const notifyErrors = (result.notifyError && result.notifyError.length) || 0;
+    logEvent(env, 'info', 'cron.done', {
+      cron,
+      ms: elapsed,
+      trae: result.trae && result.trae.count,
+      wb: result.wb && result.wb.count,
+      qoder: result.qoder && result.qoder.count,
+      doubao: result.doubao && result.doubao.count,
+      notifyErrors,
+    });
+    recordMetric(env, 'cron', [cron, 'ok'], [elapsed, notifyErrors]);
+    if (env.KV) {
+      await env.KV.put('system:cron:last', JSON.stringify({
+        at: startedAt,
+        cron,
+        ok: true,
+        result: {
+          trae: result.trae && result.trae.count,
+          wb: result.wb && result.wb.count,
+          qoder: result.qoder && result.qoder.count,
+          doubao: result.doubao && result.doubao.count,
+        },
+      }), { expirationTtl: 7 * 86400 }).catch(() => null);
+    }
+  } catch (e) {
+    // 未预期的 rejection 不能只进 Cloudflare 日志：留一条 KV 状态，控制台可见
+    logError(env, 'cron.error', e, { cron, ms: Date.now() - startedAt });
+    recordMetric(env, 'cron', [cron, 'error'], [Date.now() - startedAt]);
+    if (env.KV) {
+      await env.KV.put('system:cron:last', JSON.stringify({
+        at: startedAt,
+        cron,
+        ok: false,
+        error: String((e && e.message) || e).slice(0, 300),
+      }), { expirationTtl: 7 * 86400 }).catch(() => null);
+    }
+  }
+}
+
 async function runAll(env, origin, force, keys = null) {
   const startedAt = Date.now();
   const out = {};
@@ -11636,7 +11698,11 @@ export default {
         if (method !== 'POST') return json({ error: '请使用 POST' }, 405);
         const c = requireCron(request, env);
         if (!c.ok) return c.res;
-        return json(await runAll(env, url.origin, false));
+        // 外部调度器（cron-job.org / GitHub Actions / curl）通常 30~60 秒就超时：
+        // 同步跑完再返回，账号多时客户端会先断开。改成后台执行 + 立即 202，
+        // 结果写进 system:cron:last，由 /api/version 与统计页查看。
+        ctx.waitUntil(runCronJob(env, 'external'));
+        return json({ accepted: true }, 202);
       }
 
       // 扫码登录只保留已鉴权的 /trae/api/login/claim（粘贴回调地址）；
@@ -12053,66 +12119,7 @@ export default {
 
   /** Cloudflare Cron Trigger：按 cron 选择平台，统一走 runAll（含通知） */
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      (async () => {
-        const startedAt = Date.now();
-        const cron = String(event?.cron || '');
-        logEvent(env, 'info', 'cron.start', { cron });
-        try {
-          let origin = String(env.WORKER_URL || '').replace(/\/+$/, '');
-          if (!origin && env.KV) {
-            try {
-              origin = (await env.KV.get(SELF_ORIGIN_KEY)) || '';
-            } catch {
-              /* 读不到就让模块降级为直接执行 */
-            }
-          }
-          // 北京 08:10（UTC 00:10）四个平台全跑；08:40（UTC 00:40）再补跑一轮，
-          // 失败/待确认的账号会自动重试，已签的照旧跳过；北京 10:20（UTC 02:20）
-          // 只补 Qoder，它的活动 10:00 后才下发。
-          // 映射由 CRON_PLATFORMS 配置；没配时回退到「'20 2 * * *' 只跑 Qoder」。
-          const keys = cronPlatforms(env, cron);
-          const result = await runAll(env, origin, false, keys);
-          const elapsed = Date.now() - startedAt;
-          const notifyErrors = (result.notifyError && result.notifyError.length) || 0;
-          logEvent(env, 'info', 'cron.done', {
-            cron,
-            ms: elapsed,
-            trae: result.trae && result.trae.count,
-            wb: result.wb && result.wb.count,
-            qoder: result.qoder && result.qoder.count,
-            doubao: result.doubao && result.doubao.count,
-            notifyErrors,
-          });
-          recordMetric(env, 'cron', [cron, 'ok'], [elapsed, notifyErrors]);
-          if (env.KV) {
-            await env.KV.put('system:cron:last', JSON.stringify({
-              at: startedAt,
-              cron: String(event?.cron || ''),
-              ok: true,
-              result: {
-                trae: result.trae && result.trae.count,
-                wb: result.wb && result.wb.count,
-                qoder: result.qoder && result.qoder.count,
-                doubao: result.doubao && result.doubao.count,
-              },
-            }), { expirationTtl: 7 * 86400 }).catch(() => null);
-          }
-        } catch (e) {
-          // 未预期的 rejection 不能只进 Cloudflare 日志：留一条 KV 状态，控制台可见
-          logError(env, 'cron.error', e, { cron, ms: Date.now() - startedAt });
-          recordMetric(env, 'cron', [cron, 'error'], [Date.now() - startedAt]);
-          if (env.KV) {
-            await env.KV.put('system:cron:last', JSON.stringify({
-              at: startedAt,
-              cron: String(event?.cron || ''),
-              ok: false,
-              error: String((e && e.message) || e).slice(0, 300),
-            }), { expirationTtl: 7 * 86400 }).catch(() => null);
-          }
-        }
-      })()
-    );
+    ctx.waitUntil(runCronJob(env, String(event?.cron || '')));
   },
 };
 

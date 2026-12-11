@@ -302,6 +302,8 @@ curl -X POST https://你的域名/cron \
 
 `?key=` 查询参数不再支持（会被拒绝）。如果调度器只能填 URL，请改用能自定义请求头的方案，或让脚本代为调用。
 
+`/cron` 是**异步**的：鉴权通过后立即返回 `202 {"accepted":true}`，签到在后台继续跑（外部调度器普遍 30~60 秒超时，同步等待会先断开）。结果写进 `system:cron:last`，可以在控制台的统计页或 `GET /api/version` 的 `lastCron` 里查看。
+
 #### 3. 接到各个调度器上
 
 **Linux / macOS 的 crontab**（每天 08:10 北京时间）
