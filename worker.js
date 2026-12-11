@@ -1329,7 +1329,9 @@ function makeModuleFetch({ routes }) {
       if (!hit) return json({ error: 'not found' }, 404);
       return await hit(request, env, url);
     } catch (e) {
-      return json({ error: e.message || String(e) }, 500);
+      // 与顶层 500 保持一致：不把内部错误回显给调用方，详细原因只写进结构化日志
+      logEvent(env, 'error', 'module.exception', { path, method, error: String(e && e.message || e) });
+      return json({ error: '服务器内部错误' }, 500);
     }
   };
 }
@@ -11516,7 +11518,8 @@ export default {
         try {
           return json(await buildStats(env, url.searchParams.get('days')));
         } catch (e) {
-          return json({ error: e.message || String(e) }, 500);
+          logEvent(env, 'error', 'stats.exception', { error: String(e && e.message || e) });
+          return json({ error: '服务器内部错误' }, 500);
         }
       }
 
@@ -11580,7 +11583,8 @@ export default {
         try {
           return json(await migrateMasterKey(env, { dryRun: body.dryRun !== false }));
         } catch (e) {
-          return json({ error: friendlyError(e) }, 500);
+          logEvent(env, 'error', 'rekey.exception', { error: String(e && e.message || e) });
+          return json({ error: '密钥迁移失败，详见日志' }, 500);
         }
       }
 
