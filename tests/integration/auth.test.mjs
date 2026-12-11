@@ -173,3 +173,68 @@ test('超长 ADMIN_TOKEN 仍可正常登录', async (t) => {
   const { res } = await h.login(longToken);
   assert.equal(res.status, 200);
 });
+
+test('IP 被锁定或全局失败数超阈值时推送登录异常告警', async (t) => {
+  const barkHits = [];
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.hostname === 'api.day.app') {
+        barkHits.push(JSON.parse(await request.text()));
+        return new Response(JSON.stringify({ code: 200, message: 'ok' }), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'unmocked ' + u.hostname }), {
+        status: 502,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  assert.equal((await h.fetch('/api/notify', {
+    method: 'POST',
+    headers: { Cookie: cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      bark: { enabled: true, server: 'https://api.day.app', key: 'bark-key', group: '签到', sound: '', onlyOnFailure: true },
+    }),
+  })).status, 200);
+
+  const ip = '203.0.113.77';
+  for (let i = 0; i < 5; i++) {
+    const r = await h.fetch('/api/ping', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'CF-Connecting-IP': ip },
+      body: JSON.stringify({ password: 'wrong-' + i }),
+    });
+    assert.equal(r.status, 401);
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(barkHits.length, 1, 'IP 被锁定应推送一次告警');
+  assert.match(barkHits[0].title, /登录异常/);
+  assert.match(barkHits[0].body, /203\.0\.113\.77/);
+
+  // 锁定期内继续尝试：429，不再重复告警
+  const blocked = await h.fetch('/api/ping', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'CF-Connecting-IP': ip },
+    body: JSON.stringify({ password: 'wrong-again' }),
+  });
+  assert.equal(blocked.status, 429);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(barkHits.length, 1, '锁定期内不重复告警');
+});
+
+test('/api/version 提示未配置 LOGIN_LIMITER 与密钥回退', async (t) => {
+  const h = await createHarness({ bindings: { INTERNAL_SECRET: '', SESSION_SECRET: '' } });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const res = await h.fetch('/api/version', { headers: { Cookie: cookie } });
+  const data = await res.json();
+  const text = (data.warnings || []).join('\n');
+  assert.match(text, /LOGIN_LIMITER/);
+  assert.match(text, /回退到 ADMIN_TOKEN/);
+  // 默认 harness 配了 INTERNAL_SECRET / SESSION_SECRET，这里被显式清空，所以应出现回退提示
+  assert.match(text, /INTERNAL_SECRET/);
+});

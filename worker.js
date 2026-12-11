@@ -5753,6 +5753,9 @@ async function checkAdmin(request, env, { allowPassword = false, allowInternal =
 
 const LOGIN_MAX_ATTEMPTS = 5;
 const LOGIN_WINDOW_SEC = 600;
+// 全局失败计数：分布式尝试能绕开单 IP 限制，但绕不开总数
+const LOGIN_GLOBAL_MAX = 50;
+const LOGIN_GLOBAL_WINDOW_SEC = 3600;
 
 /** 限流按 IP 聚合：IPv6 收拢到 /64，避免轮换地址后缀绕过登录失败计数 */
 function rateLimitIp(ip) {
@@ -5800,19 +5803,56 @@ async function edgeLoginLimit(env, ip) {
 }
 
 async function recordLoginFailure(env, ip) {
-  if (!env.KV || !ip) return;
+  if (!env.KV || !ip) return { ipLocked: false, globalAlert: false, globalCount: 0 };
   const key = `ratelimit:login:${rateLimitIp(ip)}`;
+  let ipLocked = false;
   try {
     const raw = await env.KV.get(key);
     const data = raw ? JSON.parse(raw) : { count: 0 };
+    const wasLocked = !!data.lockedUntil;
     data.count = (data.count || 0) + 1;
     if (data.count >= LOGIN_MAX_ATTEMPTS) {
       data.lockedUntil = Date.now() + LOGIN_WINDOW_SEC * 1000;
+      ipLocked = !wasLocked;
     }
     await env.KV.put(key, JSON.stringify(data), { expirationTtl: LOGIN_WINDOW_SEC + 60 });
   } catch {
     /* 限流记录写入失败不影响登录流程本身 */
   }
+
+  // 全局计数：分布式尝试能绕开单 IP 限制，但绕不开总数。
+  // 只告警不冻结——冻结等于给未鉴权攻击者一个「一键把管理员锁在门外」的开关。
+  let globalAlert = false;
+  let globalCount = 0;
+  try {
+    const gKey = 'ratelimit:login:__global__';
+    const raw = await env.KV.get(gKey);
+    const data = raw ? JSON.parse(raw) : { count: 0, alerted: false };
+    data.count = (data.count || 0) + 1;
+    globalCount = data.count;
+    if (data.count >= LOGIN_GLOBAL_MAX && !data.alerted) {
+      data.alerted = true;
+      globalAlert = true;
+    }
+    await env.KV.put(gKey, JSON.stringify(data), { expirationTtl: LOGIN_GLOBAL_WINDOW_SEC });
+  } catch {
+    /* 全局计数写失败不影响登录 */
+  }
+  return { ipLocked, globalAlert, globalCount };
+}
+
+/** 登录异常告警：走全部已配置渠道，不受「只在失败时发」限制 */
+async function sendAdminAlert(env, title, text) {
+  const ch = await notifyChannels(env);
+  const jobs = [];
+  if (ch.telegram) jobs.push(sendTelegram(ch.telegram, text));
+  if (ch.qq) jobs.push(sendQQ(env, ch.qq, text));
+  if (ch.bark) jobs.push(sendBark(ch.bark, title, text));
+  if (ch.email) jobs.push(sendCloudflareEmail(ch.email, title, text));
+  if (!jobs.length) return { skipped: true };
+  const out = await Promise.allSettled(jobs);
+  const errors = out.filter((r) => r.status === 'rejected').map((r) => redactNotifyError(env, String(r.reason && r.reason.message || r.reason)));
+  return errors.length ? { errors } : { ok: true };
 }
 
 async function clearLoginRate(env, ip) {
@@ -11383,7 +11423,17 @@ export default {
           if (!a.ok) {
             // 只有确实提交了密码（body 或 Header）的失败才进入密码错误桶；
             // 未鉴权 GET / 空密码 / 纯 Cookie 探测不应能被跨站请求用来锁死管理员。
-            if (triedPassword) await recordLoginFailure(env, ip);
+            if (triedPassword) {
+              const rec = await recordLoginFailure(env, ip);
+              if (rec.ipLocked || rec.globalAlert) {
+                const lines = ['控制台登录异常'];
+                if (rec.ipLocked) lines.push('来源 IP 已被锁定 10 分钟：' + (ip || '未知'));
+                if (rec.globalAlert) lines.push('最近 1 小时全局登录失败 ' + rec.globalCount + ' 次（阈值 ' + LOGIN_GLOBAL_MAX + '）');
+                ctx.waitUntil(
+                  sendAdminAlert(env, '⚠️ 控制台登录异常', lines.join('\n')).catch(() => {}),
+                );
+              }
+            }
             return json({ error: triedPassword ? '登录密码不正确' : '请输入登录密码' }, 401);
           }
           await clearLoginRate(env, ip);
@@ -11433,8 +11483,20 @@ export default {
         const weak = ['ADMIN_TOKEN', 'CRON_SECRET', 'INTERNAL_SECRET', 'SESSION_SECRET']
           .filter((k) => {
             const v = String(env[k] || '');
-            return v && v.length < 12;
+            // 登录口令是唯一能直接进控制台的因子，阈值提高到 20
+            return v && v.length < (k === 'ADMIN_TOKEN' ? 20 : 12);
           });
+        const warnings = [];
+        if (weak.length) {
+          warnings.push('以下密钥长度不足（ADMIN_TOKEN 建议 ≥20，其余 ≥12），建议换成更长的随机值：' + weak.join('、'));
+        }
+        const fallback = ['INTERNAL_SECRET', 'SESSION_SECRET'].filter((k) => !String(env[k] || '').trim());
+        if (fallback.length) {
+          warnings.push('未配置 ' + fallback.join('、') + '：会回退到 ADMIN_TOKEN，一个口令同时承担登录、会话签名与内部调用三种用途');
+        }
+        if (!(env.LOGIN_LIMITER && typeof env.LOGIN_LIMITER.limit === 'function')) {
+          warnings.push('未配置 LOGIN_LIMITER 边缘限流：登录防爆破只依赖最终一致的 KV 计数，跨边缘并发可以多试几次');
+        }
         let lastCron = null;
         try {
           const raw = env.KV ? await env.KV.get('system:cron:last') : null;
@@ -11451,9 +11513,7 @@ export default {
           metrics: {
             enabled: !!(env.METRICS && typeof env.METRICS.writeDataPoint === 'function'),
           },
-          warnings: weak.length
-            ? ['以下密钥长度不足 12 个字符，建议换成更长的随机值：' + weak.join('、')]
-            : [],
+          warnings,
           overrides: {
             qoder: ['QODER_CLIENT_VERSION', 'QODER_CLIENT_VERSION_CN', 'QODER_CLIENT_VERSION_INTL'],
             doubao: ['无：账号记录里的旧 clientVersion 已忽略，统一用 UPSTREAM_VERSIONS.doubao'],
