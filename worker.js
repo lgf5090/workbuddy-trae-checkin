@@ -8270,6 +8270,12 @@ function failBadge(a){
 function bjToday(){
   return new Date(Date.now() + 8*3600e3).toISOString().slice(0,10);
 }
+/* 服务端返回的「今天」：客户端时钟有偏差时，跨天判断会提前或推迟，
+   所以数据层一律优先用列表接口给的 today，客户端时钟只用来发现「可能跨天了」。 */
+let serverToday = '';
+function todayStr(){
+  return serverToday || bjToday();
+}
 
 function tagTrae(a, now){
   if(a.signedToday) return '<span class="tag t-ok">已签</span>';
@@ -9233,7 +9239,7 @@ function refreshAccountInfo(p, id){
         if(d.credits != null){ merged.credits = d.credits; hasLive = true; }
       }
       renderAccountInfoRows(p, merged, hasLive
-        ? '已刷新 · ' + (d.fetchedAt || bjToday())
+        ? '已刷新 · ' + (d.fetchedAt || todayStr())
         : '已刷新 · 该平台未返回余额/签到字段');
     })
     .catch(function(e){ if (msg) msg.textContent = '查询失败：' + (e.message || e); });
@@ -9710,7 +9716,7 @@ function noteRunResult(p, r){
   if(st !== 'checked' && st !== 'already' && st !== 'skipped') return;
   const at = Date.now();
   recentSign.set(p + '|' + r.id, {
-    date: bjToday(),
+    date: todayStr(),
     state: st,
     points: r.points,
     streak: r.streak,
@@ -9732,12 +9738,19 @@ function applyLiveNumbers(p, a, r){
 }
 function mergeRecentSigns(p, d){
   if(!d || !Array.isArray(d.accounts)) return;
-  const today = bjToday(), now = Date.now();
+  if(d.today) serverToday = d.today;
+  const today = todayStr(), now = Date.now();
+  const seen = new Set();
   d.accounts.forEach(function(a){
     const k = p + '|' + a.id, o = recentSign.get(k);
     if(!o) return;
+    seen.add(k);
     if(now - o.at > 10*60e3 || o.date !== today){ recentSign.delete(k); return; }
     if(a.signedToday){ recentSign.delete(k); return; }
+    // 服务端已经有比本地记录更新的运行结果时以服务端为准：
+    // 例如 pending 回查后变成 error，再拿 10 分钟内的本地乐观状态盖成「已签」会误导用户。
+    const serverAt = a.lastRun ? Date.parse(String(a.lastRun).replace(' +08:00', '+08:00')) : 0;
+    if(serverAt && Number.isFinite(serverAt) && serverAt > o.at){ recentSign.delete(k); return; }
     a.signedToday = true;
     a.lastOkDate = o.date;
     if(!a.lastState || a.lastState === 'new'){
@@ -9748,6 +9761,11 @@ function mergeRecentSigns(p, d){
     if(o.points != null && Number(o.points) > 0) a.lastCredit = o.points;
     applyLiveNumbers(p, a, o);
     a.lastRun = o.lastRun;
+  });
+  // 列表里已经消失的账号（被删除）不要一直留在本地乐观表里
+  const prefix = p + '|';
+  Array.from(recentSign.keys()).forEach(function(k){
+    if(k.indexOf(prefix) === 0 && !seen.has(k)) recentSign.delete(k);
   });
 }
 function renderPlatform(p, d){
@@ -9766,7 +9784,7 @@ function applyRunResultLocal(p, r){
   const st = String(r.state || '');
   if(st === 'checked' || st === 'already' || st === 'skipped'){
     a.signedToday = true;
-    a.lastOkDate = bjToday();
+    a.lastOkDate = todayStr();
     if(st !== 'skipped') a.lastState = st;
     else if(!a.lastState || a.lastState === 'new') a.lastState = 'already';
     if(r.msg) a.lastMsg = r.msg;
@@ -9820,6 +9838,7 @@ function load(p){
   return api(API_URL.list[p])
     .then(function(d){
       if(seq !== loadSeq[p]) return;
+      if(d && d.today) serverToday = d.today;
       mergeRecentSigns(p, d);
       renderPlatform(p, d);
       renderStat();
@@ -10638,7 +10657,7 @@ $('#backupExport').onclick = function(){
       const blob = new Blob([JSON.stringify(envelope)], { type:'application/json' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = 'signin-backup-' + bjToday() + '.json';
+      a.download = 'signin-backup-' + todayStr() + '.json';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
