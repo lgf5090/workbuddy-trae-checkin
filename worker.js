@@ -955,14 +955,15 @@ function makePlatformKit(spec) {
    */
   async function selfRunBatch(origin, env, ids, force) {
     const path = selfPrefix + '/api/run-batch';
-    const token = await signSelfToken(env, 'POST', path);
+    const bodyText = JSON.stringify({ ids, force, stats: false });
+    const token = await signSelfToken(env, 'POST', path, bodyText);
     if (!token) throw new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
     const res = await fetchWithTimeout(
       origin + path,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
-        body: JSON.stringify({ ids, force, stats: false }),
+        body: bodyText,
       },
       runBatchTimeoutMs(env),
       selfFetchImpl(env)
@@ -5601,11 +5602,17 @@ function internalSecret(env) {
  * 令牌绑定「方法 + 路径 + 过期时间」，有效期 60 秒且不能跨路径复用；
  * 即使 WORKER_URL 配错、请求被转发到别处，泄露的也只是一枚很快失效的签名。
  */
-async function signSelfToken(env, method, path, ttlMs = 60000) {
+/** 请求体摘要：把 body 绑进内部令牌签名，防止同一路径的令牌被换成别的参数重放 */
+async function bodyDigest(text) {
+  const buf = await crypto.subtle.digest('SHA-256', _enc.encode(String(text || '')));
+  return b64urlEncode(new Uint8Array(buf)).slice(0, 32);
+}
+
+async function signSelfToken(env, method, path, bodyText = '', ttlMs = 60000) {
   const secret = internalSecret(env);
   if (!secret) return '';
   const exp = Date.now() + Math.max(5000, Math.min(Number(ttlMs) || 60000, 300000));
-  const msg = 'v1|' + exp + '|' + String(method).toUpperCase() + '|' + String(path);
+  const msg = 'v1|' + exp + '|' + String(method).toUpperCase() + '|' + String(path) + '|' + (await bodyDigest(bodyText));
   const key = await crypto.subtle.importKey('raw', _enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, _enc.encode(msg)));
   return 'v1.' + exp + '.' + b64urlEncode(sig);
@@ -5620,7 +5627,14 @@ async function verifySelfToken(env, request) {
   const exp = Number(parts[1]);
   if (!Number.isFinite(exp) || exp <= Date.now() - 5000 || exp > Date.now() + 300000) return false;
   const url = new URL(request.url);
-  const msg = 'v1|' + parts[1] + '|' + String(request.method || 'GET').toUpperCase() + '|' + url.pathname;
+  // 令牌绑定请求体：用 clone 读一份，不影响后续 handler 自己 readBody
+  let bodyText = '';
+  try {
+    bodyText = await request.clone().text();
+  } catch {
+    return false;
+  }
+  const msg = 'v1|' + parts[1] + '|' + String(request.method || 'GET').toUpperCase() + '|' + url.pathname + '|' + (await bodyDigest(bodyText));
   const key = await crypto.subtle.importKey('raw', _enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, _enc.encode(msg)));
   return safeEqual(b64urlEncode(sig), parts[2]);

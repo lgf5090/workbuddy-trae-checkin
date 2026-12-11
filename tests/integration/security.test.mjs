@@ -53,30 +53,35 @@ test('非法 region 不会生成 undefined 授权地址', async (t) => {
   }
 });
 
-test('run-one 只接受绑定路径的短时 HMAC 令牌，明文 INTERNAL_SECRET 不再可用', async (t) => {
+test('run-one 只接受绑定路径与请求体的短时 HMAC 令牌，明文 INTERNAL_SECRET 不再可用', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());
   await h.seedAccount('trae', { id: 'hmac-1', label: 'HMAC 测试号', lastState: 'new' });
 
+  const body = JSON.stringify({ id: 'hmac-1' });
   const post = (headers) => h.fetch('/trae/api/run-one', {
     method: 'POST',
     headers: { ...headers, 'content-type': 'application/json' },
-    body: JSON.stringify({ id: 'hmac-1' }),
+    body,
   });
 
   // 明文口令不再被接受
   assert.equal((await post({ 'X-Admin-Token': INTERNAL_SECRET })).status, 401);
 
   // 签给了别的路径，不能跨路径复用
-  const wrongPath = await internalToken(INTERNAL_SECRET, 'POST', '/wb/api/run-one');
+  const wrongPath = await internalToken(INTERNAL_SECRET, 'POST', '/wb/api/run-one', body);
   assert.equal((await post({ 'X-Internal-Token': wrongPath })).status, 401);
 
   // 已过期
-  const expired = await internalToken(INTERNAL_SECRET, 'POST', '/trae/api/run-one', Date.now() - 60000);
+  const expired = await internalToken(INTERNAL_SECRET, 'POST', '/trae/api/run-one', body, Date.now() - 60000);
   assert.equal((await post({ 'X-Internal-Token': expired })).status, 401);
 
+  // 签给了别的请求体：截获的令牌不能换成另一个账号 id 重放
+  const wrongBody = await internalToken(INTERNAL_SECRET, 'POST', '/trae/api/run-one', JSON.stringify({ id: 'other' }));
+  assert.equal((await post({ 'X-Internal-Token': wrongBody })).status, 401);
+
   // 正确的令牌通过鉴权，业务错误也返回 200
-  const good = await internalToken(INTERNAL_SECRET, 'POST', '/trae/api/run-one');
+  const good = await internalToken(INTERNAL_SECRET, 'POST', '/trae/api/run-one', body);
   const res = await post({ 'X-Internal-Token': good });
   assert.equal(res.status, 200);
   const data = await res.json();

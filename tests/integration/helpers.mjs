@@ -132,8 +132,11 @@ export function futureJwt(payload = {}) {
 }
 
 /** 按 worker 的规则签一枚内部自请求令牌，用于直接验证 run-one 的 HMAC 鉴权 */
-export async function internalToken(secret, method, path, exp = Date.now() + 60000) {
-  const msg = 'v1|' + exp + '|' + String(method).toUpperCase() + '|' + path;
+export async function internalToken(secret, method, path, bodyText = '', exp = Date.now() + 60000) {
+  const digest = Buffer.from(
+    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(bodyText || ''))),
+  ).toString('base64url').slice(0, 32);
+  const msg = 'v1|' + exp + '|' + String(method).toUpperCase() + '|' + path + '|' + digest;
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(msg)));
   return 'v1.' + exp + '.' + Buffer.from(sig).toString('base64url');
