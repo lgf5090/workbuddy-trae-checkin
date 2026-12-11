@@ -457,3 +457,30 @@ test('Trae 回调不带 loginTraceID 时只接受 2 分钟内发起的会话', a
   const withTrace = await claim(started.trace);
   assert.equal(withTrace.status, 502, '带 loginTraceID 的旧会话仍应继续走换令牌流程');
 });
+
+test('父调用子请求预算用完后，剩余分片标记为 busy 而不是整次失败', async (t) => {
+  const h = await createHarness({
+    bindings: { RUN_BATCH_SIZE: '1', RUN_PARENT_SUBREQ_BUDGET: '2' },
+    outbound: traeMock(),
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  for (let i = 0; i < 5; i++) {
+    await h.seedAccount('trae', {
+      id: 'budget-' + i,
+      label: '预算号 ' + i,
+      deviceId: '12345678901234' + i,
+      accessToken: futureJwt({ sub: 'budget' + i }),
+      refreshToken: 'rt',
+      lastState: 'new',
+    });
+  }
+
+  const res = await h.fetch('/trae/api/run', { method: 'POST', headers: cookieHeader(cookie) });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.accounts, 5);
+  const busy = data.results.filter((r) => r.state === 'busy');
+  assert.equal(busy.length, 3, '只应发出 2 个分片，剩余 3 个账号标记为 busy');
+  assert.ok(busy.every((r) => /子请求预算/.test(r.msg || '')), 'busy 原因应说明是子请求预算');
+});

@@ -223,6 +223,18 @@ function runBatchTimeoutMs(env) {
   return Math.max(90000, Math.min(runBudgetMs(env), 240000));
 }
 
+/**
+ * 父调用一次运行最多发多少个分片自请求。
+ * 免费版单次调用只有 50 个子请求：每个分片 1 个，通知最多 4 渠道 × 重试 1 次 = 8 个，
+ * 还要给统计与兜底留余量，所以默认 40。超过后剩余分片标记为 busy，留到下一轮，
+ * 而不是让父调用在「Too many subrequests」里整片失败。
+ */
+const RUN_PARENT_SUBREQ_BUDGET = 40;
+function runParentSubreqBudget(env) {
+  const n = Number(env && env.RUN_PARENT_SUBREQ_BUDGET);
+  return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), 200) : RUN_PARENT_SUBREQ_BUDGET;
+}
+
 /** 带超时的 fetch：自请求这一跳也要有上限，否则一个账号卡住会拖死整批 */
 async function fetchWithTimeout(url, init = {}, timeoutMs = 30000, fetchImpl = fetch) {
   const ctrl = new AbortController();
@@ -1055,6 +1067,8 @@ function makePlatformKit(spec) {
     const batch = runBatchSize(env, platform);
     for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
     let fallbackUsed = false;
+    const parentBudget = runParentSubreqBudget(env);
+    let dispatched = 0;
 
     const grouped = await runPool(chunks, 2, async (chunk) => {
       if (Date.now() >= deadline) {
@@ -1065,7 +1079,20 @@ function makePlatformKit(spec) {
           msg: '本次运行时间预算已到，留到下一轮',
         }));
       }
+      if (dispatched >= parentBudget) {
+        // 父调用的子请求预算用完了：继续发分片只会让整次调用在
+        // 「Too many subrequests」里失败，剩余账号明确标记为待处理。
+        logEvent(env, 'warn', 'self_request.budget', { platform, accounts: chunk.length, budget: parentBudget });
+        recordMetric(env, 'self_request', [platform, 'budget'], [chunk.length]);
+        return chunk.map((meta) => ({
+          id: meta.id,
+          label: (meta.metadata && meta.metadata.label) || meta.id,
+          state: 'busy',
+          msg: '本次运行的子请求预算已到，留到下一轮',
+        }));
+      }
       const ids = chunk.map((meta) => meta.id);
+      dispatched++;
       try {
         const got = await selfRunBatch(origin, env, ids, force);
         const byId = new Map(got.map((r) => [String(r && r.id), r]));
@@ -5441,6 +5468,7 @@ function traeEnv(env) {
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
     RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
+    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
     LOG_LEVEL: env.LOG_LEVEL,
     METRICS: env.METRICS,
     SELF: env.SELF,
@@ -5459,6 +5487,7 @@ function wbEnv(env) {
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
     RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
+    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
     LOG_LEVEL: env.LOG_LEVEL,
     METRICS: env.METRICS,
     SELF: env.SELF,
@@ -5477,6 +5506,7 @@ function qoderEnv(env) {
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
     RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
+    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
     LOG_LEVEL: env.LOG_LEVEL,
     METRICS: env.METRICS,
     SELF: env.SELF,
@@ -5518,6 +5548,7 @@ function doubaoEnv(env) {
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
     RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
+    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
     LOG_LEVEL: env.LOG_LEVEL,
     METRICS: env.METRICS,
     SELF: env.SELF,
