@@ -2853,7 +2853,12 @@ const __mod = {
   /** Cloudflare Cron Trigger 到点自动跑 */
 };
 
-return { fetch: __mod.fetch, __test: { importPrivateKey } };
+return {
+  fetch: __mod.fetch,
+  // 备份导入用：走 kit 的 putAccount，metadata 与去重索引一起写，且不会复活已删除的账号
+  importAccount: (env, acct) => kit.putAccount(env, acct),
+  __test: { importPrivateKey },
+};
 })();
 
 
@@ -3560,7 +3565,11 @@ const __mod = {
 };
 
 
-return { fetch: __mod.fetch };
+return {
+  fetch: __mod.fetch,
+  // 备份导入用：走 kit 的 putAccount，metadata 与去重索引一起写，且不会复活已删除的账号
+  importAccount: (env, acct) => kit.putAccount(env, acct),
+};
 })();
 
 
@@ -4706,7 +4715,12 @@ const __mod = {
   /** Cloudflare Cron Trigger 到点自动跑 */
 };
 
-return { fetch: __mod.fetch, __test: { machineIdentityFor } };
+return {
+  fetch: __mod.fetch,
+  // 备份导入用：走 kit 的 putAccount，metadata 与去重索引一起写，且不会复活已删除的账号
+  importAccount: (env, acct) => kit.putAccount(env, acct),
+  __test: { machineIdentityFor },
+};
 })();
 
 
@@ -5446,7 +5460,11 @@ const __mod = {
 
 };
 
-return { fetch: __mod.fetch };
+return {
+  fetch: __mod.fetch,
+  // 备份导入用：走 kit 的 putAccount，metadata 与去重索引一起写，且不会复活已删除的账号
+  importAccount: (env, acct) => kit.putAccount(env, acct),
+};
 })();
 
 
@@ -6336,28 +6354,66 @@ async function exportAllAccounts(env) {
 }
 
 /** 导入账号：按 id 覆盖写入当前 MASTER_KEY，并清掉删除 tombstone；metadata 由列表渐进重建 */
-async function importAllAccounts(env, accounts) {
+/** 单次导入最多处理多少条：一次调用里解密 + 重新加密太多条会吃掉 10ms CPU 预算 */
+const IMPORT_BATCH = 100;
+
+/**
+ * 导入账号。
+ * - 走各平台 kit 的 putAccount：metadata 与去重索引一起写，导入后第一次打开列表
+ *   就不用再全量解密；也不会复活 tombstone 标记为已删除的账号。
+ * - 分批：一次调用只处理 limit 条，返回 next 游标由前端循环调用，
+ *   避免单次调用超过 KV 操作数上限或触发 1102。
+ * - dryRun：只读预览「将新增 / 覆盖 / 跳过」，不写任何数据。
+ */
+async function importAllAccounts(env, accounts, { dryRun = false, offset = 0, limit = IMPORT_BATCH } = {}) {
   if (!env.KV) throw new Error('未绑定 KV');
   if (!String(env.MASTER_KEY || '').trim()) throw new Error('缺少 MASTER_KEY');
-  const out = {};
-  for (const [platform, prefix, info] of REKEY_PLATFORMS) {
+  const mods = new Map(platformModules(env).map(([k, mod, e]) => [k, { mod, e }]));
+  const flat = [];
+  for (const [platform] of REKEY_PLATFORMS) {
     const rows = Array.isArray(accounts && accounts[platform]) ? accounts[platform] : [];
-    const st = { imported: 0, skipped: 0, failed: 0 };
-    for (const raw of rows.slice(0, 2000)) {
-      if (!raw || typeof raw !== 'object') { st.failed++; continue; }
-      const id = String(raw.id || '').trim().slice(0, 80);
-      if (!id) { st.failed++; continue; }
-      const obj = { ...raw, id, enabled: raw.enabled !== false };
-      try {
-        const sealed = await _sealRecord(env.MASTER_KEY, info, obj, 'acct:' + id);
-        await env.KV.put(prefix + 'acct:' + id, sealed);
-        await env.KV.delete(prefix + 'deleted:' + id).catch(() => null);
-        st.imported++;
-      } catch {
-        st.failed++;
+    for (const raw of rows) flat.push({ platform, raw });
+  }
+  const total = flat.length;
+  const from = Math.max(0, Math.floor(Number(offset) || 0));
+  const slice = flat.slice(from, from + Math.max(1, Math.floor(Number(limit) || IMPORT_BATCH)));
+  const out = {
+    dryRun,
+    total,
+    offset: from,
+    processed: slice.length,
+    next: from + slice.length < total ? from + slice.length : null,
+    platforms: {},
+  };
+  const bucket = (p) => (out.platforms[p] = out.platforms[p] || {
+    imported: 0, created: 0, overwritten: 0, skipped: 0, failed: 0,
+  });
+  for (const { platform, raw } of slice) {
+    const st = bucket(platform);
+    if (!raw || typeof raw !== 'object') { st.failed++; continue; }
+    const id = String(raw.id || '').trim().slice(0, 80);
+    if (!id) { st.failed++; continue; }
+    const obj = { ...raw, id, enabled: raw.enabled !== false };
+    const m = mods.get(platform);
+    const prefix = (REKEY_PLATFORMS.find(([p]) => p === platform) || [])[1];
+    if (!m || !prefix || typeof m.mod.importAccount !== 'function') { st.failed++; continue; }
+    try {
+      if (dryRun) {
+        const kv = kvFor(env, prefix);
+        const [exists, deleted] = await Promise.all([
+          kv.get('acct:' + id).catch(() => null),
+          kv.get('deleted:' + id).catch(() => null),
+        ]);
+        if (deleted) st.skipped++;
+        else if (exists) st.overwritten++;
+        else st.created++;
+        continue;
       }
+      const ok = await m.mod.importAccount(m.e, obj);
+      if (ok) st.imported++; else st.skipped++;
+    } catch {
+      st.failed++;
     }
-    out[platform] = st;
   }
   return out;
 }
@@ -10687,6 +10743,25 @@ $('#backupExport').onclick = function(){
     .catch(function(e){ backupMessage('导出失败：' + String(e.message || e)); })
     .then(function(){ btn.disabled = false; });
 };
+/* 导入分两步：先只读预览（新增 / 覆盖 / 跳过），用户确认后再分批写入。
+   一次调用只处理一批账号，前端按 next 游标循环，避免单次调用超过 KV 操作数上限或触发 1102。 */
+function importTotals(platforms){
+  const t = { imported:0, created:0, overwritten:0, skipped:0, failed:0 };
+  Object.keys(platforms || {}).forEach(function(k){
+    const st = platforms[k] || {};
+    Object.keys(t).forEach(function(key){ t[key] += Number(st[key] || 0); });
+  });
+  return t;
+}
+function importLoop(pass, payload, offset, acc, dryRun){
+  return api('/api/accounts/import', { method:'POST', body: JSON.stringify({ passphrase: pass, payload: payload, offset: offset, dryRun: !!dryRun }) })
+    .then(function(r){
+      const t = importTotals(r.platforms);
+      Object.keys(t).forEach(function(k){ acc[k] += t[k]; });
+      if(r.next != null) return importLoop(pass, payload, r.next, acc, dryRun);
+      return acc;
+    });
+}
 $('#backupImport').onclick = function(){
   const pass = backupPassphrase();
   if(!pass){ backupMessage('请输入备份口令'); return; }
@@ -10694,21 +10769,34 @@ $('#backupImport').onclick = function(){
   if(!file){ backupMessage('请先选择备份文件'); return; }
   const btn = this;
   btn.disabled = true;
-  backupMessage('导入中…');
+  backupMessage('读取备份文件…');
+  let payload;
   file.text()
     .then(function(text){
-      let payload;
       try { payload = JSON.parse(text); } catch(e){ throw new Error('文件不是有效 JSON'); }
-      return api('/api/accounts/import', { method:'POST', body: JSON.stringify({ passphrase: pass, payload: payload }) });
+      backupMessage('正在核对导入内容…');
+      return importLoop(pass, payload, 0, { imported:0, created:0, overwritten:0, skipped:0, failed:0 }, true);
     })
-    .then(function(r){
-      const counts = r.platforms || {};
-      const total = Object.keys(counts).reduce(function(s, k){ return s + (counts[k].imported || 0); }, 0);
-      backupMessage('已导入 ' + total + ' 个账号');
-      return loadAll();
+    .then(function(preview){
+      if(!preview.created && !preview.overwritten){
+        backupMessage('没有可导入的账号（新增 0 / 覆盖 0 / 跳过 ' + preview.skipped + ' / 失败 ' + preview.failed + '）');
+        btn.disabled = false;
+        return;
+      }
+      btn.disabled = false;
+      uiConfirm('将新增 ' + preview.created + ' 个、覆盖 ' + preview.overwritten + ' 个、跳过 ' + preview.skipped + ' 个、失败 ' + preview.failed + ' 个账号。\\n覆盖会把备份里的旧令牌写回当前部署（旧令牌可能已被轮换失效），确定继续？', function(){
+        btn.disabled = true;
+        backupMessage('导入中…');
+        importLoop(pass, payload, 0, { imported:0, created:0, overwritten:0, skipped:0, failed:0 }, false)
+          .then(function(acc){
+            backupMessage('已导入 ' + acc.imported + ' 个账号（跳过 ' + acc.skipped + '，失败 ' + acc.failed + '）');
+            return loadAll();
+          })
+          .catch(function(e){ backupMessage('导入失败：' + String(e.message || e)); })
+          .then(function(){ btn.disabled = false; });
+      });
     })
-    .catch(function(e){ backupMessage('导入失败：' + String(e.message || e)); })
-    .then(function(){ btn.disabled = false; });
+    .catch(function(e){ backupMessage('导入失败：' + String(e.message || e)); btn.disabled = false; });
 };
 
 document.querySelectorAll('[data-run]').forEach(function(b){
@@ -11948,7 +12036,12 @@ export default {
         } catch (e) {
           return json({ error: '备份解密失败：' + friendlyError(e) }, 400);
         }
-        return json({ ok: true, platforms: await importAllAccounts(env, payload.accounts) });
+        const result = await importAllAccounts(env, payload.accounts, {
+          dryRun: body.dryRun === true,
+          offset: Math.max(0, Number(body.offset) || 0),
+          limit: Math.max(1, Math.min(Number(body.limit) || IMPORT_BATCH, IMPORT_BATCH)),
+        });
+        return json({ ok: true, ...result });
       }
 
       if (path === '/api/accounts/enable' && method === 'POST') {
