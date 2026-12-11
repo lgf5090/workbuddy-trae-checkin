@@ -6324,6 +6324,31 @@ async function importAllAccounts(env, accounts) {
   return out;
 }
 
+/**
+ * Cron → 平台列表映射。
+ * CRON_PLATFORMS='{"20 2 * * *":["qoder"]}'：只有列出的 Cron 才限定平台，
+ * 没列到的 Cron 跑全部平台；显式给空数组表示这个 Cron 什么都不跑。
+ * 未配置（或 JSON 写坏）时回退到历史硬编码规则：'20 2 * * *' 只跑 Qoder。
+ * 返回 null 表示「全部平台」。
+ */
+function cronPlatforms(env, cron) {
+  const raw = String((env && env.CRON_PLATFORMS) || '').trim();
+  if (raw) {
+    try {
+      const map = JSON.parse(raw);
+      const key = String(cron || '');
+      if (map && typeof map === 'object' && Object.hasOwn(map, key)) {
+        const v = map[key];
+        return Array.isArray(v) ? v.filter((k) => typeof k === 'string') : null;
+      }
+      return null;
+    } catch {
+      /* JSON 写坏就按历史规则 */
+    }
+  }
+  return String(cron || '') === '20 2 * * *' ? ['qoder'] : null;
+}
+
 async function runAll(env, origin, force, keys = null) {
   const startedAt = Date.now();
   const out = {};
@@ -11723,6 +11748,10 @@ export default {
         if (!(env.LOGIN_LIMITER && typeof env.LOGIN_LIMITER.limit === 'function')) {
           warnings.push('未配置 LOGIN_LIMITER 边缘限流：登录防爆破只依赖最终一致的 KV 计数，跨边缘并发可以多试几次');
         }
+        const cronRaw = String(env.CRON_PLATFORMS || '').trim();
+        if (!cronRaw) {
+          warnings.push('未配置 CRON_PLATFORMS：Qoder 专属 Cron 仍按硬编码 "20 2 * * *" 判断，改了 Cron 表达式会导致四个平台全跑');
+        }
         let lastCron = null;
         try {
           const raw = env.KV ? await env.KV.get('system:cron:last') : null;
@@ -11744,6 +11773,14 @@ export default {
             qoder: ['QODER_CLIENT_VERSION', 'QODER_CLIENT_VERSION_CN', 'QODER_CLIENT_VERSION_INTL'],
             doubao: ['无：账号记录里的旧 clientVersion 已忽略，统一用 UPSTREAM_VERSIONS.doubao'],
             trae: ['无：客户端升级后需要改 UPSTREAM_VERSIONS.trae'],
+          },
+          cronPlatforms: {
+            configured: !!cronRaw,
+            // 回显当前映射，改 Cron 表达式时能立刻看出哪个 Cron 会跑哪些平台
+            map: (() => {
+              if (!cronRaw) return { '20 2 * * *': ['qoder'] };
+              try { return JSON.parse(cronRaw); } catch { return null; }
+            })(),
           },
         });
       }
@@ -12028,7 +12065,8 @@ export default {
           // 北京 08:10（UTC 00:10）四个平台全跑；08:40（UTC 00:40）再补跑一轮，
           // 失败/待确认的账号会自动重试，已签的照旧跳过；北京 10:20（UTC 02:20）
           // 只补 Qoder，它的活动 10:00 后才下发。
-          const keys = String(event?.cron || '') === '20 2 * * *' ? ['qoder'] : null;
+          // 映射由 CRON_PLATFORMS 配置；没配时回退到「'20 2 * * *' 只跑 Qoder」。
+          const keys = cronPlatforms(env, cron);
           const result = await runAll(env, origin, false, keys);
           const elapsed = Date.now() - startedAt;
           const notifyErrors = (result.notifyError && result.notifyError.length) || 0;
@@ -12113,6 +12151,7 @@ export const __test = {
   pageAssets,
   runPool,
   withKvLock,
+  cronPlatforms,
   makePlatformKit,
   // 性能缓存测试钩子（只暴露无密钥的内部函数）
   traeImportPrivateKey: Trae.__test.importPrivateKey,

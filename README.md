@@ -39,6 +39,7 @@
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
 | Variable        | `RUN_BUDGET_MS` | （可选）单次批量/Cron 的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮，避免整轮被墙钟限制截断 |
 | Variable        | `RUN_BATCH_SIZE` | （可选）每个分片自请求处理几个账号，默认 6（Trae 默认 4，因为它每账号要打 5~8 个上游请求）；账号重试多、上游慢时可调小，避免单次调用子请求触顶 |
+| Variable        | `CRON_PLATFORMS` | （可选）Cron → 平台映射，JSON 形如 `{"20 2 * * *":["qoder"]}`；只有列出的 Cron 才限定平台，没列到的跑全部平台。不配置时回退到「`20 2 * * *` 只跑 Qoder」的历史规则，改了 Cron 表达式却没配它会导致四个平台全跑。`/api/version` 会回显当前映射 |
 | Variable        | `RUN_BATCH_SIZE_BY_PLATFORM` | （可选）按平台覆盖分片大小，JSON 形如 `{"trae":4,"wb":8}`，优先于 `RUN_BATCH_SIZE` |
 | Variable        | `LOG_LEVEL` | （可选）结构化日志级别：`debug` / `info` / `warn` / `error` / `silent`，默认 `info`；`silent` 关闭 |
 | Analytics Engine 绑定 | `METRICS` | （可选）运行指标数据集；不绑定自动关闭，见「运行指标」 |

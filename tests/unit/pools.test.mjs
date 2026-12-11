@@ -98,3 +98,22 @@ test('mergeFailStreak 先应用状态补丁再累计失败次数', () => {
   const middle = __test.mergeFailStreak({ failStreak: 4 }, 'rate', null);
   assert.equal(middle.next, 4, '限流/待确认不改变失败计数');
 });
+
+test('cronPlatforms：按 CRON_PLATFORMS 映射，未配置时回退历史规则', () => {
+  // 未配置：保持历史行为（10:20 只补 Qoder），改 Cron 表达式会全跑
+  assert.deepEqual(__test.cronPlatforms({}, '20 2 * * *'), ['qoder']);
+  assert.equal(__test.cronPlatforms({}, '25 2 * * *'), null);
+  assert.equal(__test.cronPlatforms({}, '10 0 * * *'), null);
+
+  // 配置后：只有列出的 Cron 限定平台
+  const env = { CRON_PLATFORMS: '{"25 2 * * *":["qoder"],"0 3 * * 1":["trae","wb"]}' };
+  assert.deepEqual(__test.cronPlatforms(env, '25 2 * * *'), ['qoder']);
+  assert.deepEqual(__test.cronPlatforms(env, '0 3 * * 1'), ['trae', 'wb']);
+  assert.equal(__test.cronPlatforms(env, '10 0 * * *'), null, '没列到的 Cron 跑全部平台');
+
+  // 显式空数组：这个 Cron 什么都不跑
+  assert.deepEqual(__test.cronPlatforms({ CRON_PLATFORMS: '{"20 2 * * *":[]}' }, '20 2 * * *'), []);
+
+  // JSON 写坏：回退历史规则
+  assert.deepEqual(__test.cronPlatforms({ CRON_PLATFORMS: 'not-json' }, '20 2 * * *'), ['qoder']);
+});
