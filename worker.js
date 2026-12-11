@@ -8004,6 +8004,9 @@ const PAGE_CSS = `
   .list .thint{color:var(--dim);font-size:11.5px;margin:9px 2px 0;opacity:.85}
   .list-tools{display:flex;gap:8px;align-items:center;margin:0 0 8px}
   .list-tools input{flex:1;min-width:0;padding:7px 10px;font-size:12.5px}
+  /* 移动端排序入口：桌面端有表头可点，≤640px 时 thead 被隐藏，只能靠这个下拉框 */
+  .sort-sel{display:none;flex:0 0 auto;padding:6px 8px;font-size:12.5px;max-width:46%}
+  @media (max-width:640px){ .sort-sel{display:inline-block} }
   .list-count{color:var(--dim);font-size:12px;white-space:nowrap}
   .pager{display:flex;gap:6px;align-items:center;justify-content:flex-end;margin-top:9px;font-size:12px;color:var(--dim)}
   .pager button{padding:3px 8px;font-size:12px}
@@ -8654,7 +8657,7 @@ function renderTrae(d){
   state.data.trae = d;
   $('#lastRun-trae').textContent = lastRunOf(d.accounts);
   $('#cntTrae').textContent = signedCount(d.accounts);
-  const filtered = filterAccounts('trae', d.accounts);
+  const filtered = sortAccounts('trae', filterAccounts('trae', d.accounts));
   refreshListCount('trae', filtered.length, d.accounts.length);
   if(!d.accounts.length){
     box.innerHTML = pendingBanner('trae', d) + brokenBanner('trae', d) + '<div class="empty">还没有账号，右侧扫码添加</div>';
@@ -8707,7 +8710,7 @@ function renderTrae(d){
     + pagerHtml('trae', pg)
     + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
   bindDel();
-  bindSort(box, pg.rows, 'trae');
+  bindSort(box, 'trae');
 }
 
 function renderWb(d){
@@ -8715,7 +8718,7 @@ function renderWb(d){
   state.data.wb = d;
   $('#lastRun-wb').textContent = lastRunOf(d.accounts);
   $('#cntWb').textContent = signedCount(d.accounts);
-  const filtered = filterAccounts('wb', d.accounts);
+  const filtered = sortAccounts('wb', filterAccounts('wb', d.accounts));
   refreshListCount('wb', filtered.length, d.accounts.length);
   if(!d.accounts.length){
     box.innerHTML = pendingBanner('wb', d) + brokenBanner('wb', d) + '<div class="empty">还没有账号，右侧扫码添加</div>';
@@ -8764,7 +8767,7 @@ function renderWb(d){
     + pagerHtml('wb', pg)
     + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
   bindDel();
-  bindSort(box, pg.rows, 'wb');
+  bindSort(box, 'wb');
 }
 
 function renderQoder(d){
@@ -8772,7 +8775,7 @@ function renderQoder(d){
   state.data.qoder = d;
   $('#lastRun-qoder').textContent = lastRunOf(d.accounts);
   $('#cntQoder').textContent = signedCount(d.accounts);
-  const filtered = filterAccounts('qoder', d.accounts);
+  const filtered = sortAccounts('qoder', filterAccounts('qoder', d.accounts));
   refreshListCount('qoder', filtered.length, d.accounts.length);
   if(!d.accounts.length){
     box.innerHTML = pendingBanner('qoder', d) + brokenBanner('qoder', d) + '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>';
@@ -8834,7 +8837,7 @@ function renderQoder(d){
     + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
   bindDel();
   bindMachine();
-  bindSort(box, pg.rows, 'qoder');
+  bindSort(box, 'qoder');
 }
 
 
@@ -9030,105 +9033,83 @@ function refreshBalance(p, id){
     .then(function(){ if(btn) btn.disabled = false; });
 }
 
-/* 表头排序：点击切换 升序 → 降序 → 还原，重新排列 tbody 行 */
-function bindSort(box, accounts, platform){
+/* 排序在数据层做：先排序再分页，排序键直接取原始字段。
+   以前是「先分页、再排当前页的 DOM 行」，用户点「按上次运行降序」看到的只是
+   第 1 页 20 条内部的顺序；而且排序键是从 DOM 文本里解析的，
+   状态列拿到的是「限流 3 分钟」这类展示文案，排序结果并不稳定。 */
+function sortValue(a, key, now){
+  if(key === 'label') return String(a.label || '').toLowerCase();
+  if(key === 'enabled') return a.enabled === false ? 0 : 1;
+  if(key === 'state'){
+    // 与状态标签的视觉顺序一致：已签 → 限流 → 失败 → 今日未签
+    if(a.signedToday) return 0;
+    if(Number(a.cooldownUntil || 0) > now) return 1;
+    if(a.lastState === 'token_dead' || (a.lastState === 'error' && a.ranToday)) return 2;
+    return 3;
+  }
+  if(key === 'lastRun'){
+    const t = a.lastRun ? Date.parse(String(a.lastRun).replace(' +08:00', '+08:00')) : NaN;
+    return Number.isFinite(t) ? t : -Infinity;
+  }
+  const num = Number(a[key]);
+  return Number.isFinite(num) ? num : -Infinity;
+}
+function sortAccounts(p, list){
+  const s = state.sort && state.sort[p];
+  if(!s || !s.key || !s.dir) return list;
+  const now = Date.now();
+  return list.slice().sort(function(x, y){
+    const va = sortValue(x, s.key, now), vb = sortValue(y, s.key, now);
+    if(va < vb) return -s.dir;
+    if(va > vb) return s.dir;
+    return 0;
+  });
+}
+/* 切换排序：升序 → 降序 → 还原；排序变了要回到第 1 页 */
+function toggleSort(p, key, dir){
+  if(!state.sort) state.sort = {};
+  if(typeof dir === 'number'){
+    state.sort[p] = dir === 0 ? null : { key: key, dir: dir };
+  } else {
+    const cur = state.sort[p];
+    const next = cur && cur.key === key ? (cur.dir === 1 ? -1 : cur.dir === -1 ? 0 : 1) : 1;
+    state.sort[p] = next === 0 ? null : { key: key, dir: next };
+  }
+  listPage[p] = 1;
+  if(state.data[p]) renderPlatform(p, state.data[p]);
+}
+/* 表头排序：只负责把当前排序状态画到表头上，点击后走数据层重排 */
+function bindSort(box, platform){
   const table = box.querySelector('table');
   if(!table) return;
   const ths = table.querySelectorAll('th.sortable');
-  const tbody = table.querySelector('tbody');
-  if(!tbody) return;
-  let sortKey = null, sortDir = 0; // 0=none, 1=asc, -1=desc
   if(!state.sort) state.sort = {};
-
-  function getVal(tr, key){
-    const cells = tr.querySelectorAll('td');
-    const idx = Array.from(ths).findIndex(function(th){ return th.dataset.sort === key; });
-    if(idx < 0 || !cells[idx]) return '';
-    const td = cells[idx];
-    const txt = td.textContent.trim();
-    if(key === 'enabled'){
-      const cb = td.querySelector('input[type="checkbox"]');
-      return cb && cb.checked ? 1 : 0;
-    }
-    if(key === 'gain'){
-      const m = txt.match(/[+-]?\\d+/);
-      return m ? Number(m[0]) : -Infinity;
-    }
-    if(key === 'credits' || key === 'totalCredit' || key === 'total' || key === 'streak'){
-      const m = txt.match(/[\\d,]+/);
-      return m ? Number(m[0].replace(/,/g, '')) : -Infinity;
-    }
-    if(key === 'lastRun'){
-      // 显示的是 MM-DD HH:mm，跨年按文本排序会错；用原始 ISO 时间戳比较
-      const a = accounts.find(function(x){ return x.id === tr.dataset.id; });
-      const t = a && a.lastRun ? Date.parse(a.lastRun) : NaN;
-      return Number.isFinite(t) ? t : -Infinity;
-    }
-    if(key === 'state'){
-      const tag = td.querySelector('.tag');
-      if(tag){
-        if(tag.classList.contains('t-ok')) return 'a_' + txt;
-        if(tag.classList.contains('t-warn')) return 'b_' + txt;
-        if(tag.classList.contains('t-bad')) return 'c_' + txt;
-      }
-      return 'd_' + txt;
-    }
-    return txt.toLowerCase();
-  }
-
-  function doSort(key, dir){
-    if(typeof dir === 'number'){
-      sortKey = key;
-      sortDir = dir;
-    } else if(sortKey === key){
-      sortDir = sortDir === 1 ? -1 : sortDir === -1 ? 0 : 1;
-    } else {
-      sortKey = key;
-      sortDir = 1;
-    }
-    state.sort[platform] = sortDir === 0 ? null : { key: sortKey, dir: sortDir };
-    ths.forEach(function(th){
-      th.classList.remove('sort-asc', 'sort-desc');
-      th.setAttribute('aria-sort', 'none');
-    });
-    if(sortDir === 0){ sortKey = null; }
-    else {
-      const activeTh = Array.from(ths).find(function(th){ return th.dataset.sort === key; });
-      if(activeTh){
-        activeTh.classList.add(sortDir === 1 ? 'sort-asc' : 'sort-desc');
-        activeTh.setAttribute('aria-sort', sortDir === 1 ? 'ascending' : 'descending');
-      }
-    }
-    const rows = Array.from(tbody.querySelectorAll('tr'));
-    if(sortDir === 0){
-      rows.sort(function(a, b){ return (a.dataset.origIdx || 0) - (b.dataset.origIdx || 0); });
-    } else {
-      rows.sort(function(a, b){
-        const va = getVal(a, key), vb = getVal(b, key);
-        if(va < vb) return -sortDir;
-        if(va > vb) return sortDir;
-        return 0;
-      });
-    }
-    rows.forEach(function(r){ tbody.appendChild(r); });
-  }
-
-  const rows = Array.from(tbody.querySelectorAll('tr'));
-  rows.forEach(function(r, i){ r.dataset.origIdx = i; });
-
-  // 重新渲染表格后恢复用户之前选的排序，不要每次都重置
   const saved = state.sort[platform];
-  if(saved && saved.key && saved.dir) doSort(saved.key, saved.dir);
 
   ths.forEach(function(th){
+    const key = th.dataset.sort;
+    const active = !!(saved && saved.key === key && saved.dir);
+    th.classList.toggle('sort-asc', active && saved.dir === 1);
+    th.classList.toggle('sort-desc', active && saved.dir === -1);
     th.setAttribute('tabindex', '0');
-    th.setAttribute('role', 'button');
-    th.setAttribute('aria-sort', 'none');
-    th.addEventListener('click', function(){ doSort(th.dataset.sort); });
-    th.addEventListener('keydown', function(ev){
-      if(ev.key === 'Enter' || ev.key === ' '){ ev.preventDefault(); doSort(th.dataset.sort); }
-    });
+    th.setAttribute('aria-sort', active ? (saved.dir === 1 ? 'ascending' : 'descending') : 'none');
+    th.onclick = function(){ toggleSort(platform, key); };
+    th.onkeydown = function(ev){
+      if(ev.key === 'Enter' || ev.key === ' '){ ev.preventDefault(); toggleSort(platform, key); }
+    };
   });
+
+  // 移动端没有表头（≤640px 时 thead 隐藏），用工具栏里的下拉框提供排序入口
+  const sel = document.querySelector('[data-sortsel="' + platform + '"]');
+  if(sel){
+    sel.value = saved && saved.key && saved.dir ? saved.key + ':' + saved.dir : '';
+    sel.onchange = function(){
+      const v = String(sel.value || '');
+      if(!v){ toggleSort(platform, '', 0); return; }
+      const parts = v.split(':');
+      toggleSort(platform, parts[0], Number(parts[1]) || 1);
+    };
+  }
 }
 
 /* 「账户信息」弹层：直接用已经拉到本地的 state.data，不额外打接口、不消耗签到配额 */
@@ -9333,7 +9314,7 @@ function renderDoubao(d){
   state.data.doubao = d;
   $('#lastRun-doubao').textContent = lastRunOf(d.accounts);
   $('#cntDoubao').textContent = signedCount(d.accounts);
-  const filtered = filterAccounts('doubao', d.accounts);
+  const filtered = sortAccounts('doubao', filterAccounts('doubao', d.accounts));
   refreshListCount('doubao', filtered.length, d.accounts.length);
   if(!d.accounts.length){
     box.innerHTML = pendingBanner('doubao', d) + brokenBanner('doubao', d) + '<div class="empty">还没有账号，右侧粘贴 Cookie 添加</div>';
@@ -9386,7 +9367,7 @@ function renderDoubao(d){
     + '<div class="thint">右键行可打开快捷菜单 · 点表头可排序 · 「查询」只读，开启自动领取后才会提交 claim</div>';
   bindDel();
   bindDoubaoOps();
-  bindSort(box, pg.rows, 'doubao');
+  bindSort(box, 'doubao');
 }
 
 function renderStat(){
@@ -11226,7 +11207,7 @@ const PAGE_HTML = `<!DOCTYPE html>
           </div>
           <div class="card">
             <div class="card-head"><h2>Trae 账号</h2><span class="meta" id="lastRun-trae">—</span></div>
-            <div class="list-tools"><input data-search="trae" placeholder="搜索备注 / ID / 状态" aria-label="搜索 Trae 账号"><span class="list-count" id="cntFilter-trae"></span></div>
+            <div class="list-tools"><input data-search="trae" placeholder="搜索备注 / ID / 状态" aria-label="搜索 Trae 账号"><span class="list-count" id="cntFilter-trae"></span><select data-sortsel="trae" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select></div>
             <div class="list" id="list-trae"><div class="empty">加载中…</div></div>
           </div>
         </div>
@@ -11264,7 +11245,7 @@ const PAGE_HTML = `<!DOCTYPE html>
           </div>
           <div class="card">
             <div class="card-head"><h2>WorkBuddy 账号</h2><span class="meta" id="lastRun-wb">—</span></div>
-            <div class="list-tools"><input data-search="wb" placeholder="搜索备注 / ID / 状态" aria-label="搜索 WorkBuddy 账号"><span class="list-count" id="cntFilter-wb"></span></div>
+            <div class="list-tools"><input data-search="wb" placeholder="搜索备注 / ID / 状态" aria-label="搜索 WorkBuddy 账号"><span class="list-count" id="cntFilter-wb"></span><select data-sortsel="wb" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select></div>
             <div class="list" id="list-wb"><div class="empty">加载中…</div></div>
           </div>
         </div>
@@ -11299,7 +11280,7 @@ const PAGE_HTML = `<!DOCTYPE html>
           </div>
           <div class="card">
             <div class="card-head"><h2>Qoder 账号</h2><span class="meta" id="lastRun-qoder">—</span></div>
-            <div class="list-tools"><input data-search="qoder" placeholder="搜索备注 / ID / 地区 / 状态" aria-label="搜索 Qoder 账号"><span class="list-count" id="cntFilter-qoder"></span></div>
+            <div class="list-tools"><input data-search="qoder" placeholder="搜索备注 / ID / 地区 / 状态" aria-label="搜索 Qoder 账号"><span class="list-count" id="cntFilter-qoder"></span><select data-sortsel="qoder" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select></div>
             <div class="list" id="list-qoder"><div class="empty">加载中…</div></div>
           </div>
         </div>
@@ -11331,7 +11312,7 @@ const PAGE_HTML = `<!DOCTYPE html>
           </div>
           <div class="card">
             <div class="card-head"><h2>豆包账号</h2><span class="meta" id="lastRun-doubao">—</span></div>
-            <div class="list-tools"><input data-search="doubao" placeholder="搜索备注 / ID / 类型 / 状态" aria-label="搜索豆包账号"><span class="list-count" id="cntFilter-doubao"></span></div>
+            <div class="list-tools"><input data-search="doubao" placeholder="搜索备注 / ID / 类型 / 状态" aria-label="搜索豆包账号"><span class="list-count" id="cntFilter-doubao"></span><select data-sortsel="doubao" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select></div>
             <div class="list" id="list-doubao"><div class="empty">加载中…</div></div>
           </div>
         </div>

@@ -270,3 +270,46 @@ test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) 
   await expect(page.locator('#cntStats')).toHaveText('10');
   expect(errors).toEqual([]);
 });
+
+test('排序作用于全量数据：降序时第 2 页的最新账号排到第 1 页首位', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  // 让 lastRun 随 i 递增：a20 最新，而它在默认顺序里位于第 2 页
+  state.accounts.forEach((a, i) => {
+    a.lastRun = `${TODAY}T0${Math.floor(i / 10)}:${String(i % 10).padStart(2, '0')}:00 +08:00`;
+  });
+
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+  await expect(page.locator('#list-trae tbody tr').first()).toHaveAttribute('data-id', 'a0');
+
+  const th = page.locator('#list-trae th.sortable[data-sort="lastRun"]');
+  await th.click(); // 升序
+  await expect(page.locator('#list-trae tbody tr').first()).toHaveAttribute('data-id', 'a0');
+  await th.click(); // 降序：全量最新的 a20 应该排到第一位
+  await expect(page.locator('#list-trae tbody tr').first()).toHaveAttribute('data-id', 'a20');
+
+  // 排序后回到第 1 页
+  await expect(page.locator('#list-trae .pager')).toContainText('第 1 / 2 页');
+  expect(errors).toEqual([]);
+});
+
+test('移动端可以用下拉框排序（表头在 ≤640px 时被隐藏）', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.accounts.forEach((a, i) => {
+    a.label = `E2E-${String(20 - i).padStart(2, '0')}`;
+  });
+
+  await page.setViewportSize({ width: 375, height: 800 });
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr').first()).toHaveAttribute('data-id', 'a0');
+
+  const sel = page.locator('[data-sortsel="trae"]');
+  await expect(sel).toBeVisible();
+  await sel.selectOption('label:1');
+  await expect(page.locator('#list-trae tbody tr').first()).toHaveAttribute('data-id', 'a20');
+  expect(errors).toEqual([]);
+});
