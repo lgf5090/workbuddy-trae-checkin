@@ -283,6 +283,60 @@ test('QQ 缓存里的明文 JSON 不再被当作 token 使用', async (t) => {
   assert.equal(tokenHits, 1, '明文缓存必须被忽略，重新换 token');
 });
 
+test('通知发送失败时不落去重标记，渠道恢复后当天仍会补推', async (t) => {
+  const barkHits = [];
+  let barkBroken = true;
+  const outbound = async (request) => {
+    const u = new URL(request.url);
+    if (u.hostname === 'api.trae.cn') {
+      if (u.pathname.endsWith('/checkin_credits/status')) {
+        return jsonResponse({ code: 0, checked_in: false, credits: 150, extra_credits: 50 });
+      }
+      if (u.pathname.endsWith('/checkin_credits/claim')) {
+        return jsonResponse({ code: 1234, message: 'mock upstream fail' });
+      }
+      if (u.pathname.endsWith('/pay/ide_user_ent_usage')) {
+        return jsonResponse({ data: { usage_summary: { total_amount: 100, consumed_amount: 0 } } });
+      }
+    }
+    if (u.hostname === 'api.day.app') {
+      if (barkBroken) return jsonResponse({ code: 500, message: 'boom' }, 500);
+      barkHits.push(JSON.parse(await request.text()));
+      return jsonResponse({ code: 200, message: 'ok' });
+    }
+    return jsonResponse({ error: 'unmocked ' + u.hostname }, 502);
+  };
+  const h = await createHarness({ outbound });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  assert.equal((await saveConfig(h, cookie, {
+    bark: { enabled: true, server: 'https://api.day.app', key: 'bark-key', group: '签到', sound: '', onlyOnFailure: true },
+  })).status, 200);
+  await h.seedAccount('trae', {
+    id: 'trae-notify-retry',
+    label: 'Trae 通知重试号',
+    deviceId: '123456789012345',
+    accessToken: futureJwt({ sub: 'retry' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+  const post = () => h.fetch('/trae/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'trae-notify-retry' }),
+  });
+
+  assert.equal((await (await post()).json()).state, 'error');
+  // Bark 返回 500 时会重试一次，两次都失败；此时不能写去重标记
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.equal(barkHits.length, 0, '渠道故障期间没有送达');
+
+  barkBroken = false;
+  assert.equal((await (await post()).json()).state, 'error');
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(barkHits.length, 1, '渠道恢复后当天仍应补推一次');
+});
+
 test('/cron 定时签到失败时按「只在失败时发」推送 Bark', async (t) => {
   const barkHits = [];
   const h = await createHarness({ outbound: failTraeOutbound(barkHits) });

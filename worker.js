@@ -6106,15 +6106,18 @@ async function runAll(env, origin, force, keys = null) {
   );
   // 通知放在最后：失败只记一笔，不能影响签到结果
   try {
-    // 同一账号当天只推一次失败：08:40 补跑又失败时不再重复推送
-    let failuresFresh = true;
+    // 同一账号当天只推一次失败：08:40 补跑又失败时不再重复推送。
+    // 标记要等至少一个渠道真正发出去之后才写，避免渠道抖动把当天的提醒永久吃掉。
+    let pending = { fresh: 0, keys: [] };
     try {
-      failuresFresh = await markFreshFailures(env, result);
+      pending = await collectFreshFailures(env, result);
     } catch {
-      // 去重失败不能让通知整条跳过，最多多推一次
+      // 去重读取失败：按「都是新的」处理，最多多推一次；没有 key 可落盘，下一轮仍会重试
+      pending = { fresh: 1, keys: [] };
     }
-    const n = await notifyRun(env, result, null, { failuresFresh });
+    const n = await notifyRun(env, result, null, { failuresFresh: pending.fresh > 0 });
     if (n && n.errors) result.notifyError = n.errors;
+    if (n && n.sent > 0) await commitFailureMarks(env, pending.keys);
   } catch (err) {
     result.notifyError = [redactNotifyError(env, String(err.message || err))];
   }
@@ -6894,7 +6897,7 @@ async function notifyRun(env, result, only = null, { failuresFresh = true } = {}
   if (only && only.length) {
     for (const k of Object.keys(ch)) if (!only.includes(k)) delete ch[k];
   }
-  if (!ch.telegram && !ch.qq && !ch.bark && !ch.email) return { skipped: true };
+  if (!ch.telegram && !ch.qq && !ch.bark && !ch.email) return { skipped: true, sent: 0 };
 
   const summary = summarizeResult(result);
   const text = summary.text;
@@ -6944,8 +6947,11 @@ async function notifyRun(env, result, only = null, { failuresFresh = true } = {}
     }
   }
 
-  const errors = (await Promise.all(jobs)).filter(Boolean).map((e) => redactNotifyError(env, e));
+  const outcomes = await Promise.all(jobs);
+  const errors = outcomes.filter(Boolean).map((e) => redactNotifyError(env, e));
   const out = errors.length ? { errors } : { ok: true, channels: Object.keys(ch) };
+  // sent = 真正送达的渠道数；调用方据此决定是否落失败去重标记
+  out.sent = outcomes.length - errors.length;
   if (skippedOnSuccess.length) out.skippedOnSuccess = skippedOnSuccess;
   return out;
 }
@@ -6968,14 +6974,20 @@ function redactNotifyError(env, raw) {
  * 这里只处理 error / token_dead，并且同一账号当天只推一次，避免反复点「重签」刷屏。
  */
 /**
- * 失败推送去重：同一平台、同一账号、同一天只推送一次。
- * 返回 true 表示还有没推送过的失败（平台级错误也算一条）。
+ * 失败推送去重（只读）：同一平台、同一账号、同一天只推送一次。
+ * 返回 { fresh, keys }：fresh 是本次还没推送过的失败条数，keys 是待落盘的标记。
+ * 标记不在这里写：必须等至少一个渠道真正发出去之后由 commitFailureMarks 落盘，
+ * 否则「签到失败 + 通知渠道抖动」这一最需要提醒的场景会静默丢掉当天唯一的一次提醒。
  */
-async function markFreshFailures(env, result) {
+async function collectFreshFailures(env, result) {
   const day = bjDay();
   const store = kvFor(env, 'notify:');
   let fresh = 0;
-  for (const platform of ['trae', 'wb', 'qoder', 'doubao']) {
+  const keys = [];
+  const seen = async (key) => {
+    try { return !!(await store.get(key)); } catch { return false; }
+  };
+  for (const [platform] of platformModules(env)) {
     const d = result && result[platform];
     if (!d) continue;
     const rows = Array.isArray(d.results) ? d.results : [];
@@ -6984,22 +6996,28 @@ async function markFreshFailures(env, result) {
       const id = String(r.id || '').trim();
       if (!id) { fresh++; continue; }
       const key = 'fail:' + platform + ':' + id + ':' + day;
-      const seen = await store.get(key).catch(() => null);
-      if (seen) continue;
-      await store.put(key, '1', { expirationTtl: 3 * 86400 }).catch(() => null);
+      if (await seen(key)) continue;
+      keys.push(key);
       fresh++;
     }
     // 平台整体失败（runAll 里的 d.error）没有账号行，用平台级 key 去重
     if (d.error) {
       const key = 'fail:' + platform + ':__platform__:' + day;
-      const seen = await store.get(key).catch(() => null);
-      if (!seen) {
-        await store.put(key, '1', { expirationTtl: 3 * 86400 }).catch(() => null);
+      if (!(await seen(key))) {
+        keys.push(key);
         fresh++;
       }
     }
   }
-  return fresh > 0;
+  return { fresh, keys };
+}
+
+/** 至少一个通知渠道发送成功后才落去重标记 */
+async function commitFailureMarks(env, keys) {
+  const store = kvFor(env, 'notify:');
+  for (const key of keys || []) {
+    await store.put(key, '1', { expirationTtl: 3 * 86400 }).catch(() => null);
+  }
 }
 
 async function notifyManualFailure(env, platform, res) {
@@ -7025,9 +7043,12 @@ async function notifyManualFailure(env, platform, res) {
     at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     [platform]: { results: bad },
   };
-  // 同一账号当天已经推过就不再重复（反复点「重签」不会刷屏）
-  if (!(await markFreshFailures(env, result))) return;
-  await notifyRun(env, result);
+  // 同一账号当天已经推过就不再重复（反复点「重签」不会刷屏）；
+  // 标记在至少一个渠道发送成功后才落盘，发送失败时下一轮还能再提醒一次。
+  const pending = await collectFreshFailures(env, result);
+  if (!pending.fresh) return;
+  const n = await notifyRun(env, result);
+  if (n && n.sent > 0) await commitFailureMarks(env, pending.keys);
 }
 
 /* ------------------------------------------------------------------ */
