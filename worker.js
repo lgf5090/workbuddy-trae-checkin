@@ -5460,11 +5460,37 @@ function json(data, status = 200, extraHeaders) {
   });
 }
 
-async function readBody(request) {
+const MAX_BODY_BYTES = 1024 * 1024;
+
+async function readBody(request, limit = MAX_BODY_BYTES) {
   try {
-    const raw = await request.text();
-    // 不只信任 Content-Length：chunked 请求也在这里按 UTF-8 字节数截断。
-    if (_enc.encode(raw).length > 1024 * 1024) return {};
+    // 流式读取并在超限时立刻中止：不能先 request.text() 把整个 body 读进内存再判断，
+    // 否则未鉴权的 chunked 请求（/api/ping 在鉴权前就读 body）可以把 isolate 内存撑高。
+    const stream = request.body;
+    if (!stream || typeof stream.getReader !== 'function') {
+      const raw = await request.text();
+      return raw ? JSON.parse(raw) : {};
+    }
+    const reader = stream.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => {});
+        return {};
+      }
+      chunks.push(value);
+    }
+    const buf = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      buf.set(c, off);
+      off += c.byteLength;
+    }
+    const raw = _dec.decode(buf);
     return raw ? JSON.parse(raw) : {};
   } catch {
     return {};
@@ -11200,10 +11226,18 @@ export default {
     const path = url.pathname.replace(/\/+$/, '') || '/';
     const method = request.method.toUpperCase();
 
-    // 请求体上限：所有写接口共用，避免超大 body 直接进 JSON 解析
-    const contentLength = Number(request.headers.get('Content-Length') || 0);
-    if (contentLength > 1024 * 1024) {
-      return json({ error: '请求体过大（上限 1MB）' }, 413);
+    // 请求体上限：所有写接口共用，避免超大 body 直接进 JSON 解析。
+    // Content-Length 缺失（chunked）时交给 readBody 流式限长；存在但不是合法数字时直接拒绝，
+    // 否则 NaN > 上限 恒为 false，预检查会被静默绕过。
+    const clHeader = request.headers.get('Content-Length');
+    if (clHeader !== null) {
+      const contentLength = Number(clHeader);
+      if (!Number.isFinite(contentLength) || contentLength < 0) {
+        return json({ error: 'Content-Length 不合法' }, 400);
+      }
+      if (contentLength > MAX_BODY_BYTES) {
+        return json({ error: '请求体过大（上限 1MB）' }, 413);
+      }
     }
 
     // 只在管理员鉴权通过时记录 origin，避免未鉴权请求（/health、favicon、爬虫）污染
@@ -11272,7 +11306,8 @@ export default {
       // 未鉴权的 /oauth/callback 已移除，避免账号注入与 host SSRF。
 
       if (path === '/api/ping' && (method === 'GET' || method === 'POST')) {
-        // 登录接口在鉴权前只接受很小的 JSON；大包直接拒绝，避免先把内存读满再丢弃
+        // 登录接口在鉴权前只接受很小的 JSON；大包直接拒绝，避免先把内存读满再丢弃。
+        // header 缺失或不可信（chunked）时由 readBody 的流式上限兜底。
         const cl = Number(request.headers.get('content-length') || 0);
         if (Number.isFinite(cl) && cl > 64 * 1024) {
           return json({ error: '登录请求体过大' }, 413);
@@ -11280,7 +11315,7 @@ export default {
         const ip = request.headers.get('CF-Connecting-IP') || '';
         const rl = await checkLoginRate(env, ip);
         if (rl.blocked) return json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429);
-        const body = method === 'POST' ? await readBody(request) : {};
+        const body = method === 'POST' ? await readBody(request, 64 * 1024) : {};
         const pwd = String(body.password || '');
         // Header 里的 X-Admin-Token / Authorization 也是密码候选：
         // 之前只对 POST body 计限流，GET + Header 可以无限猜 ADMIN_TOKEN。
