@@ -271,6 +271,48 @@ test('WorkBuddy 国内版/国际版即使 uid 与 refreshToken 相同也不互�
   assert.deepEqual(list.accounts.map((a) => a.region).sort(), ['cn', 'intl']);
 });
 
+test('WorkBuddy 登录轮询幂等：成功后重复轮询返回同一结果而不是 400', async (t) => {
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/v2/plugin/auth/state') {
+        return jsonResponse({ code: 0, data: { state: 'st-idem', authUrl: 'https://login.example/' } });
+      }
+      if (u.pathname === '/v2/plugin/auth/token') {
+        return jsonResponse({ code: 0, data: { accessToken: futureJwt({ sub: 'idem' }), refreshToken: 'rt-idem' } });
+      }
+      if (u.pathname === '/v2/accounts') {
+        return jsonResponse({ code: 0, data: { accounts: [{ nickname: '幂等号' }] } });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.hostname + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const started = await (await h.fetch('/wb/api/login/start', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ region: 'cn' }),
+  })).json();
+
+  const poll = () => h.fetch('/wb/api/login/poll?state=' + encodeURIComponent(started.state), {
+    headers: cookieHeader(cookie),
+  });
+  const first = await (await poll()).json();
+  assert.equal(first.status, 'ok');
+
+  // 多标签页或在途请求会在会话被删之后再问一次：必须拿到同一份成功结果，
+  // 否则前端会把「登录成功」覆盖成「登录会话已过期」。
+  const second = await poll();
+  assert.equal(second.status, 200, '重复轮询不应返回 400');
+  const again = await second.json();
+  assert.equal(again.status, 'ok');
+  assert.equal(again.id, first.id);
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts.length, 1, '重复轮询不应产生第二条账号');
+});
+
 test('WorkBuddy 冷却期内不再调用上游，直接返回 rate', async (t) => {
   let calls = 0;
   const h = await createHarness({

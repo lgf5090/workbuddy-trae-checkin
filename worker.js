@@ -3274,7 +3274,20 @@ async function handleLoginPoll(request, env) {
   if (!state) return json({ error: '缺少 state' }, 400);
 
   const known = await env.WB_KV.get(`login:${state}`);
-  if (!known) return json({ error: '登录会话已过期，请重新获取二维码' }, 400);
+  if (!known) {
+    // 幂等：成功后会把会话删掉，但多标签页/在途请求仍会再问一次。
+    // 留 5 分钟的成功快照，让重复轮询拿到同一份结果，而不是 400 覆盖掉成功提示。
+    const done = await env.WB_KV.get(`login:done:${state}`);
+    if (done) {
+      try {
+        const d = JSON.parse(done);
+        return json({ status: 'ok', id: d.id, label: d.label, region: d.region });
+      } catch {
+        /* 快照损坏就按过期处理 */
+      }
+    }
+    return json({ error: '登录会话已过期，请重新获取二维码' }, 400);
+  }
 
   // 老会话存的是时间戳字符串，按国内版处理
   let region = REGIONS.cn;
@@ -3296,6 +3309,11 @@ async function handleLoginPoll(request, env) {
     accessToken: r.tokens.accessToken,
     region: region.key,
   });
+  await env.WB_KV.put(
+    `login:done:${state}`,
+    JSON.stringify({ id: acct.id, label: acct.label, region: region.key }),
+    { expirationTtl: 300 },
+  ).catch(() => null);
   await env.WB_KV.delete(`login:${state}`);
   return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key });
 }
@@ -3790,7 +3808,20 @@ async function handleLoginPoll(request, env) {
   if (!nonce) return json({ error: '缺少 nonce' }, 400);
 
   const raw = await env.QODER_KV.get(loginKey(nonce));
-  if (!raw) return json({ error: '授权会话已过期，请重新点「添加账号」' }, 400);
+  if (!raw) {
+    // 幂等：成功后会话被删，但多标签页/在途请求仍会再问一次；
+    // 留 5 分钟的成功快照，重复轮询拿到同一份结果而不是 400。
+    const done = await env.QODER_KV.get(`login:done:${nonce}`);
+    if (done) {
+      try {
+        const d = JSON.parse(done);
+        return json({ status: 'ok', id: d.id, label: d.label, region: d.region });
+      } catch {
+        /* 快照损坏就按过期处理 */
+      }
+    }
+    return json({ error: '授权会话已过期，请重新点「添加账号」' }, 400);
+  }
 
   let sess;
   try {
@@ -3854,6 +3885,11 @@ async function handleLoginPoll(request, env) {
     machineId: sess.machineId,
     region: region.key,
   });
+  await env.QODER_KV.put(
+    `login:done:${nonce}`,
+    JSON.stringify({ id: acct.id, label: acct.label, region: region.key }),
+    { expirationTtl: 300 },
+  ).catch(() => null);
   await env.QODER_KV.delete(loginKey(nonce));
   return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key });
 }
@@ -9838,13 +9874,19 @@ $('#wbQr').onclick = function(){
       btn.disabled = false;
 
       let n = 0;
+      let inflight = false, errs = 0;
       wbTimer = setInterval(function(){
+        // 上游慢于 2.5 秒时不能让多个 poll 同时在途：第一个成功会删掉会话，
+        // 第二个就会拿到 400，把「登录成功」覆盖成报错。
+        if(inflight) return;
         if(n++ > 340){
           stopWbQr();
           $('#wbQrStatus').textContent = '二维码已过期，请点「添加账号」重试';
           return;
         }
+        inflight = true;
         api('/wb/api/login/poll?state=' + encodeURIComponent(wbState)).then(function(r){
+          errs = 0;
           if(r.status === 'ok'){
             stopWbQr();
             if(win && !win.closed){ try { win.close(); } catch(e){} }
@@ -9852,9 +9894,13 @@ $('#wbQr').onclick = function(){
             load('wb');
           }
         }).catch(function(e){
-          stopWbQr();
-          $('#wbQrStatus').textContent = String(e.message || e);
-        });
+          const msg = String(e.message || e);
+          // 会话过期是终态；网络抖动、5xx 容忍 3 次再放弃，否则一次抖动就要重新扫码
+          if(/过期/.test(msg) || ++errs >= 3){
+            stopWbQr();
+            $('#wbQrStatus').textContent = msg;
+          }
+        }).then(function(){ inflight = false; });
       }, 2500);
     })
     .catch(function(e){
@@ -9901,23 +9947,33 @@ function bindQoderAdd(sel, region, regionName){
         btn.disabled = false;
 
         let n = 0;
+        let inflight = false, errs = 0;
         qoderTimer = setInterval(function(){
+          if(inflight) return;
           if(n++ > 340){
             stopQoderQr();
             $('#qoderQrStatus').textContent = '授权超时，请重新点「添加账号（' + regionName + '）」';
             return;
           }
+          inflight = true;
           api('/qoder/api/login/poll?nonce=' + encodeURIComponent(qoderNonce)).then(function(r){
+            errs = 0;
             if(r.status === 'ok'){
               stopQoderQr();
               if(win && !win.closed){ try { win.close(); } catch(e){} }
               $('#qoderQrStatus').textContent = regionName + '登录成功，已保存为「' + r.label + '」';
               load('qoder');
+            }else if(r.status === 'expired'){
+              stopQoderQr();
+              $('#qoderQrStatus').textContent = String(r.error || '授权会话已过期，请重新添加账号');
             }
           }).catch(function(e){
-            stopQoderQr();
-            $('#qoderQrStatus').textContent = String(e.message || e);
-          });
+            const msg = String(e.message || e);
+            if(/过期/.test(msg) || ++errs >= 3){
+              stopQoderQr();
+              $('#qoderQrStatus').textContent = msg;
+            }
+          }).then(function(){ inflight = false; });
         }, 2500);
       })
       .catch(function(e){
