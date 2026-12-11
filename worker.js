@@ -524,6 +524,7 @@ function mergeFailStreak(target, state, patch) {
  *   info       HKDF info 串：决定密文与平台绑定，换平台就解不开
  *   selfPrefix 自请求前缀（'/trae' / '/wb' / '/qoder' / '/doubao'）
  *   signin     (env, acct, { force }) => 签到结果
+ *   skipFast   (acct) => 结果行 | null：今天已完成且无需任何维护时直接返回，省掉账号锁（可选）
  *   fields     (a, now, today) => 平台专属对外字段
  *   listHooks  { extra(env, ctx), patch(account, ctx, extra) } 列表附加信息（可选）
  */
@@ -621,27 +622,36 @@ function makePlatformKit(spec) {
   /** 在账号锁内执行签到：批量、单账号、Cron 本地降级共用同一把锁。 */
   async function runSigninLocked(env, acct, opts = {}) {
     const startedAt = Date.now();
-    const locked = await withAccountLock(env, acct.id, async (fresh) => {
-      if (!fresh) return { id: acct.id, label: acct.label, state: 'error', msg: '账号不存在或已删除' };
-      if (fresh.enabled === false) {
-        return { id: fresh.id, label: fresh.label, state: 'disabled', msg: '账号已停用，本次签到已跳过' };
-      }
-      const r = await signin(env, fresh, opts);
-      // 失败计数也在锁内合并：锁外「读最新→写回」会与并发签到互相覆盖。
-      // signin 已经把最新记录写回 KV，这里只补 failStreak，且只在变化时写。
-      if (r && r.state && r.state !== 'busy') {
-        const latest = await getAccount(env, acct.id).catch(() => null);
-        if (latest) {
-          const { was, next } = mergeFailStreak(latest, r.state);
-          r.failStreak = next;
-          if (next !== was) await putAccount(env, latest);
+    // 快路径：今天已经签过、且平台确认这次不需要任何维护工作时，不拿账号锁。
+    // 锁的 put + delete 是两次 KV 写（delete 也计入写配额），「今日已签、跳过」这条
+    // 最快的路径原本也要付这个代价；账号多了会先撞上免费版每天 1000 次写的上限。
+    const fast = !opts.force && acct && acct.enabled !== false && typeof spec.skipFast === 'function'
+      ? spec.skipFast(acct)
+      : null;
+    let out = fast;
+    if (!out) {
+      const locked = await withAccountLock(env, acct.id, async (fresh) => {
+        if (!fresh) return { id: acct.id, label: acct.label, state: 'error', msg: '账号不存在或已删除' };
+        if (fresh.enabled === false) {
+          return { id: fresh.id, label: fresh.label, state: 'disabled', msg: '账号已停用，本次签到已跳过' };
         }
-      }
-      return r;
-    });
-    const out = locked.busy
-      ? { id: acct.id, label: acct.label, state: 'busy', msg: '另一个任务正在处理该账号' }
-      : locked.value;
+        const r = await signin(env, fresh, opts);
+        // 失败计数也在锁内合并：锁外「读最新→写回」会与并发签到互相覆盖。
+        // signin 已经把最新记录写回 KV，这里只补 failStreak，且只在变化时写。
+        if (r && r.state && r.state !== 'busy') {
+          const latest = await getAccount(env, acct.id).catch(() => null);
+          if (latest) {
+            const { was, next } = mergeFailStreak(latest, r.state);
+            r.failStreak = next;
+            if (next !== was) await putAccount(env, latest);
+          }
+        }
+        return r;
+      });
+      out = locked.busy
+        ? { id: acct.id, label: acct.label, state: 'busy', msg: '另一个任务正在处理该账号' }
+        : locked.value;
+    }
     if (out && out.state) {
       const level = FAIL_STATES.has(out.state)
         ? 'error'
@@ -1799,6 +1809,23 @@ const kit = makePlatformKit({
   info: TRAE_INFO,
   selfPrefix: '/trae',
   signin: (env, acct, opts) => signinOne(env, acct, opts),
+  // 今天已完成、且既不需要作废旧到账值也不需要校准余额时直接跳过（省掉账号锁的两次 KV 写）
+  skipFast: (acct) => {
+    const now = Date.now();
+    if (acct.lastOkDate !== bjDay(now)) return null;
+    if (Number(acct.cooldownUntil || 0) > now) return null;
+    const staleCredit = acct.lastCredit != null && !['balance', 'claim'].includes(String(acct.creditSource || ''));
+    const staleBalance = !acct.balanceAt || now - Number(acct.balanceAt) > 6 * 3600e3;
+    if (staleCredit || staleBalance) return null;
+    return {
+      id: acct.id,
+      label: acct.label,
+      state: 'skipped',
+      msg: '今日已完成',
+      points: acct.lastCredit ?? null,
+      credits: acct.credits ?? null,
+    };
+  },
   // 稳定用户 id：重复扫码先查索引，未命中再回退全量解密（兼容没写索引的老记录）
   indexOf: (a) => [{ kind: 'uid', value: a.uid }],
   fields: (a) => ({
@@ -2805,6 +2832,13 @@ const kit = makePlatformKit({
   info: WB_INFO,
   selfPrefix: '/wb',
   signin: (env, acct, opts) => signinOne(env, acct, opts),
+  // 与 signinOne 的跳过条件保持一致：今天成功过且上一轮不是失败
+  skipFast: (acct) => {
+    const now = Date.now();
+    const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    if (acct.lastOkDate !== today || acct.lastState === 'error') return null;
+    return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成' };
+  },
   // 用户 id 只在同地区内视为同一账号（国内版 / 国际版账号互不相通）
   indexOf: (a) => [{ kind: 'uid:' + regionOf(a.region).key, value: accountUid(a) }],
   fields: (a) => {
@@ -3525,6 +3559,11 @@ const kit = makePlatformKit({
   info: QODER_INFO,
   selfPrefix: '/qoder',
   signin: (env, acct, opts) => signinOne(env, acct, opts),
+  // 与 signinOne 的跳过条件保持一致：只有真的领到过（checked）才允许当天跳过
+  skipFast: (acct) => {
+    if (acct.lastOkDate !== bjDay(Date.now()) || acct.lastState !== 'checked') return null;
+    return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成' };
+  },
   // 同一 userId 只在同地区内视为同一账号（国内版 / 国际版各自授权）
   indexOf: (a) => [{ kind: 'uid:' + regionOf(a.region).key, value: a.userId }],
   fields: (a) => {
@@ -4610,6 +4649,12 @@ const kit = makePlatformKit({
   info: DOUBAO_INFO,
   selfPrefix: '/doubao',
   signin: (env, acct, opts) => signinOne(env, acct, opts),
+  // 与 signinOne 的跳过条件保持一致
+  skipFast: (acct) => {
+    if (acct.lastOkDate !== bjDay(Date.now())) return null;
+    if (!['checked', 'already'].includes(acct.lastState)) return null;
+    return { id: acct.id, label: acct.label, kind: acct.kind, state: 'skipped', msg: '今日已完成' };
+  },
   // Cookie 里的稳定会话 id；两个字段都建索引，查重时先查索引再回退全表
   indexOf: (a) => {
     const p = parseCookie(a.cookie).pairs;

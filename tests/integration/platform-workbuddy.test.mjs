@@ -445,3 +445,31 @@ test('WorkBuddy 签到后状态回查失败时保留原有连签/本期值', asy
   assert.equal(list.accounts[0].streak, 9);
   assert.equal(list.accounts[0].total, 900);
 });
+
+test('今日已签的账号走快路径：账号锁被占用时仍然直接跳过', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  await h.seedAccount('wb', {
+    id: 'wb-fast',
+    label: '快路径号',
+    region: 'cn',
+    accessToken: futureJwt({ sub: 'fast' }),
+    refreshToken: 'rt',
+    lastState: 'checked',
+    lastOkDate: today,
+  });
+
+  // 预先放一把未过期的账号锁：走锁的路径会返回 busy，快路径则直接 skipped
+  await h.kv.put('wb:lock:acct:wb-fast', JSON.stringify({ token: 'other', exp: Date.now() + 60000 }));
+
+  const res = await h.fetch('/wb/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'wb-fast' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'skipped', '今日已签的账号不应为了跳过而抢账号锁');
+});
