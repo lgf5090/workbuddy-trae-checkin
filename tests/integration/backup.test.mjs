@@ -97,3 +97,61 @@ test('备份重复导入是幂等的', async (t) => {
   const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.count, 1);
 });
+
+test('导出口令要求 12 位且包含两类字符', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+
+  for (const bad of ['1234567', 'abcdefghijk', 'aaaaaaaaaaaa', '12345678901']) {
+    const res = await exportBackup(h, cookie, bad);
+    assert.equal(res.status, 400, bad);
+    assert.match((await res.json()).error, /12 个字符/);
+  }
+  const ok = await exportBackup(h, cookie, 'backup-pass-123');
+  assert.equal(ok.status, 200);
+});
+
+test('导入仍接受历史备份的短口令', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('wb', { id: 'wb-old', label: '旧备份', lastState: 'new' });
+
+  // 用旧规则（8 位口令）直接构造一份备份，模拟历史文件
+  const envelope = await __test.encryptBackup({
+    format: 'signin-accounts',
+    createdAt: new Date().toISOString(),
+    accounts: { wb: [{ id: 'wb-old', label: '旧备份', lastState: 'new' }] },
+  }, 'short123');
+
+  const res = await importBackup(h, cookie, envelope, 'short123');
+  assert.equal(res.status, 200, '历史短口令备份仍应能导入');
+});
+
+test('导入拒绝被篡改的 KDF 迭代次数', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const envelope = await (await exportBackup(h, cookie)).json();
+
+  // 攻击者可控的 iterations：超过平台上限必须直接拒绝，不能真的去跑一百万次
+  const tampered = { ...envelope, kdf: { ...envelope.kdf, iterations: 1000000 } };
+  const res = await importBackup(h, cookie, tampered);
+  assert.equal(res.status, 400);
+  assert.match((await res.json()).error, /解密失败/);
+});
+
+test('BACKUP_KDF_ITERATIONS 可配置且被钳制在平台上限内', async (t) => {
+  const h = await createHarness({ bindings: { BACKUP_KDF_ITERATIONS: '250000' } });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const envelope = await (await exportBackup(h, cookie)).json();
+  assert.equal(envelope.kdf.iterations, 100000, '应被钳制到 10 万次上限');
+
+  const h2 = await createHarness({ bindings: { BACKUP_KDF_ITERATIONS: '1' } });
+  t.after(() => h2.dispose());
+  const c2 = await h2.login();
+  const env2 = await (await exportBackup(h2, c2.cookie)).json();
+  assert.equal(env2.kdf.iterations, 10000, '应被钳制到 1 万次下限');
+});

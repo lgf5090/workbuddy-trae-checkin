@@ -6050,9 +6050,29 @@ async function setAllAccountsEnabled(env, ctx, enabled) {
 
 const BACKUP_FORMAT = 'signin-backup-v1';
 const BACKUP_KDF_ITERATIONS = 60000;
+const BACKUP_KDF_MIN_ITERATIONS = 10000;
+const BACKUP_KDF_MAX_ITERATIONS = 100000;
 
+/**
+ * 导出用的迭代次数。默认 6 万：免费版每次调用只有 10ms CPU，PBKDF2 再高就会直接
+ * 1102，备份功能反而不可用；付费版可以用 BACKUP_KDF_ITERATIONS 调到平台上限。
+ */
+function backupIterations(env) {
+  const n = Number(env && env.BACKUP_KDF_ITERATIONS);
+  if (!Number.isFinite(n)) return BACKUP_KDF_ITERATIONS;
+  return Math.min(BACKUP_KDF_MAX_ITERATIONS, Math.max(BACKUP_KDF_MIN_ITERATIONS, Math.floor(n)));
+}
+
+/** 导出时的口令强度：至少 12 位且包含两类字符 */
 function backupPassphraseOk(pass) {
-  return typeof pass === 'string' && pass.length >= 8 && pass.length <= 128;
+  if (typeof pass !== 'string' || pass.length < 12 || pass.length > 128) return false;
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(pass)).length;
+  return classes >= 2;
+}
+
+/** 导入只做长度兜底：历史备份可能是 8 位口令，不能用新规则拒掉 */
+function backupPassphraseLenOk(pass) {
+  return typeof pass === 'string' && pass.length >= 1 && pass.length <= 128;
 }
 
 async function backupKey(passphrase, salt, iterations) {
@@ -6066,10 +6086,14 @@ async function backupKey(passphrase, salt, iterations) {
   );
 }
 
-async function encryptBackup(payload, passphrase) {
+async function encryptBackup(payload, passphrase, iterations = BACKUP_KDF_ITERATIONS) {
+  const iters = Math.min(
+    BACKUP_KDF_MAX_ITERATIONS,
+    Math.max(BACKUP_KDF_MIN_ITERATIONS, Math.floor(Number(iterations) || BACKUP_KDF_ITERATIONS)),
+  );
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await backupKey(passphrase, salt, BACKUP_KDF_ITERATIONS);
+  const key = await backupKey(passphrase, salt, iters);
   const ct = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv, additionalData: _enc.encode(BACKUP_FORMAT) },
     key,
@@ -6077,7 +6101,7 @@ async function encryptBackup(payload, passphrase) {
   );
   return {
     format: BACKUP_FORMAT,
-    kdf: { iterations: BACKUP_KDF_ITERATIONS, salt: b64encode(salt) },
+    kdf: { iterations: iters, salt: b64encode(salt) },
     iv: b64encode(iv),
     data: b64encode(ct),
   };
@@ -6086,7 +6110,9 @@ async function encryptBackup(payload, passphrase) {
 async function decryptBackup(envelope, passphrase) {
   if (!envelope || envelope.format !== BACKUP_FORMAT) throw new Error('备份格式不正确');
   const iterations = Number(envelope.kdf && envelope.kdf.iterations);
-  if (!Number.isFinite(iterations) || iterations < 10000 || iterations > 1000000) {
+  // 上限必须和导出端一致：导入请求里的 iterations 是攻击者可控的，放到 100 万次
+  // 等于给已登录会话一个「一次请求打满 CPU」的开关。
+  if (!Number.isFinite(iterations) || iterations < BACKUP_KDF_MIN_ITERATIONS || iterations > BACKUP_KDF_MAX_ITERATIONS) {
     throw new Error('备份 KDF 参数不正确');
   }
   const key = await backupKey(passphrase, b64decode(envelope.kdf.salt), iterations);
@@ -10328,17 +10354,35 @@ function backupMessage(text){
   const el = document.getElementById('backupMsg');
   if(el) el.textContent = text;
 }
+/** 导出要求：至少 12 位且包含两类字符（与后端 backupPassphraseOk 一致） */
+function backupPassStrong(pass){
+  return pass.length >= 12 && pass.length <= 128
+    && [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter(function(re){ return re.test(pass); }).length >= 2;
+}
 $('#backupOpen').onclick = function(){
   $('#backupModal').hidden = false;
   $('#backupPass').value = '';
+  $('#backupPass').type = 'password';
   $('#backupFile').value = '';
   backupMessage('');
+};
+$('#backupGen').onclick = function(){
+  // 24 位随机口令：不用 Math.random，避免可预测
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const buf = new Uint8Array(24);
+  crypto.getRandomValues(buf);
+  let out = '';
+  for(let i = 0; i < buf.length; i++) out += alphabet[buf[i] % alphabet.length];
+  const input = $('#backupPass');
+  input.value = out;
+  input.type = 'text';
+  backupMessage('已生成 24 位随机口令，请先复制保存再导出');
 };
 $('#backupClose').onclick = function(){ $('#backupModal').hidden = true; };
 $('#backupModal').addEventListener('click', function(ev){ if(ev.target === this) this.hidden = true; });
 $('#backupExport').onclick = function(){
   const pass = backupPassphrase();
-  if(pass.length < 8){ backupMessage('备份口令至少 8 个字符'); return; }
+  if(!backupPassStrong(pass)){ backupMessage('备份口令至少 12 个字符，且要包含两类字符（字母 / 数字 / 符号）'); return; }
   const btn = this;
   btn.disabled = true;
   backupMessage('导出中…');
@@ -10360,7 +10404,7 @@ $('#backupExport').onclick = function(){
 };
 $('#backupImport').onclick = function(){
   const pass = backupPassphrase();
-  if(pass.length < 8){ backupMessage('备份口令至少 8 个字符'); return; }
+  if(!pass){ backupMessage('请输入备份口令'); return; }
   const file = $('#backupFile').files && $('#backupFile').files[0];
   if(!file){ backupMessage('请先选择备份文件'); return; }
   const btn = this;
@@ -11218,7 +11262,7 @@ const PAGE_HTML = `<!DOCTYPE html>
       <div class="nv-body">
         <section class="nv-sec">
           <p class="nv-tip">导出文件包含完整账号凭据（令牌 / Cookie），使用你输入的备份口令加密（PBKDF2 + AES-GCM）。导入到其它部署时输入同一口令即可，不依赖 MASTER_KEY。</p>
-          <div class="nv-row"><span>备份口令</span><input id="backupPass" type="password" placeholder="至少 8 个字符" autocomplete="new-password"></div>
+          <div class="nv-row"><span>备份口令</span><input id="backupPass" type="password" placeholder="至少 12 个字符，含两类字符" autocomplete="new-password"><button type="button" id="backupGen">随机生成</button></div>
           <div class="nv-row"><span>备份文件</span><input id="backupFile" type="file" accept=".json,application/json"></div>
           <p class="nv-tip">导入按账号 ID 覆盖写入；重复导入同一份备份是幂等的。导入后刷新列表即可看到账号。</p>
         </section>
@@ -11545,7 +11589,7 @@ export default {
         if (!a.ok) return a.res;
         const body = await readBody(request);
         if (!backupPassphraseOk(body.passphrase)) {
-          return json({ error: '备份口令至少 8 个字符、最多 128 个字符' }, 400);
+          return json({ error: '备份口令至少 12 个字符，且要包含两类字符（字母 / 数字 / 符号）' }, 400);
         }
         const accounts = await exportAllAccounts(env);
         const counts = {};
@@ -11554,7 +11598,7 @@ export default {
           format: 'signin-accounts',
           createdAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
           accounts,
-        }, String(body.passphrase));
+        }, String(body.passphrase), backupIterations(env));
         return json({ ...envelope, counts });
       }
 
@@ -11562,8 +11606,8 @@ export default {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         const body = await readBody(request);
-        if (!backupPassphraseOk(body.passphrase)) {
-          return json({ error: '备份口令至少 8 个字符、最多 128 个字符' }, 400);
+        if (!backupPassphraseLenOk(body.passphrase)) {
+          return json({ error: '请输入备份口令（1-128 个字符）' }, 400);
         }
         let envelope = body.payload;
         if (typeof envelope === 'string') {
