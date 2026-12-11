@@ -980,10 +980,16 @@ function makePlatformKit(spec) {
   }
 
   /** 本地兜底：只在一个分片内执行，避免父调用把所有账号的上游请求都揽下来 */
-  async function runIdsLocally(env, ids, force) {
+  async function runIdsLocally(env, ids, force, deadline = 0) {
     const results = [];
     for (const id of ids) {
       let label = id;
+      // 兜底路径同样要守预算：分片超时后父调用会本地重跑同一批账号，
+      // 没有 deadline 的话这条路径可以无限超出 runBudgetMs / runBatchTimeoutMs。
+      if (deadline && Date.now() >= deadline) {
+        results.push({ id, label, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
+        continue;
+      }
       try {
         const acct = await getAccount(env, id);
         if (!acct) {
@@ -1011,7 +1017,7 @@ function makePlatformKit(spec) {
     const ignoredIds = all.slice(limit);
     if (!ids.length) return json({ error: '缺少 ids' }, 400);
     const force = body.force === true || body.force === 1 || body.force === '1';
-    const results = await runIdsLocally(env, ids, force);
+    const results = await runIdsLocally(env, ids, force, Date.now() + runBatchTimeoutMs(env));
     if (body.stats !== false) await recordStats(env, results);
     return json({ results, ...(ignoredIds.length ? { ignoredIds } : {}) });
   }
@@ -1069,7 +1075,7 @@ function makePlatformKit(spec) {
           error: friendlyError(e),
         });
         recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-        return await runIdsLocally(env, ids, force);
+        return await runIdsLocally(env, ids, force, deadline);
       }
     });
 
