@@ -7476,12 +7476,13 @@ function appleIcon() {
 
 const PAGE_CSS = `
   :root{
+    color-scheme:light dark;
     --bg:#eef1f5;--glow-a:rgba(16,160,110,.11);--glow-b:rgba(56,110,220,.09);--grid:rgba(15,23,42,.035);
     --surface:#fff;--surface-2:#f6f8fa;--line:rgba(15,23,42,.09);--line-2:rgba(15,23,42,.16);
-    --txt:#0c141d;--dim:#5e6a78;--pri:#0d8a61;--pri-ink:#fff;--ring:rgba(13,138,97,.16);
-    --ok:#0d8a61;--ok-bg:rgba(13,138,97,.10);--warn:#9a6407;--warn-bg:rgba(190,124,15,.13);
+    --txt:#0c141d;--dim:#5e6a78;--pri:#0b7d58;--fill-ink:#fff;--pri-ink:var(--fill-ink);--ring:rgba(11,125,88,.16);
+    --ok:#0b7d58;--ok-bg:rgba(11,125,88,.10);--warn:#9a6407;--warn-bg:rgba(190,124,15,.13);
     --bad:#bf3529;--bad-bg:rgba(191,53,41,.10);--idle:#5e6a78;--idle-bg:rgba(15,23,42,.055);
-    --c-trae:#0d8a61;--c-wb:#2f6fe0;--c-qoder:#7c5cf0;--c-doubao:#0f9bd7;
+    --c-trae:#0b7d58;--c-wb:#2f6fe0;--c-qoder:#7c5cf0;--c-doubao:#0a76a8;
     --bar:rgba(238,241,245,.97);--sh-1:0 1px 2px rgba(15,23,42,.04),0 10px 26px -16px rgba(15,23,42,.22);
     --sh-2:0 18px 44px -22px rgba(15,23,42,.35);--r:16px;
     --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
@@ -7490,7 +7491,7 @@ const PAGE_CSS = `
     :root{
       --bg:#070a0e;--glow-a:rgba(45,208,126,.16);--glow-b:rgba(70,110,255,.13);--grid:rgba(255,255,255,.035);
       --surface:#101822;--surface-2:#0c131b;--line:rgba(255,255,255,.075);--line-2:rgba(255,255,255,.14);
-      --txt:#e8eef5;--dim:#8b98a7;--pri:#2fd07e;--pri-ink:#04150d;--ring:rgba(47,208,126,.20);
+      --txt:#e8eef5;--dim:#8b98a7;--pri:#2fd07e;--fill-ink:#04150d;--pri-ink:var(--fill-ink);--ring:rgba(47,208,126,.20);
       --ok:#3ddc97;--ok-bg:rgba(61,220,151,.13);--warn:#e6ae4a;--warn-bg:rgba(230,174,74,.13);
       --bad:#ff7d6e;--bad-bg:rgba(255,125,110,.13);--idle:#8b98a7;--idle-bg:rgba(255,255,255,.06);
       --c-trae:#3ddc97;--c-wb:#6ea8ff;--c-qoder:#b09bff;--c-doubao:#5fd3ff;
@@ -7650,44 +7651,44 @@ const PAGE_CSS = `
   .list td.ops button{padding:5px 10px}
   .list td.ops button + button{margin-left:5px}
   /* 签到按钮：绿色主操作 */
-  .list table button.go{color:#fff;background:var(--pri);border-color:transparent;
-    box-shadow:0 2px 8px -3px rgba(13,138,97,.4)}
+  .list table button.go{color:var(--fill-ink);background:var(--pri);border-color:transparent;
+    box-shadow:0 2px 8px -3px rgba(11,125,88,.4)}
   .list table button.go:hover{filter:brightness(1.1);background:var(--pri);border-color:transparent;
-    box-shadow:0 4px 14px -4px rgba(13,138,97,.5);color:#fff}
+    box-shadow:0 4px 14px -4px rgba(11,125,88,.5);color:var(--fill-ink)}
   .list table button.go:disabled{color:var(--dim);border-color:var(--line);background:var(--surface-2);
     box-shadow:none;filter:none;cursor:not-allowed}
   .list table button.go svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}
   /* 重签按钮：琥珀色次要操作 */
   .list table button.re{color:var(--warn);border-color:var(--warn);background:transparent}
-  .list table button.re:hover{color:#fff;background:var(--warn);border-color:transparent;
+  .list table button.re:hover{color:var(--fill-ink);background:var(--warn);border-color:transparent;
     box-shadow:0 2px 8px -3px var(--warn)}
   .list table button.re svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   /* 账户信息按钮：蓝灰色 */
   .list table button[data-info]{color:var(--c-wb);border-color:var(--line-2);background:transparent}
-  .list table button[data-info]:hover{color:#fff;background:var(--c-wb);border-color:transparent;
+  .list table button[data-info]:hover{color:var(--fill-ink);background:var(--c-wb);border-color:transparent;
     box-shadow:0 2px 8px -3px var(--c-wb)}
   .list table button[data-info] svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   /* 删除按钮：红色危险操作 */
   .list table button[data-del]{color:var(--bad);border-color:transparent;background:var(--bad-bg)}
-  .list table button[data-del]:hover{color:#fff;background:var(--bad);border-color:transparent;
+  .list table button[data-del]:hover{color:var(--fill-ink);background:var(--bad);border-color:transparent;
     box-shadow:0 2px 8px -3px var(--bad)}
   .list table button[data-del] svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   /* 查余额按钮：和「信息」同一尺寸，避免图标没约束把按钮撑歪 */
   .list table button[data-bal]{color:var(--pri);border-color:var(--line-2);background:transparent}
-  .list table button[data-bal]:hover{color:#fff;background:var(--pri);border-color:transparent;
+  .list table button[data-bal]:hover{color:var(--fill-ink);background:var(--pri);border-color:transparent;
     box-shadow:0 2px 8px -3px var(--pri)}
   .list table button[data-bal]:disabled{opacity:.55;cursor:progress}
   .list table button[data-bal] svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   /* 豆包特有按钮 */
   .list table button[data-mode]{color:var(--c-doubao);border-color:var(--line-2);background:transparent}
-  .list table button[data-mode]:hover{color:#fff;background:var(--c-doubao);border-color:transparent}
+  .list table button[data-mode]:hover{color:var(--fill-ink);background:var(--c-doubao);border-color:transparent}
   .list table button[data-cookie]{color:var(--c-qoder);border-color:var(--line-2);background:transparent}
-  .list table button[data-cookie]:hover{color:#fff;background:var(--c-qoder);border-color:transparent}
+  .list table button[data-cookie]:hover{color:var(--fill-ink);background:var(--c-qoder);border-color:transparent}
   /* 设备身份按钮：Qoder 特有；共用地区身份时转成琥珀色提醒 */
   .list table button[data-machine]{color:var(--c-qoder);border-color:var(--line-2);background:transparent}
-  .list table button[data-machine]:hover{color:#fff;background:var(--c-qoder);border-color:transparent}
+  .list table button[data-machine]:hover{color:var(--fill-ink);background:var(--c-qoder);border-color:transparent}
   .list table button[data-machine].shared{color:var(--warn);border-color:var(--warn)}
-  .list table button[data-machine].shared:hover{color:#fff;background:var(--warn);border-color:transparent}
+  .list table button[data-machine].shared:hover{color:var(--fill-ink);background:var(--warn);border-color:transparent}
   .list table button[data-machine] svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 
   /* 版本小标 */
@@ -7868,7 +7869,7 @@ const PAGE_CSS = `
   .nv-foot{display:flex;align-items:center;gap:10px;padding:14px 20px;border-top:1px solid var(--line);
     background:var(--surface-2)}
   .nv-foot button{padding:9px 18px;font-size:13px;font-weight:600;border-radius:8px}
-  .nv-foot button.pri{background:var(--pri);color:#fff;border-color:transparent}
+  .nv-foot button.pri{background:var(--pri);color:var(--fill-ink);border-color:transparent}
   .nv-foot button.pri:hover{filter:brightness(1.05)}
   .nv-msg{flex:1;font-size:12px;color:var(--dim);min-height:16px}
 
@@ -7876,13 +7877,13 @@ const PAGE_CSS = `
   .plat-icon{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;
     border-radius:6px;flex:0 0 auto;vertical-align:-4px;margin-right:2px}
   .plat-icon svg{width:14px;height:14px}
-  .plat-icon.pi-trae{background:rgba(13,138,97,.12)}
+  .plat-icon.pi-trae{background:rgba(11,125,88,.12)}
   .plat-icon.pi-trae svg{stroke:#0d8a61;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   .plat-icon.pi-wb{background:rgba(47,111,224,.12)}
   .plat-icon.pi-wb svg{stroke:#2f6fe0;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   .plat-icon.pi-qoder{background:rgba(124,92,240,.12)}
   .plat-icon.pi-qoder svg{stroke:#7c5cf0;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-  .plat-icon.pi-doubao{background:rgba(15,155,215,.12)}
+  .plat-icon.pi-doubao{background:rgba(10,118,168,.12)}
   .plat-icon.pi-doubao svg{stroke:#0f9bd7;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   .tab .plat-icon{width:18px;height:18px;border-radius:5px;margin-right:4px}
   .tab .plat-icon svg{width:12px;height:12px}
