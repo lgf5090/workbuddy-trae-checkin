@@ -2700,11 +2700,19 @@ async function handleLoginClaim(request, env) {
     return json({ error: '地址里没找到 authCodeInfo / code，请复制完整地址（含 ? 之后的部分）' }, 400);
   }
 
-  let trace = p.trace || String((await env.TRAE_KV.get(LOGIN_LATEST)) || '');
+  // 回调地址里带 loginTraceID 时以它为准；没带时（旧操作方式）才回退到 login:latest，
+  // 而且只接受 2 分钟内刚创建的会话——否则多标签页或多人同时操作时，
+  // 回退会把 AuthCode 绑到别人刚发起的会话上。
+  let trace = String(p.trace || '').trim();
+  const viaLatest = !trace;
+  if (viaLatest) trace = String((await env.TRAE_KV.get(LOGIN_LATEST)) || '');
   if (!trace) return json({ error: '没有待完成的登录会话，请先点「添加账号」' }, 400);
 
   const sess = await getLoginSession(env, trace);
   if (!sess) return json({ error: '登录会话已过期，请重新发起' }, 400);
+  if (viaLatest && !(Number(sess.createdAt) > Date.now() - 2 * 60 * 1000)) {
+    return json({ error: '最近的登录会话不是刚发起的：请重新点「添加账号」，并粘贴带 loginTraceID 的完整回调地址' }, 400);
+  }
 
   try {
     const r = await completeLogin(env, sess, p);

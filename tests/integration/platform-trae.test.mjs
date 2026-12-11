@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHarness, cookieHeader, futureJwt, jsonResponse } from './helpers.mjs';
+import { createHarness, cookieHeader, futureJwt, jsonResponse, MASTER_KEY, INFO } from './helpers.mjs';
+import { __test } from '../../worker.js';
 
 function traeMock({ checked = false, claimStatus = 200 } = {}) {
   let claimed = false;
@@ -420,4 +421,39 @@ test('未配置 INTERNAL_SECRET 时仍能用 ADMIN_TOKEN 签发自请求令牌',
   const data = await res.json();
   assert.equal(data.checked, 1);
   assert.equal(data.results[0].state, 'checked');
+});
+
+test('Trae 回调不带 loginTraceID 时只接受 2 分钟内发起的会话', async (t) => {
+  const h = await createHarness({ outbound: async () => jsonResponse({ error: 'unmocked' }, 502) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
+  const started = await (await h.fetch('/trae/api/login/start', { method: 'POST', headers, body: '{}' })).json();
+
+  const authCodeInfo = encodeURIComponent(JSON.stringify({ AuthCode: 'one-time-code' }));
+  const claim = (trace) => h.fetch('/trae/api/login/claim', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      url: 'http://127.0.0.1:17388/authorize?authCodeInfo=' + authCodeInfo + (trace ? '&loginTraceID=' + trace : ''),
+    }),
+  });
+
+  // 刚发起的会话：回退到 login:latest 仍然放行（之后因上游未 mock 而失败）
+  const fresh = await claim('');
+  assert.equal(fresh.status, 502);
+
+  // 把会话改老 10 分钟：不带 trace 的回退必须被拒
+  const key = 'login:' + started.trace;
+  const sess = await __test._openRecord(MASTER_KEY, INFO.trae, await h.kv.get('trae:' + key), key);
+  sess.createdAt = Date.now() - 10 * 60e3;
+  await h.kv.put('trae:' + key, await __test._sealRecord(MASTER_KEY, INFO.trae, sess, key));
+
+  const stale = await claim('');
+  assert.equal(stale.status, 400);
+  assert.match((await stale.json()).error, /最近的登录会话/);
+
+  // 明确带 trace 时不受 2 分钟限制
+  const withTrace = await claim(started.trace);
+  assert.equal(withTrace.status, 502, '带 loginTraceID 的旧会话仍应继续走换令牌流程');
 });
