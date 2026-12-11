@@ -267,7 +267,7 @@ test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) 
   await page.click('.tab[data-tab="stats"]');
   await expect(page.locator('#panel-stats')).toBeVisible();
   await expect(page.locator('#statBody')).toContainText('区间合计');
-  await expect(page.locator('#cntStats')).toHaveText('10');
+  await expect(page.locator('#cntStats')).toHaveText('21/21');
   expect(errors).toEqual([]);
 });
 

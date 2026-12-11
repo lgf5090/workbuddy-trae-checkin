@@ -8377,6 +8377,11 @@ function failBadge(a){
 }
 
 /* 状态由服务端按当天判定（signedToday / ranToday），前端不自行推测 */
+/* 触屏设备没有右键：提示文案要跟着换 */
+const HINT_MENU = (window.matchMedia && window.matchMedia('(hover:none)').matches)
+  ? '点行尾「⋯」打开更多操作' : '右键行可打开快捷菜单';
+const HINT_SORT = (window.matchMedia && window.matchMedia('(hover:none)').matches)
+  ? '用上方下拉框排序' : '点表头可排序';
 function bjToday(){
   return new Date(Date.now() + 8*3600e3).toISOString().slice(0,10);
 }
@@ -8650,6 +8655,12 @@ function opsHtml(p, a){
 function countableAccounts(list){
   return (list || []).filter(function(a){ return a && a.lastState !== 'inactive' && a.enabled !== false; });
 }
+function allAccounts(){
+  return ['trae','wb','qoder','doubao'].reduce(function(acc, k){
+    const d = state.data[k];
+    return acc.concat((d && d.accounts) || []);
+  }, []);
+}
 function signedCount(list){
   const c = countableAccounts(list);
   return c.filter(function(a){ return a.signedToday; }).length + '/' + c.length;
@@ -8777,7 +8788,7 @@ function renderTrae(d){
           + '</tr>';
       }).join('') + '</tbody></table>'
     + pagerHtml('trae', pg)
-    + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
+    + '<div class="thint">点备注名或铅笔改备注 · ' + HINT_MENU + ' · ' + HINT_SORT + '</div>';
   bindDel();
   bindSort(box, 'trae');
 }
@@ -8834,7 +8845,7 @@ function renderWb(d){
           + '</tr>';
       }).join('') + '</tbody></table>'
     + pagerHtml('wb', pg)
-    + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
+    + '<div class="thint">点备注名或铅笔改备注 · ' + HINT_MENU + ' · ' + HINT_SORT + '</div>';
   bindDel();
   bindSort(box, 'wb');
 }
@@ -8903,7 +8914,7 @@ function renderQoder(d){
           + '</tr>';
       }).join('') + '</tbody></table>'
     + pagerHtml('qoder', pg)
-    + '<div class="thint">点备注名或铅笔改备注 · 右键行可打开快捷菜单 · 点表头可排序</div>';
+    + '<div class="thint">点备注名或铅笔改备注 · ' + HINT_MENU + ' · ' + HINT_SORT + '</div>';
   bindDel();
   bindMachine();
   bindSort(box, 'qoder');
@@ -9433,7 +9444,7 @@ function renderDoubao(d){
           + '</tr>';
       }).join('') + '</tbody></table>'
     + pagerHtml('doubao', pg)
-    + '<div class="thint">右键行可打开快捷菜单 · 点表头可排序 · 「查询」只读，开启自动领取后才会提交 claim</div>';
+    + '<div class="thint">' + HINT_MENU + ' · ' + HINT_SORT + ' · 「查询」只读，开启自动领取后才会提交 claim</div>';
   bindDel();
   bindDoubaoOps();
   bindSort(box, 'doubao');
@@ -9704,7 +9715,7 @@ function renderStats(d){
   const ps = d.platforms || [];
   const rows = d.days || [];
   const accs = d.accounts || [];
-  if(!rows.length){ box.innerHTML = '<div class="empty">还没有统计数据</div>'; $('#cntStats').textContent = '0'; return; }
+  if(!rows.length){ box.innerHTML = '<div class="empty">还没有统计数据</div>'; $('#cntStats').textContent = '0/0'; return; }
 
   // 按平台筛选（点图例切换）重算图表用的每日行、饼图用的平台列表/总量、排行用的账号列表
   const shownKeys = ['trae','wb','qoder','doubao'].filter(function(k){ return !statHidden[k]; });
@@ -9731,7 +9742,9 @@ function renderStats(d){
   const fFailRate = fOk + fFail ? round1(fFail / (fOk + fFail) * 100) : null;
   const fToday = filteredRows.length ? filteredRows[filteredRows.length - 1].total : 0;
   const filteredName = shownKeys.length < 4 ? '已筛选平台' : '全部平台';
-  $('#cntStats').textContent = fmtNum(fToday);
+  // 其它标签显示「已签 / 总数」，这里显示积分会让人误读；统一成已签账号数
+  // 其它标签显示「已签 / 总数」，这里显示积分会让人误读；统一成同一口径
+  $('#cntStats').textContent = signedCount(allAccounts());
 
   const kpi = function(k, v, sub, cls){
     return '<div class="kpi"><div class="k">' + k + '</div><div class="v' + (cls ? ' ' + cls : '') + '">' + v + '</div>'
@@ -10106,13 +10119,31 @@ document.querySelectorAll('.tab').forEach(function(t){
     m.setAttribute('role', 'dialog');
     m.setAttribute('aria-modal', 'true');
   });
+  // 记录每个弹窗的打开顺序：Esc 只关最上层，
+  // 否则从通知弹窗打开 Bark/邮箱详情后按 Esc，会把父弹窗一起关掉。
+  const openOrder = new WeakMap();
+  let openSeq = 0;
+  if(typeof MutationObserver === 'function'){
+    const obs = new MutationObserver(function(list){
+      list.forEach(function(mu){
+        const el = mu.target;
+        if(el && el.classList && el.classList.contains('nv-mask') && !el.hidden) openOrder.set(el, ++openSeq);
+      });
+    });
+    document.querySelectorAll('.nv-mask').forEach(function(m){
+      obs.observe(m, { attributes: true, attributeFilter: ['hidden'] });
+    });
+  }
   document.addEventListener('keydown', function(e){
     if(e.key !== 'Escape') return;
     const open = Array.prototype.filter.call(document.querySelectorAll('.nv-mask'), function(m){ return !m.hidden; });
-    if(open.length){
-      e.preventDefault();
-      open.forEach(function(m){ m.hidden = true; });
-    }
+    if(!open.length) return;
+    // uiModal 有自己的 Esc 处理（取消并回调），不要在这里重复关
+    const ui = document.getElementById('uiModal');
+    if(ui && !ui.hidden) return;
+    e.preventDefault();
+    open.sort(function(a, b){ return (openOrder.get(a) || 0) - (openOrder.get(b) || 0); });
+    open[open.length - 1].hidden = true;
   });
 })();
 
@@ -11243,12 +11274,6 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
     if(!h) return;
     if(!h.id) h.id = 'dlgTitle' + i;
     mask.setAttribute('aria-labelledby', h.id);
-  });
-  // 3) 标签页上的数字徽标只有裸数字，读屏读不出含义
-  document.querySelectorAll('.tab b').forEach(function(b){
-    const tab = b.closest('.tab');
-    const name = tab ? tab.textContent.replace(b.textContent, '') : '';
-    b.setAttribute('aria-label', name.trim() + ' ' + b.textContent.trim());
   });
   // 4) 「⋯」按钮是纯文本，读屏只会念省略号；它是移动端通往「删除」的唯一入口
   document.querySelectorAll('[data-more]').forEach(function(b){
