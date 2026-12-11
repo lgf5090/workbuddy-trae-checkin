@@ -6507,6 +6507,15 @@ main().catch((e) => {
 });
 `;
 
+/** 本机脚本的 SHA-256：随脚本一起下发，用户下载后可以自己比对完整性 */
+let _openidHelperSha = '';
+async function openidHelperSha256() {
+  if (_openidHelperSha) return _openidHelperSha;
+  const buf = await crypto.subtle.digest('SHA-256', _enc.encode(QQ_OPENID_HELPER));
+  _openidHelperSha = Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+  return _openidHelperSha;
+}
+
 /* 通知配置存在 KV 里（加密），环境变量只作为「还没在页面配过」时的默认值 */
 const NOTIFY_KEY = 'config';
 
@@ -10506,11 +10515,24 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
     return /mac|linux/i.test(p) ? 'mac' : 'win';
   })();
 
+  let helperSha = '';
   window.renderHelperCmds = function(){
     const el = document.getElementById('qqHelperCmd');
     const run = document.getElementById('qqHelperRun');
     if(el) el.textContent = (helperOs === 'mac' ? 'curl' : 'curl.exe') + ' -O ' + location.origin + '/qq/openid-helper.mjs';
     if(run) run.textContent = 'node openid-helper.mjs <AppID>';
+    const sha = document.getElementById('qqHelperSha');
+    if(sha){
+      sha.textContent = helperOs === 'mac'
+        ? 'shasum -a 256 openid-helper.mjs'
+        : 'certutil -hashfile openid-helper.mjs SHA256';
+    }
+    const shaNote = document.getElementById('qqHelperShaNote');
+    if(shaNote){
+      shaNote.innerHTML = helperSha
+        ? '下载后先校验完整性，输出应与下面一致：<code>' + esc(helperSha) + '</code>'
+        : '下载后建议校验脚本完整性（SHA-256）。';
+    }
     const box = document.getElementById('qqHelperOs');
     if(box) box.querySelectorAll('button').forEach(function(b){
       b.classList.toggle('on', b.dataset.os === helperOs);
@@ -10527,6 +10549,11 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
   if(osBox) osBox.querySelectorAll('button').forEach(function(b){
     b.onclick = function(){ helperOs = b.dataset.os; window.renderHelperCmds(); };
   });
+
+  // 脚本摘要：下载后可以让用户自己比对，避免拿到被篡改的版本
+  fetch('/qq/openid-helper.mjs.sha256').then(function(r){ return r.ok ? r.text() : ''; })
+    .then(function(t){ helperSha = String(t || '').trim(); window.renderHelperCmds(); })
+    .catch(function(){ /* 拿不到摘要不影响使用 */ });
 
   const open = document.getElementById('notifyOpen');
   if(open) open.onclick = nvOpen;
@@ -11125,6 +11152,11 @@ const PAGE_HTML = `<!DOCTYPE html>
             <code id="qqHelperRun">node openid-helper.mjs &lt;AppID&gt;</code>
             <button type="button" class="nv-copy" data-copy="qqHelperRun">复制</button>
           </div>
+          <div class="nv-cmd">
+            <code id="qqHelperSha">certutil -hashfile openid-helper.mjs SHA256</code>
+            <button type="button" class="nv-copy" data-copy="qqHelperSha">复制</button>
+          </div>
+          <p class="nv-tip" id="qqHelperShaNote">下载后建议校验脚本完整性（SHA-256）。</p>
           <p class="nv-tip" id="qqHelperNote">两条<b>分开执行</b>（PowerShell 5 不认 &amp;&amp;）。第二条里的 AppID 换成上面填的值，运行后按提示输入 AppSecret（输入不回显），不要把 AppSecret 写在命令行；跑起来后 60 秒内给机器人发条私聊，终端会打印 <code>user_openid</code>。</p>
 
           <p class="nv-tip nv-warn">官方对「主动消息」有频次限制，超了会返回错误码。QQ 用户需要在 QQ 客户端机器人设置里打开「允许主动发送消息」。</p>
@@ -11673,7 +11705,18 @@ export default {
       // 下载这一步跨机器/跨终端都要能直接 curl，加登录反而没法用。
       if (path === '/qq/openid-helper.mjs' && method === 'GET') {
         return new Response(QQ_OPENID_HELPER, {
-          headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' },
+          headers: {
+            'content-type': 'text/javascript; charset=utf-8',
+            'cache-control': 'no-store',
+            'X-Content-SHA256': await openidHelperSha256(),
+          },
+        });
+      }
+
+      // 脚本摘要：给用户一个可以自己比对的完整性依据（脚本本身不鉴权）
+      if (path === '/qq/openid-helper.mjs.sha256' && method === 'GET') {
+        return new Response(await openidHelperSha256(), {
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
         });
       }
 

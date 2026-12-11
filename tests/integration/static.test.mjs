@@ -69,3 +69,25 @@ test('未知路由返回 404 JSON', async (t) => {
   assert.equal(res.status, 404);
   assert.match(res.headers.get('content-type') || '', /application\/json/);
 });
+
+test('openid-helper 脚本附带可校验的 SHA-256', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+
+  const script = await h.fetch('/qq/openid-helper.mjs');
+  assert.equal(script.status, 200);
+  const body = await script.text();
+  const header = script.headers.get('X-Content-SHA256');
+  assert.match(header || '', /^[0-9a-f]{64}$/);
+
+  const digest = await h.fetch('/qq/openid-helper.mjs.sha256');
+  assert.equal(digest.status, 200);
+  const text = (await digest.text()).trim();
+  assert.equal(text, header, '摘要接口与响应头一致');
+
+  const actual = Array.from(
+    new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body))),
+    (b) => b.toString(16).padStart(2, '0'),
+  ).join('');
+  assert.equal(actual, header, '摘要必须与实际下发的脚本内容一致');
+});
