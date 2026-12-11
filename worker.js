@@ -7954,16 +7954,16 @@ const PAGE_CSS = `
                    linear-gradient(155deg,#18c78f,#0d9a6b 55%,#076a4b);
         box-shadow:var(--sh-2),inset 0 1px 0 rgba(255,255,255,.3)}
   .mark svg{width:22px;height:22px;fill:none;stroke:#fff;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
-  .eyebrow{font-family:var(--mono);font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--dim)}
+  .eyebrow{font-family:var(--mono);font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--dim)}
   .eyebrow .ver{display:inline-block;margin-left:6px;padding:1px 5px;border-radius:4px;
-    background:var(--idle-bg);color:var(--dim);letter-spacing:0;font-size:9.5px;text-transform:none}
+    background:var(--idle-bg);color:var(--dim);letter-spacing:0;font-size:11px;text-transform:none}
   h1{font-size:clamp(19px,2.6vw,23px);margin:1px 0 0;font-weight:700;letter-spacing:-.02em;line-height:1.25}
 
   #loginView{min-height:min(74dvh,640px);display:grid;place-content:center;gap:26px}
   .login-card{width:min(470px,92vw);padding:26px;background:var(--surface);border:1px solid var(--line);
               border-radius:var(--r);box-shadow:var(--sh-1)}
-  .lbl{display:block;font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;
-       text-transform:uppercase;color:var(--dim);margin-bottom:9px}
+  .lbl{display:block;font-family:var(--mono);font-size:11px;letter-spacing:.14em;
+       color:var(--dim);margin-bottom:9px}
   .field{display:flex;gap:10px}
   .field input{flex:1;min-width:0}
 
@@ -8017,8 +8017,8 @@ const PAGE_CSS = `
   .col{display:grid;gap:18px;min-width:0}
   .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:20px;box-shadow:var(--sh-1);min-width:0}
   .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
-  .card-head h2{margin:0;font-family:var(--mono);font-size:10.5px;letter-spacing:.16em;
-                text-transform:uppercase;color:var(--dim);font-weight:600}
+  .card-head h2{margin:0;font-family:var(--mono);font-size:11px;letter-spacing:.16em;
+                color:var(--dim);font-weight:600}
   .card-head .meta{font-family:var(--mono);font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums}
   .actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
   .actions .err{flex:1 1 100%;margin-top:2px}
@@ -8061,7 +8061,7 @@ const PAGE_CSS = `
   .list .lab-edit{font:inherit;font-weight:600;font-size:13.5px;padding:5px 9px;width:auto;min-width:130px;
                   max-width:210px;border:1px solid var(--pri);border-radius:9px;background:var(--surface);
                   color:var(--txt);box-shadow:0 0 0 3px var(--ring);outline:none}
-  .list .thint{color:var(--dim);font-size:11.5px;margin:9px 2px 0;opacity:.85}
+  .list .thint{color:var(--dim);font-size:11.5px;margin:9px 2px 0}
   .list-tools{display:flex;gap:8px;align-items:center;margin:0 0 8px}
   .list-tools input{flex:1;min-width:0;padding:7px 10px;font-size:12.5px}
   /* 移动端排序入口：桌面端有表头可点，≤640px 时 thead 被隐藏，只能靠这个下拉框 */
@@ -8070,7 +8070,7 @@ const PAGE_CSS = `
   .list-count{color:var(--dim);font-size:12px;white-space:nowrap}
   .pager{display:flex;gap:6px;align-items:center;justify-content:flex-end;margin-top:9px;font-size:12px;color:var(--dim)}
   .pager button{padding:3px 8px;font-size:12px}
-  tr.off td{opacity:.55}
+  tr.off td{opacity:.78}
   .sw{position:relative;display:inline-block;width:34px;height:18px;vertical-align:middle}
   .sw input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
   .sw i{position:absolute;inset:0;background:var(--line-2);border-radius:999px;transition:.15s;pointer-events:none}
@@ -8078,6 +8078,15 @@ const PAGE_CSS = `
   .sw input:checked + i{background:var(--ok)}
   .sw input:checked + i::after{transform:translateX(16px)}
   .sw input:focus-visible + i{outline:2px solid var(--ok);outline-offset:2px}
+  /* WCAG 2.2 建议 44×44，最低 24×24：只在粗指针（触屏）设备上放大，不影响桌面视觉 */
+  @media (pointer:coarse){
+    .sw{width:44px;height:24px}
+    .sw i::after{width:20px;height:20px}
+    .sw input:checked + i::after{transform:translateX(20px)}
+    .list .pen{width:34px;height:34px}
+    .pager button{min-width:34px;min-height:34px;padding:6px 10px}
+    .broken-item button{min-height:28px;padding:4px 10px}
+  }
   .list .num{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:13px}
   .list .time{font-family:var(--mono);font-size:11.5px;color:var(--dim);white-space:nowrap}
   /* 「无接口」这类占位说明：比裸破折号更能说明为什么没有数字 */
@@ -8155,7 +8164,7 @@ const PAGE_CSS = `
   .broken-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
   .broken-item{display:inline-flex;align-items:center;gap:6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px}
   .broken-item button{font-size:12px;padding:1px 6px}
-  .db-lab{display:block;font-family:var(--mono);font-size:10px;letter-spacing:.1em;text-transform:uppercase;
+  .db-lab{display:block;font-family:var(--mono);font-size:11px;letter-spacing:.1em;
     color:var(--dim);margin:12px 0 6px}
   .db-inp{width:100%;font:inherit;font-size:13px;padding:9px 11px;border:1px solid var(--line-2);border-radius:10px;
     background:var(--surface);color:var(--txt);outline:none}
@@ -8204,7 +8213,7 @@ const PAGE_CSS = `
     .list td{display:flex;align-items:center;justify-content:space-between;gap:14px;
              padding:5px 0;border:0;text-align:right}
     .list td::before{content:attr(data-label);flex:0 0 auto;text-align:left;font-family:var(--mono);
-             font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
+             font-size:11px;letter-spacing:.12em;color:var(--dim)}
     .list td:first-child{font-size:15px;padding-bottom:9px;margin-bottom:5px;border-bottom:1px solid var(--line)}
     .list td:first-child::before{display:none}
     .list td.st{flex-wrap:wrap;justify-content:flex-end}
@@ -8219,7 +8228,7 @@ const PAGE_CSS = `
   #panel-stats{max-width:1180px;margin:0 auto}
   .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:12px;margin-bottom:16px}
   .kpi{padding:13px 14px;border:1px solid var(--line);border-radius:13px;background:var(--surface-2)}
-  .kpi .k{font-family:var(--mono);font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
+  .kpi .k{font-family:var(--mono);font-size:11px;letter-spacing:.14em;color:var(--dim)}
   .kpi .v{font-size:22px;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums;margin-top:3px;line-height:1.2}
   .kpi .v.bad{color:var(--bad)}
   .kpi .s{font-size:11px;color:var(--dim);margin-top:2px}
@@ -8232,7 +8241,7 @@ const PAGE_CSS = `
   .legend{display:flex;flex-wrap:wrap;gap:8px;margin:10px 2px 0;font-size:12px;color:var(--dim)}
   .legend span{cursor:pointer;padding:4px 9px;border-radius:999px;border:1px solid transparent;user-select:none}
   .legend span:hover{background:var(--idle-bg)}
-  .legend span.off{opacity:.4;text-decoration:line-through}
+  .legend span.off{opacity:.72;text-decoration:line-through}
   .legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px;vertical-align:-1px}
   .legend b{color:var(--txt);font-variant-numeric:tabular-nums}
   .fr{color:var(--bad);font-variant-numeric:tabular-nums}
@@ -8245,8 +8254,8 @@ const PAGE_CSS = `
   .donut{display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 0}
   .donut svg{width:180px;height:180px}
   .rank{width:100%;border-collapse:collapse;font-size:13px}
-  .rank th{text-align:left;padding:0 8px 8px;font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;
-    text-transform:uppercase;color:var(--dim);border-bottom:1px solid var(--line);font-weight:600;white-space:nowrap}
+  .rank th{text-align:left;padding:0 8px 8px;font-family:var(--mono);font-size:11px;letter-spacing:.12em;
+    color:var(--dim);border-bottom:1px solid var(--line);font-weight:600;white-space:nowrap}
   .rank td{padding:8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;vertical-align:middle}
   .rank tr:last-child td{border-bottom:0}
   .rank .p{font-weight:700}
@@ -8284,7 +8293,7 @@ const PAGE_CSS = `
     color:var(--txt)}
   .nv-h input{width:15px;height:15px;accent-color:var(--pri);cursor:pointer}
   .nv-row{display:flex;align-items:center;gap:10px;margin-bottom:8px}
-  .nv-row>span{width:60px;flex:none;font-size:12.5px;color:var(--dim)}
+  .nv-row>span{min-width:84px;flex:none;font-size:12.5px;color:var(--dim);white-space:nowrap}
   .nv-row input,.nv-row select{flex:1;min-width:0;font-size:13px;padding:8px 10px;border-radius:8px;
     border:1px solid var(--line-2);background:var(--surface-2);color:var(--txt);font-family:inherit}
   .nv-row input:focus,.nv-row select:focus{outline:2px solid var(--ring);border-color:var(--pri)}
@@ -8314,14 +8323,14 @@ const PAGE_CSS = `
   .plat-icon{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;
     border-radius:6px;flex:0 0 auto;vertical-align:-4px;margin-right:2px}
   .plat-icon svg{width:14px;height:14px}
-  .plat-icon.pi-trae{background:rgba(11,125,88,.12)}
-  .plat-icon.pi-trae svg{stroke:#0d8a61;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-  .plat-icon.pi-wb{background:rgba(47,111,224,.12)}
-  .plat-icon.pi-wb svg{stroke:#2f6fe0;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-  .plat-icon.pi-qoder{background:rgba(124,92,240,.12)}
-  .plat-icon.pi-qoder svg{stroke:#7c5cf0;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-  .plat-icon.pi-doubao{background:rgba(10,118,168,.12)}
-  .plat-icon.pi-doubao svg{stroke:#0f9bd7;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .plat-icon.pi-trae{background:rgba(11,125,88,.12);background:color-mix(in srgb,var(--c-trae) 12%,transparent)}
+  .plat-icon.pi-trae svg{stroke:var(--c-trae);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .plat-icon.pi-wb{background:rgba(47,111,224,.12);background:color-mix(in srgb,var(--c-wb) 12%,transparent)}
+  .plat-icon.pi-wb svg{stroke:var(--c-wb);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .plat-icon.pi-qoder{background:rgba(124,92,240,.12);background:color-mix(in srgb,var(--c-qoder) 12%,transparent)}
+  .plat-icon.pi-qoder svg{stroke:var(--c-qoder);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .plat-icon.pi-doubao{background:rgba(10,118,168,.12);background:color-mix(in srgb,var(--c-doubao) 12%,transparent)}
+  .plat-icon.pi-doubao svg{stroke:var(--c-doubao);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   .tab .plat-icon{width:18px;height:18px;border-radius:5px;margin-right:4px}
   .tab .plat-icon svg{width:12px;height:12px}
 

@@ -328,7 +328,7 @@ test('可访问性：关闭按钮、输入框与对话框都有可读名称，�
   await page.click('#notifyOpen');
   await expect(page.locator('#nvModal .nv-x')).toHaveAttribute('aria-label', '关闭');
   const labelled = await page.evaluate(() => {
-    const rows = Array.from(document.querySelectorAll('#nvModal .nv-row'));
+    const rows = Array.from(globalThis.document.querySelectorAll('#nvModal .nv-row'));
     return rows
       .map((r) => ({ span: r.querySelector('span'), input: r.querySelector('input,select,textarea') }))
       .filter((x) => x.span && x.input && x.input.type !== 'checkbox')
@@ -342,7 +342,7 @@ test('可访问性：关闭按钮、输入框与对话框都有可读名称，�
   await expect(page.locator('#' + labelledBy)).toHaveCount(1);
 
   // 登录区是 form（密码管理器友好）
-  await page.evaluate(() => { document.getElementById('mainView').hidden = true; document.getElementById('loginView').hidden = false; });
+  await page.evaluate(() => { globalThis.document.getElementById('mainView').hidden = true; globalThis.document.getElementById('loginView').hidden = false; });
   await expect(page.locator('form#loginForm input#pwd')).toHaveCount(1);
   expect(errors).toEqual([]);
 });
