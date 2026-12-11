@@ -8803,6 +8803,7 @@ const STATE_ZH = {
   pending:'待确认', confirming:'待确认', error:'失败', token_dead:'令牌失效',
   rate:'限流', cooldown:'冷却中', wait:'暂无可领', available:'可领取',
   inactive:'无活动', official:'需客户端', blocked:'设备已领',
+  busy:'处理中', disabled:'已停用',
 };
 const STATE_HINT = {
   new:'还没有运行过',
@@ -8820,6 +8821,8 @@ const STATE_HINT = {
   inactive:'没有可参与的签到活动',
   official:'需要豆包电脑版客户端发起',
   blocked:'同一设备今天已被其他账号领取',
+  busy:'另一个任务正在处理该账号，稍后重试即可',
+  disabled:'账号已停用，不参与批量与定时签到',
 };
 function renderAccountInfoRows(p, a, extraNote){
   // 各平台的「数值」含义不同：只有 Trae 有账户余额，其它平台给的是本期/累计，别统一叫「余额」
