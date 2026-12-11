@@ -346,3 +346,25 @@ test('可访问性：关闭按钮、输入框与对话框都有可读名称，�
   await expect(page.locator('form#loginForm input#pwd')).toHaveCount(1);
   expect(errors).toEqual([]);
 });
+
+test('主题可手动切换并记住选择', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await installMocks(page);
+  await page.goto('/');
+
+  const before = await page.evaluate(() => globalThis.document.documentElement.getAttribute('data-theme'));
+  expect(before).toBeNull();
+
+  await page.click('#themeToggle');
+  const after = await page.evaluate(() => globalThis.document.documentElement.getAttribute('data-theme'));
+  expect(['dark', 'light']).toContain(after);
+  const stored = await page.evaluate(() => globalThis.localStorage.getItem('signin-theme'));
+  expect(stored).toBe(after);
+
+  // 刷新后仍然保持
+  await page.reload();
+  const kept = await page.evaluate(() => globalThis.document.documentElement.getAttribute('data-theme'));
+  expect(kept).toBe(after);
+  expect(errors).toEqual([]);
+});

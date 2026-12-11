@@ -7918,7 +7918,7 @@ const PAGE_CSS = `
     --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
   }
   @media (prefers-color-scheme:dark){
-    :root{
+    :root:not([data-theme=light]){
       --bg:#070a0e;--glow-a:rgba(45,208,126,.16);--glow-b:rgba(70,110,255,.13);--grid:rgba(255,255,255,.035);
       --surface:#101822;--surface-2:#0c131b;--line:rgba(255,255,255,.075);--line-2:rgba(255,255,255,.14);
       --txt:#e8eef5;--dim:#8b98a7;--pri:#2fd07e;--fill-ink:#04150d;--pri-ink:var(--fill-ink);--ring:rgba(47,208,126,.20);
@@ -7928,6 +7928,17 @@ const PAGE_CSS = `
       --bar:rgba(7,10,14,.97);--sh-1:0 1px 0 rgba(255,255,255,.03),0 14px 34px -22px rgba(0,0,0,.95);
       --sh-2:0 26px 60px -30px rgba(0,0,0,1);
     }
+  }
+  /* 手动切换：data-theme 优先于系统偏好 */
+  :root[data-theme=dark]{
+      --bg:#070a0e;--glow-a:rgba(45,208,126,.16);--glow-b:rgba(70,110,255,.13);--grid:rgba(255,255,255,.035);
+      --surface:#101822;--surface-2:#0c131b;--line:rgba(255,255,255,.075);--line-2:rgba(255,255,255,.14);
+      --txt:#e8eef5;--dim:#8b98a7;--pri:#2fd07e;--fill-ink:#04150d;--pri-ink:var(--fill-ink);--ring:rgba(47,208,126,.20);
+      --ok:#3ddc97;--ok-bg:rgba(61,220,151,.13);--warn:#e6ae4a;--warn-bg:rgba(230,174,74,.13);
+      --bad:#ff7d6e;--bad-bg:rgba(255,125,110,.13);--idle:#8b98a7;--idle-bg:rgba(255,255,255,.06);
+      --c-trae:#3ddc97;--c-wb:#6ea8ff;--c-qoder:#b09bff;--c-doubao:#5fd3ff;
+      --bar:rgba(7,10,14,.97);--sh-1:0 1px 0 rgba(255,255,255,.03),0 14px 34px -22px rgba(0,0,0,.95);
+      --sh-2:0 26px 60px -30px rgba(0,0,0,1);
   }
   *{box-sizing:border-box}
   [hidden]{display:none!important}
@@ -7945,7 +7956,7 @@ const PAGE_CSS = `
     background-size:46px 46px;
     -webkit-mask-image:radial-gradient(72% 58% at 50% 0%,#000,transparent 78%);
             mask-image:radial-gradient(72% 58% at 50% 0%,#000,transparent 78%)}
-  .wrap{position:relative;z-index:1;max-width:1920px;margin:0 auto;
+  .wrap{position:relative;z-index:1;max-width:1680px;margin:0 auto;
         padding:clamp(16px,2.6vw,36px) clamp(16px,3vw,44px) 68px}
 
   .brand{display:flex;align-items:center;gap:13px}
@@ -8013,7 +8024,7 @@ const PAGE_CSS = `
          background:var(--idle-bg);color:var(--dim);font-variant-numeric:tabular-nums;transition:background .18s,color .18s}
   .tab.on b{background:rgba(0,0,0,.16);color:var(--pri-ink)}
 
-  .grid{display:grid;gap:18px;grid-template-columns:minmax(0,1fr) clamp(400px,32vw,560px);align-items:start}
+  .grid{display:grid;gap:18px;grid-template-columns:minmax(0,1fr) clamp(340px,32vw,560px);align-items:start}
   .col{display:grid;gap:18px;min-width:0}
   .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:20px;box-shadow:var(--sh-1);min-width:0}
   .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
@@ -11257,6 +11268,26 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
   };
 })();
 
+/* 主题：默认跟随系统，点按钮后记住选择 */
+(function(){
+  const KEY = 'signin-theme';
+  let saved = '';
+  try { saved = String(localStorage.getItem(KEY) || ''); } catch(e){}
+  if(saved === 'dark' || saved === 'light') document.documentElement.setAttribute('data-theme', saved);
+  const btn = document.getElementById('themeToggle');
+  if(!btn) return;
+  const current = function(){
+    const attr = document.documentElement.getAttribute('data-theme');
+    if(attr) return attr;
+    return (window.matchMedia && window.matchMedia('(prefers-color-scheme:dark)').matches) ? 'dark' : 'light';
+  };
+  btn.onclick = function(){
+    const next = current() === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try { localStorage.setItem(KEY, next); } catch(e){}
+  };
+})();
+
 /* 可访问性补全：这些关联关系用运行时补，避免在 HTML 里逐个手写 */
 (function(){
   // 1) .nv-row 里的 <span> 标签与输入框没有关联：点标签不会聚焦，读屏也读不到字段名
@@ -11340,6 +11371,7 @@ const PAGE_HTML = `<!DOCTYPE html>
         <button id="disableAll" title="停用所有平台的账号（下次签到跳过）">全部停用</button>
         <button id="backupOpen" title="账号备份导出 / 导入">备份</button>
         <button id="runAll" class="pri" title="一键签到所有平台所有账号"><svg style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>全部签到</button>
+        <button id="themeToggle" title="切换深浅色" aria-label="切换深浅色">主题</button>
         <button id="notifyOpen" title="配置签到结果通知"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>通知</button>
         <button id="logout" title="退出登录"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>退出</button>
       </div>
