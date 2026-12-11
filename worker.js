@@ -6613,7 +6613,9 @@ async function qqAccessToken(env, cfg) {
         let cached = null;
         try {
           const parsed = JSON.parse(raw);
-          cached = parsed && parsed.v === 1 && parsed.d ? await nvOpen(env, raw, info) : parsed;
+          // 只接受带密文字段 d 的 v1/v2 信封；nvSeal 现在写 v2（AAD 绑定用途），
+          // 遗留的明文 JSON 不再被当作缓存，否则有 KV 写权限的人可以注入任意 token。
+          cached = parsed && (parsed.v === 1 || parsed.v === 2) && parsed.d ? await nvOpen(env, raw, info) : null;
         } catch {
           cached = null;
         }

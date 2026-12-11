@@ -218,6 +218,71 @@ test('平台「立即签到」失败也会触发 Bark', async (t) => {
   assert.match(barkHits[0].body, /Trae 批量失败号/);
 });
 
+test('QQ access_token 缓存命中：连续两次推送只换一次 token', async (t) => {
+  let tokenHits = 0;
+  let sendHits = 0;
+  const outbound = async (request) => {
+    const u = new URL(request.url);
+    if (u.hostname === 'bots.qq.com') {
+      tokenHits++;
+      return jsonResponse({ access_token: 'qq-token', expires_in: 7200 });
+    }
+    if (u.hostname === 'api.sgroup.qq.com') {
+      sendHits++;
+      return jsonResponse({ id: 'msg' });
+    }
+    return jsonResponse({ error: 'unmocked ' + u.hostname }, 502);
+  };
+  const h = await createHarness({ outbound });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  assert.equal((await saveConfig(h, cookie, {
+    qq: { enabled: true, appId: 'app', secret: 'secret', openid: 'openid', sandbox: false, onlyOnFailure: false },
+  })).status, 200);
+
+  for (let i = 0; i < 2; i++) {
+    const res = await h.fetch('/api/notify/test?channel=qq', {
+      method: 'POST',
+      headers: cookieHeader(cookie),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.errors, undefined, '两次推送都应成功');
+  }
+
+  assert.equal(sendHits, 2, '两次推送各发一条消息');
+  assert.equal(tokenHits, 1, '第二次推送必须命中 KV 里的加密缓存，不能再换 token');
+});
+
+test('QQ 缓存里的明文 JSON 不再被当作 token 使用', async (t) => {
+  let tokenHits = 0;
+  const outbound = async (request) => {
+    const u = new URL(request.url);
+    if (u.hostname === 'bots.qq.com') {
+      tokenHits++;
+      return jsonResponse({ access_token: 'fresh-token', expires_in: 7200 });
+    }
+    if (u.hostname === 'api.sgroup.qq.com') return jsonResponse({ id: 'msg' });
+    return jsonResponse({ error: 'unmocked ' + u.hostname }, 502);
+  };
+  const h = await createHarness({ outbound });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  assert.equal((await saveConfig(h, cookie, {
+    qq: { enabled: true, appId: 'app', secret: 'secret', openid: 'openid', sandbox: false, onlyOnFailure: false },
+  })).status, 200);
+
+  // 模拟历史遗留的明文缓存：有人可以直接写 KV 注入任意 token
+  await h.kv.put('notify:qq_token', JSON.stringify({ appId: 'app', token: 'injected', exp: Date.now() + 3600e3 }));
+
+  const res = await h.fetch('/api/notify/test?channel=qq', {
+    method: 'POST',
+    headers: cookieHeader(cookie),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(tokenHits, 1, '明文缓存必须被忽略，重新换 token');
+});
+
 test('/cron 定时签到失败时按「只在失败时发」推送 Bark', async (t) => {
   const barkHits = [];
   const h = await createHarness({ outbound: failTraeOutbound(barkHits) });
