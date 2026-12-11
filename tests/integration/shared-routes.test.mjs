@@ -148,3 +148,28 @@ test('每个平台都带 INFO 配置，坏记录不会串平台', async (t) => {
     assert.equal(data.count, 1, platform);
   }
 });
+
+test('旧记录超过单次解密上限时，列表只解密前 20 条并标记 pending', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  for (let i = 0; i < 25; i++) {
+    await h.seedAccount('doubao', {
+      id: 'mig-' + i,
+      label: '迁移号 ' + i,
+      kind: 'doubao',
+      cookie: 'sessionid=mig' + i,
+      lastState: 'new',
+    });
+  }
+
+  const first = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(first.accounts.length, 20, '单次最多解密 20 条');
+  assert.equal(first.pending, 5, '其余 5 条标记为迁移中');
+  assert.equal(first.broken, 0, '未解密不等于损坏');
+
+  // 第二次打开：上一轮已迁移 10 条，剩余 15 条在上限内，全部显示
+  const second = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(second.accounts.length, 25);
+  assert.equal(second.pending, 0);
+});

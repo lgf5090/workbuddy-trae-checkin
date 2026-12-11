@@ -617,16 +617,31 @@ function makePlatformKit(spec) {
     return openRecord(env, raw, acctKey(id));
   }
 
+  /**
+   * 单次调用最多解密多少条旧记录。
+   * 每条解密都要一次 HKDF deriveKey + AES-GCM（旧密钥候选还会成倍放大），
+   * 导入或升级后有 N 条旧记录时，一次性全解密很容易吃掉免费版 10ms CPU（1102）。
+   */
+  const LIST_DECRYPT_CAP = 20;
+
   /** 只返回未停用的账号；老 metadata 没有 enabled 字段时退回解密确认 */
   async function listEnabledAccounts(env) {
     const list = await listAccounts(env);
     const out = [];
+    let decrypted = 0;
     for (const m of list) {
       const fresh = m.metadata && typeof m.metadata === 'object' && m.metadata.v === META_VER;
       if (fresh) {
         if (m.metadata.enabled !== false) out.push(m);
         continue;
       }
+      if (decrypted >= LIST_DECRYPT_CAP) {
+        // 超出上限的旧记录先按「未停用」放行：签到路径会在账号锁内重读并复查
+        // enabled，停用的账号在那里被跳过，不会被误签。
+        out.push(m);
+        continue;
+      }
+      decrypted++;
       const a = await getAccount(env, m.id).catch(() => null);
       if (a && a.enabled !== false) out.push(m);
     }
@@ -1194,17 +1209,21 @@ function makePlatformKit(spec) {
     // 没带 metadata、或 metadata 是旧版本（缺新字段）的老记录才真读一遍密文，
     // 且单条失败只标记出来，不让整个列表 500。
     const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object' || m.metadata.v !== META_VER);
+    // 单次只解密前 LIST_DECRYPT_CAP 条：其余的这次先不显示，等渐进迁移把它们
+    // 带到新 metadata 之后自然就出现在列表里，避免一次性全量解密触发 1102。
+    const needHead = need.slice(0, LIST_DECRYPT_CAP);
+    const pendingIds = need.slice(LIST_DECRYPT_CAP).map((m) => m.id);
     const loaded = new Map();
     const brokenIds = [];
     const needMigrate = [];
-    if (need.length) {
-      const settled = await Promise.allSettled(need.map((m) => getAccount(env, m.id)));
+    if (needHead.length) {
+      const settled = await Promise.allSettled(needHead.map((m) => getAccount(env, m.id)));
       settled.forEach((s, i) => {
         if (s.status === 'fulfilled' && s.value) {
-          loaded.set(need[i].id, publicAccount(s.value, now, today));
-          needMigrate.push(need[i].id);
+          loaded.set(needHead[i].id, publicAccount(s.value, now, today));
+          needMigrate.push(needHead[i].id);
         } else {
-          brokenIds.push(need[i].id);
+          brokenIds.push(needHead[i].id);
         }
       });
     }
@@ -1229,7 +1248,8 @@ function makePlatformKit(spec) {
       const metaOk = m.metadata && typeof m.metadata === 'object' && m.metadata.v === META_VER;
       const a = metaOk ? m.metadata : loaded.get(m.id);
       if (!a) {
-        if (!brokenIds.includes(m.id)) brokenIds.push(m.id);
+        // 还没轮到解密的旧记录不算损坏，别把它们误报成「无法解密」
+        if (!pendingIds.includes(m.id) && !brokenIds.includes(m.id)) brokenIds.push(m.id);
         continue;
       }
       // today / signedToday / ranToday 跨天会过期，按当前时间重新判定
@@ -1253,6 +1273,9 @@ function makePlatformKit(spec) {
       ...(extra || {}),
       broken: brokenIds.length,
       brokenIds: brokenIds.slice(0, 20),
+      // 旧记录超过单次解密上限：这次先不显示，刷新几次后随渐进迁移出现
+      pending: pendingIds.length,
+      pendingIds: pendingIds.slice(0, 20),
     });
   }
 
@@ -8429,6 +8452,15 @@ function signedCount(list){
 
 /* 无法解密的账号记录：列表接口会返回 broken / brokenIds，之前完全不可见；
    这里给一条提示和逐条删除入口，避免坏记录永远占着 KV 又无法处理。 */
+/* 旧记录超过单次解密上限：这次先不显示，刷新几次后随渐进迁移出现。
+   与「无法解密」区分开，避免用户以为记录坏了。 */
+function pendingBanner(p, d){
+  const n = Number(d && d.pending) || 0;
+  if(!n) return '';
+  return '<div class="err broken-box" role="status">还有 ' + n
+    + ' 条旧记录正在迁移（每次打开列表最多处理一批），刷新页面即可看到。</div>';
+}
+
 function brokenBanner(p, d){
   const n = Number(d && d.broken) || 0;
   if(!n) return '';
@@ -8492,7 +8524,7 @@ function renderTrae(d){
   const filtered = filterAccounts('trae', d.accounts);
   refreshListCount('trae', filtered.length, d.accounts.length);
   if(!d.accounts.length){
-    box.innerHTML = brokenBanner('trae', d) + '<div class="empty">还没有账号，右侧扫码添加</div>';
+    box.innerHTML = pendingBanner('trae', d) + brokenBanner('trae', d) + '<div class="empty">还没有账号，右侧扫码添加</div>';
     bindDel();
     return;
   }
@@ -8511,7 +8543,7 @@ function renderTrae(d){
     { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
-  box.innerHTML = brokenBanner('trae', d)
+  box.innerHTML = pendingBanner('trae', d) + brokenBanner('trae', d)
     + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
@@ -8553,7 +8585,7 @@ function renderWb(d){
   const filtered = filterAccounts('wb', d.accounts);
   refreshListCount('wb', filtered.length, d.accounts.length);
   if(!d.accounts.length){
-    box.innerHTML = brokenBanner('wb', d) + '<div class="empty">还没有账号，右侧扫码添加</div>';
+    box.innerHTML = pendingBanner('wb', d) + brokenBanner('wb', d) + '<div class="empty">还没有账号，右侧扫码添加</div>';
     bindDel();
     return;
   }
@@ -8573,7 +8605,7 @@ function renderWb(d){
     { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
-  box.innerHTML = brokenBanner('wb', d)
+  box.innerHTML = pendingBanner('wb', d) + brokenBanner('wb', d)
     + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
@@ -8610,7 +8642,7 @@ function renderQoder(d){
   const filtered = filterAccounts('qoder', d.accounts);
   refreshListCount('qoder', filtered.length, d.accounts.length);
   if(!d.accounts.length){
-    box.innerHTML = brokenBanner('qoder', d) + '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>';
+    box.innerHTML = pendingBanner('qoder', d) + brokenBanner('qoder', d) + '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>';
     bindDel();
     return;
   }
@@ -8637,7 +8669,7 @@ function renderQoder(d){
     { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
-  box.innerHTML = brokenBanner('qoder', d) + warn
+  box.innerHTML = pendingBanner('qoder', d) + brokenBanner('qoder', d) + warn
     + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
@@ -9171,7 +9203,7 @@ function renderDoubao(d){
   const filtered = filterAccounts('doubao', d.accounts);
   refreshListCount('doubao', filtered.length, d.accounts.length);
   if(!d.accounts.length){
-    box.innerHTML = brokenBanner('doubao', d) + '<div class="empty">还没有账号，右侧粘贴 Cookie 添加</div>';
+    box.innerHTML = pendingBanner('doubao', d) + brokenBanner('doubao', d) + '<div class="empty">还没有账号，右侧粘贴 Cookie 添加</div>';
     bindDel();
     return;
   }
@@ -9194,7 +9226,7 @@ function renderDoubao(d){
     { key:'credits', label:'余额' },
     { key:'lastRun', label:'上次运行' },
   ];
-  box.innerHTML = brokenBanner('doubao', d) + warn
+  box.innerHTML = pendingBanner('doubao', d) + brokenBanner('doubao', d) + warn
     + '<table><thead><tr>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
