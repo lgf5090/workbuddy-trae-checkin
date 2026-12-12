@@ -922,6 +922,7 @@ function makePlatformKit(spec) {
     const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy');
     if (!rows.length) return;
     _streakCache = { at: 0, value: new Map() };
+    invalidateStatsCache();
     const key = 'stat:' + day;
     // 只读改写当天：账号多时也只是一天的数据，不会随月份增长
     const apply = async () => {
@@ -7682,9 +7683,18 @@ async function readStatDeltas(env, platform, days) {
     .sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
 }
 
+/* 统计结果缓存 2 分钟：签到后统计页会被反复打开，不必每次都重读几百个 KV 键。
+   recordStats 写入时会清掉缓存，保证签到后第一次请求拿到最新数据。 */
+let _statsCache = { at: 0, key: '', value: null };
+function invalidateStatsCache() { _statsCache = { at: 0, key: '', value: null }; }
+
 async function buildStats(env, days) {
   if (!env.KV) throw new Error('未绑定 KV：统计需要 KV 命名空间');
   const n = Math.min(Math.max(Number(days) || 30, 1), 180);
+  const cacheKey = String(n);
+  if (Date.now() - _statsCache.at < 120000 && _statsCache.key === cacheKey && _statsCache.value) {
+    return _statsCache.value;
+  }
   const list = dayRange(n);
   const months = Array.from(new Set(list.map((d) => d.slice(0, 7))));
 
@@ -7890,7 +7900,7 @@ async function buildStats(env, days) {
 
   const best = dayRows.reduce((m, r) => (r.total > m.total ? r : m), { total: 0, d: '' });
 
-  return {
+  const result = {
     range: { days: n, from: list[0], to: list[list.length - 1] },
     summary: {
       today: today.total,
@@ -7913,6 +7923,8 @@ async function buildStats(env, days) {
     accounts,
     generatedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
   };
+  _statsCache = { at: Date.now(), key: cacheKey, value: result };
+  return result;
 }
 
 /* ------------------------------------------------------------------ */
@@ -10136,7 +10148,7 @@ function renderPlatform(p, d){
   else if(p === 'qoder') renderQoder(d);
   else renderDoubao(d);
 }
-function applyRunResultLocal(p, r){
+function applyRunResultLocal(p, r, skipRender){
   if(!r || !r.id) return;
   noteRunResult(p, r);
   const d = state.data[p];
@@ -10160,8 +10172,11 @@ function applyRunResultLocal(p, r){
     a.lastRun = new Date(Date.now() + 8*3600e3).toISOString().replace('Z', ' +08:00');
   }
   a.failStreak = r.failStreak != null ? r.failStreak : a.failStreak;
-  renderPlatform(p, d);
-  renderStat();
+  // skipRender：调用方紧接着会 load() 整表重绘，这里先不画，省掉一次全量 innerHTML
+  if(!skipRender){
+    renderPlatform(p, d);
+    renderStat();
+  }
 }
 
 /* 旧版本把 status.credits + extra_credits 当成到账金额，免费号会被写成 200。
@@ -10278,7 +10293,7 @@ function runAccount(p, id, force){
       } else {
         toast((r.label || '') + '：' + (r.msg || (r.state === 'skipped' ? '今日已完成' : '完成')));
       }
-      applyRunResultLocal(p, r);
+      applyRunResultLocal(p, r, true);
       return load(p);
     })
     .catch(function(e){ showErr(p, e); })
