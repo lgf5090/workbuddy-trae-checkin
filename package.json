@@ -2,6 +2,9 @@
   "name": "workbuddy-trae-checkin",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "lint": "eslint worker.js tests && node scripts/lint-page.mjs",
     "test": "npm run test:unit && npm run test:integration",
