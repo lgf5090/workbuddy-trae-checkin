@@ -258,7 +258,10 @@ function selfFetchImpl(env) {
   return fetch;
 }
 
-/** KV 账号锁：best-effort（KV 最终一致，不能当强一致锁），用来降低并发轮换令牌的概率 */
+/** KV 账号锁：best-effort（KV 最终一致，不能当强一致锁），用来降低并发轮换令牌的概率。
+ *  KV TTL 比锁 exp 多 30 秒：防止时钟偏移导致锁还没过期键就先被回收。
+ *  释放路径用 read-then-delete，有竞态但最坏情况只是锁提前过期，不会丢数据。
+ *  真正的强一致需要 Durable Object，当前架构有意不用（需付费计划）。 */
 async function withKvLock(kv, name, fn, ttlMs = 45000) {
   if (!kv) return { ok: true, value: await fn() };
   const key = 'lock:' + name;
@@ -756,8 +759,11 @@ function makePlatformKit(spec) {
   /**
    * 连续签到天数：旧格式读 3 个月的整月明细，新格式读月度成功位图。
    * 位图一个月一个键，recordStats 只改成功那一位，不再重写整月明细。
+   * 结果缓存 5 分钟：连签天数不会频繁变化，列表页不必每次都打 7 次 KV。
    */
+  let _streakCache = { at: 0, value: new Map() };
   async function statStreaks(env, now = Date.now()) {
+    if (Date.now() - _streakCache.at < 300000) return _streakCache.value;
     const today = bjDay(now);
     const months = [];
     const cur = new Date(now + 8 * 3600e3);
@@ -833,6 +839,7 @@ function makePlatformKit(spec) {
       }
       if (streak) out.set(id, streak);
     }
+    _streakCache = { at: Date.now(), value: out };
     return out;
   }
 
@@ -914,6 +921,7 @@ function makePlatformKit(spec) {
     // busy 只是「这轮没轮到」，不能覆盖当天已有的签到状态
     const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy');
     if (!rows.length) return;
+    _streakCache = { at: 0, value: new Map() };
     const key = 'stat:' + day;
     // 只读改写当天：账号多时也只是一天的数据，不会随月份增长
     const apply = async () => {
@@ -946,7 +954,7 @@ function makePlatformKit(spec) {
     try {
       let locked = { busy: true };
       for (let attempt = 0; attempt < 4; attempt++) {
-        if (attempt) await new Promise((r) => setTimeout(r, 300 * attempt));
+        if (attempt) await new Promise((r) => setTimeout(r, 100 * (1 << attempt) + Math.random() * 100));
         locked = await withKvLock(kv(env), key, apply, 15000);
         if (!locked.busy) break;
       }
@@ -1060,6 +1068,7 @@ function makePlatformKit(spec) {
   /** 内部批量签到：只接受父调用的分片请求，统计由父调用统一记录 */
   async function handleRunBatch(request, env) {
     const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
     const all = (Array.isArray(body.ids) ? body.ids : [])
       .map((x) => String(x ?? '').trim())
       .filter(Boolean);
@@ -1163,6 +1172,7 @@ function makePlatformKit(spec) {
   /** 单账号签到：控制台每一行的「签到 / 重签」按钮走这里 */
   async function handleRunOne(request, env) {
     const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
     const id = String(body.id ?? '').trim();
     const force = body.force === true || body.force === 1 || body.force === '1';
     // 批量签到由外层 handleRun 统一记统计，自请求带 stats:false，别把同一次运行记两遍
@@ -1281,6 +1291,7 @@ function makePlatformKit(spec) {
 
   async function handleRemove(request, env) {
     const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
     const id = String(body.id ?? '').trim();
     if (!id) return json({ error: '缺少 id' }, 400);
     // 删除前先读旧记录：去重索引要靠它清理，否则下次用同一 uid 添加会被索引误导。
@@ -1298,6 +1309,7 @@ function makePlatformKit(spec) {
   /** 改备注：昵称取不到时就靠这个，改成什么由用户定 */
   async function handleRename(request, env) {
     const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
     const id = String(body.id ?? '').trim();
     const label = String(body.label ?? '').trim().slice(0, 40);
     if (!id) return json({ error: '缺少 id' }, 400);
@@ -1322,6 +1334,7 @@ function makePlatformKit(spec) {
    */
   async function handleEnable(request, env) {
     const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
     if (typeof body.enabled !== 'boolean') return json({ error: '缺少 enabled（true/false）' }, 400);
     const enabled = body.enabled;
 
@@ -2770,6 +2783,7 @@ async function handleLoginPoll(request, env) {
  */
 async function handleLoginClaim(request, env) {
   const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const text = String(body.url || body.text || '').trim();
   if (!text) return json({ error: '请粘贴回调地址' }, 400);
 
@@ -3400,6 +3414,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 /** 扫码登录：申请二维码（其实是一个官方登录页地址） */
 async function handleLoginStart(request, env) {
   const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const regionKey = body.region == null || body.region === '' ? 'cn' : String(body.region);
   if (!Object.hasOwn(REGIONS, regionKey)) return json({ error: '不支持的地区' }, 400);
   const region = REGIONS[regionKey];
@@ -3915,6 +3930,7 @@ async function sha256b64url(str) {
  */
 async function handleLoginStart(request, env) {
   const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const regionKey = body.region == null || body.region === '' ? 'cn' : String(body.region);
   if (!Object.hasOwn(REGIONS, regionKey)) return json({ error: '不支持的地区' }, 400);
   const region = REGIONS[regionKey];
@@ -4478,6 +4494,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 /** 控制台保存设备身份：加密存 KV，优先于环境变量；带 accountId 时只给这一个账号用 */
 async function handleMachineSave(request, env) {
   const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const regionKey = body.region == null || body.region === '' ? 'cn' : String(body.region);
   if (!Object.hasOwn(REGIONS, regionKey)) return json({ error: '不支持的地区' }, 400);
   const region = REGIONS[regionKey];
@@ -4515,6 +4532,7 @@ async function handleMachineSave(request, env) {
 /** 清除控制台保存的设备身份，回落到环境变量；带 accountId 时只清这个账号的 */
 async function handleMachineClear(request, env) {
   const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const regionKey = body.region == null || body.region === '' ? 'cn' : String(body.region);
   if (!Object.hasOwn(REGIONS, regionKey)) return json({ error: '不支持的地区' }, 400);
   const region = REGIONS[regionKey];
@@ -5183,6 +5201,7 @@ async function signinOne(env, acct, { force = false } = {}) {
 
 async function handleAdd(request, env) {
   const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   if (String(body.cookie || '').length > 8192) {
     return json({ error: 'Cookie 过长（上限 8KB）' }, 400);
   }
@@ -5316,6 +5335,7 @@ async function handleAddInner(env, body, cookie, pairs) {
 
 async function handleCookie(request, env) {
   const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const id = String(body.id || '').trim();
   if (!id) return json({ error: '账号不存在' }, 404);
   if (String(body.cookie || '').length > 8192) {
@@ -5368,6 +5388,7 @@ async function handleCookie(request, env) {
 
 async function handleMode(request, env) {
   const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const id = String(body.id || '').trim();
   if (!id) return json({ error: '账号不存在' }, 404);
   const autoClaim = body.autoClaim === true;
@@ -5681,7 +5702,7 @@ async function readBody(request, limit = MAX_BODY_BYTES) {
       total += value.byteLength;
       if (total > limit) {
         await reader.cancel().catch(() => {});
-        return {};
+        return null;
       }
       chunks.push(value);
     }
@@ -5694,7 +5715,7 @@ async function readBody(request, limit = MAX_BODY_BYTES) {
     const raw = _dec.decode(buf);
     return raw ? JSON.parse(raw) : {};
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -5895,11 +5916,11 @@ async function signSession(env, ttlSec = SESSION_TTL) {
 }
 
 /** 全局吊销水位：/api/logout 写入当前时间，早于它的会话全部失效。
-    读一次缓存 60 秒，正常请求不会每个都打 KV。 */
+    读一次缓存 15 秒，正常请求不会每个都打 KV；吊销后最多 15 秒全边缘生效。 */
 let _sessionFloor = { at: 0, value: 0 };
 async function sessionFloor(env) {
   if (!env.KV) return 0;
-  if (Date.now() - _sessionFloor.at < 60000) return _sessionFloor.value;
+  if (Date.now() - _sessionFloor.at < 15000) return _sessionFloor.value;
   let v = 0;
   try {
     v = Number(await env.KV.get('session:floor')) || 0;
@@ -7466,7 +7487,7 @@ async function collectFreshFailures(env, result) {
   let fresh = 0;
   const keys = [];
   const seen = async (key) => {
-    try { return !!(await store.get(key)); } catch { return false; }
+    try { return !!(await store.get(key)); } catch { return true; }
   };
   for (const [platform] of platformModules(env)) {
     const d = result && result[platform];
@@ -7594,14 +7615,16 @@ async function readStatDeltas(env, platform, days) {
   const keys = [];
   try {
     let cursor;
+    let scanned = 0;
     do {
       const r = await env.KV.list({ prefix, cursor });
       for (const k of r.keys) {
         const rest = String(k.name).slice(prefix.length);
         const day = rest.split(':')[0];
         if (days.has(day)) keys.push(k.name);
+        if (++scanned >= 200) break;
       }
-      cursor = r.list_complete ? null : r.cursor;
+      cursor = r.list_complete || scanned >= 200 ? null : r.cursor;
     } while (cursor);
   } catch {
     return [];
@@ -8110,7 +8133,7 @@ const PAGE_CSS = `
   .list-count{color:var(--dim);font-size:12px;white-space:nowrap}
   .pager{display:flex;gap:6px;align-items:center;justify-content:flex-end;margin-top:9px;font-size:12px;color:var(--dim)}
   .pager button{padding:3px 8px;font-size:12px}
-  tr.off td{opacity:.78}
+  tr.off td{opacity:.88}
   .sw{position:relative;display:inline-block;width:34px;height:18px;vertical-align:middle}
   .sw input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
   .sw i{position:absolute;inset:0;background:var(--line-2);border-radius:999px;transition:.15s;pointer-events:none}
@@ -8203,7 +8226,7 @@ const PAGE_CSS = `
   .broken-box{max-height:none}
   .broken-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
   .broken-item{display:inline-flex;align-items:center;gap:6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px}
-  .broken-item button{font-size:12px;padding:1px 6px}
+  .broken-item button{font-size:12px;padding:1px 6px;min-height:24px}
   .db-lab{display:block;font-family:var(--mono);font-size:11px;letter-spacing:.1em;
     color:var(--dim);margin:12px 0 6px}
   .db-inp{width:100%;font:inherit;font-size:13px;padding:9px 11px;border:1px solid var(--line-2);border-radius:10px;
@@ -8281,7 +8304,7 @@ const PAGE_CSS = `
   .legend{display:flex;flex-wrap:wrap;gap:8px;margin:10px 2px 0;font-size:12px;color:var(--dim)}
   .legend span{cursor:pointer;padding:4px 9px;border-radius:999px;border:1px solid transparent;user-select:none}
   .legend span:hover{background:var(--idle-bg)}
-  .legend span.off{opacity:.72;text-decoration:line-through}
+  .legend span.off{opacity:.85;text-decoration:line-through}
   .legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px;vertical-align:-1px}
   .legend b{color:var(--txt);font-variant-numeric:tabular-nums}
   .fr{color:var(--bad);font-variant-numeric:tabular-nums}
@@ -8517,7 +8540,7 @@ function opsHtmlDoubao(a){
   const off = a.enabled === false;
   return '<button class="go" data-one="doubao|' + id + '|0"'
     + (signed || off ? ' disabled title="' + (off ? '账号已停用，请先启用' : '今日已完成，点「重签」可强制再查一次') + '"' : '')
-    + '>' + ICON_CHECK + (a.autoClaim ? '签到' : '查询') + '</button>'
+    + '>' + ICON_CHECK + (a.autoClaim ? (off ? '停用' : signed ? '已签' : '签到') : (off ? '停用' : '查询')) + '</button>'
     + (a.autoClaim ? '<button class="re" data-one="doubao|' + id + '|1"'
       + (off ? ' disabled title="账号已停用，请先启用"' : ' title="忽略今日已签重新查询；今天已尝试领取则不会重复提交"')
       + '>' + ICON_REFRESH + '重签</button>' : '')
@@ -8526,7 +8549,7 @@ function opsHtmlDoubao(a){
       + ICON_TOGGLE + (a.autoClaim ? '自动：开' : '自动：关') + '</button>'
     + '<button data-bal="doubao|' + id + '" title="查询活动里带的最新余额（只读，不会领取）">' + ICON_BAL + '查余额</button>'
     + '<button data-info="doubao|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
-    + '<button data-more="doubao|' + id + '" title="更多操作（含删除，触屏/键盘可用）">⋯</button>';
+    + '<button data-more="doubao|' + id + '" title="更多操作（含删除，触屏/键盘可用）" aria-label="更多操作">⋯</button>';
 }
 
 function api(path, opts){
@@ -8682,13 +8705,13 @@ function opsHtml(p, a){
       : '查询平台最新余额（只读，不会签到）';
   return '<button class="go" data-one="' + p + '|' + id + '|0"'
     + (signed || off ? ' disabled title="' + (off ? '账号已停用，请先启用' : '今日已签，点「重签」可强制再提交一次') + '"' : ' title="只签这个账号，已签会跳过"')
-    + '>' + ICON_CHECK + '签到</button>'
+    + '>' + ICON_CHECK + (off ? '停用' : signed ? '已签' : '签到') + '</button>'
     + '<button class="re" data-one="' + p + '|' + id + '|1"'
     + (off ? ' disabled title="账号已停用，请先启用"' : ' title="忽略今日已签，重新提交一次"') + '>' + ICON_REFRESH + '重签</button>'
     + machine
     + '<button data-bal="' + p + '|' + id + '" title="' + balTitle + '">' + ICON_BAL + balText + '</button>'
     + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
-    + '<button data-more="' + p + '|' + id + '" title="更多操作（含删除，触屏/键盘可用）">⋯</button>';
+    + '<button data-more="' + p + '|' + id + '" title="更多操作（含删除，触屏/键盘可用）" aria-label="更多操作">⋯</button>';
 }
 
 /* 统计分母：永远不会签到的账号（如豆包工作号 inactive）不计入 */
@@ -9724,7 +9747,7 @@ function setStatSort(key){
 function bindStatsUI(){
   function keyActivate(el, fn){
     el.tabIndex = 0;
-    el.setAttribute('role', 'button');
+    if (el.tagName !== 'TH') el.setAttribute('role', 'button');
     el.onkeydown = function(e){
       if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); fn(); }
     };
@@ -10170,6 +10193,12 @@ document.querySelectorAll('.tab').forEach(function(t){
   document.querySelectorAll('.nv-mask').forEach(function(m){
     m.setAttribute('role', 'dialog');
     m.setAttribute('aria-modal', 'true');
+    // 把弹窗标题关联到 aria-labelledby，读屏器能念出弹窗名称
+    const h = m.querySelector('.nv-head h3');
+    if (h) {
+      if (!h.id) h.id = m.id + '-title';
+      m.setAttribute('aria-labelledby', h.id);
+    }
   });
   // 记录每个弹窗的打开顺序：Esc 只关最上层，
   // 否则从通知弹窗打开 Bark/邮箱详情后按 Esc，会把父弹窗一起关掉。
@@ -11448,11 +11477,11 @@ const PAGE_HTML = `<!DOCTYPE html>
     </header>
 
     <nav class="tabs" role="tablist" aria-label="平台与统计">
-      <button class="tab on" data-tab="trae"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span>Trae <b id="cntTrae">0</b></button>
-      <button class="tab" data-tab="wb"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>WorkBuddy <b id="cntWb">0</b></button>
-      <button class="tab" data-tab="qoder"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>Qoder <b id="cntQoder">0</b></button>
-      <button class="tab" data-tab="doubao"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>豆包 <b id="cntDoubao">0</b></button>
-      <button class="tab" data-tab="stats"><svg style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;vertical-align:-2px;margin-right:3px" viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>统计 <b id="cntStats">—</b></button>
+      <button class="tab on" data-tab="trae"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span>Trae <b id="cntTrae" aria-label="已签数量">0</b></button>
+      <button class="tab" data-tab="wb"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>WorkBuddy <b id="cntWb" aria-label="已签数量">0</b></button>
+      <button class="tab" data-tab="qoder"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>Qoder <b id="cntQoder" aria-label="已签数量">0</b></button>
+      <button class="tab" data-tab="doubao"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>豆包 <b id="cntDoubao" aria-label="已签数量">0</b></button>
+      <button class="tab" data-tab="stats"><svg style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;vertical-align:-2px;margin-right:3px" viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>统计 <b id="cntStats" aria-label="今日积分">—</b></button>
     </nav>
 
     <section class="panel" id="panel-trae">
@@ -12015,9 +12044,16 @@ export default {
           return json({ error: '登录请求体过大' }, 413);
         }
         const ip = request.headers.get('CF-Connecting-IP') || '';
+        // 已持有有效会话的请求不受 IP 限流影响：避免同 NAT 下其他人的失败连坐管理员。
+        const preSession = await checkAdmin(request, env);
+        if (preSession.ok) {
+          rememberSelfOrigin(env, ctx, url.origin);
+          return json({ ok: true, via: preSession.via });
+        }
         const rl = await checkLoginRate(env, ip);
         if (rl.blocked) return json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429);
         const body = method === 'POST' ? await readBody(request, 64 * 1024) : {};
+        if (!body) return json({ error: '登录请求体格式错误' }, 400);
         const pwd = String(body.password || '');
         // Header 里的 X-Admin-Token / Authorization 也是密码候选：
         // 之前只对 POST body 计限流，GET + Header 可以无限猜 ADMIN_TOKEN。
@@ -12156,6 +12192,7 @@ export default {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         const body = await readBody(request);
+        if (!body) return json({ error: '请求体JSON格式错误' }, 400);
         // 必须显式确认，避免误触；默认 dryRun，只有 dryRun:false 才真正写回
         if (String(body.confirm || '') !== 'REKEY') {
           return json({ error: '请传 {"confirm":"REKEY"} 确认密钥迁移' }, 400);
@@ -12175,6 +12212,7 @@ export default {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         const body = await readBody(request);
+        if (!body) return json({ error: '请求体JSON格式错误' }, 400);
         if (!backupPassphraseOk(body.passphrase)) {
           return json({ error: '备份口令至少 12 个字符，且要包含两类字符（字母 / 数字 / 符号）' }, 400);
         }
@@ -12193,6 +12231,7 @@ export default {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         const body = await readBody(request);
+        if (!body) return json({ error: '请求体JSON格式错误' }, 400);
         if (!backupPassphraseLenOk(body.passphrase)) {
           return json({ error: '请输入备份口令（1-128 个字符）' }, 400);
         }
@@ -12221,6 +12260,7 @@ export default {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         const body = await readBody(request);
+        if (!body) return json({ error: '请求体JSON格式错误' }, 400);
         if (typeof body.enabled !== 'boolean') {
           return json({ error: '缺少 enabled（true/false）' }, 400);
         }
@@ -12265,6 +12305,7 @@ export default {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         const body = await readBody(request);
+        if (!body) return json({ error: '请求体JSON格式错误' }, 400);
         let prev;
         try {
           prev = await loadNotifyConfigStrict(env);

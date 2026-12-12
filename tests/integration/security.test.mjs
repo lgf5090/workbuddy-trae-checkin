@@ -160,3 +160,57 @@ test('CSRF 闸门不影响 /cron 与内部自请求', async (t) => {
   const res = await h.fetch('/cron', { method: 'POST', headers: { 'x-cron-secret': CRON_SECRET } });
   assert.equal(res.status, 202, 'CSRF 闸门不应拦下 /cron');
 });
+
+test('畸形 JSON 请求体返回 400 而非静默当空对象', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+
+  // 删除接口：畸形 body 应返回 400，而非被当成「缺少 id」的 400
+  const remove = await h.fetch('/wb/api/remove', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: '{bad json!!!',
+  });
+  assert.equal(remove.status, 400);
+  const removeBody = await remove.json();
+  assert.match(removeBody.error, /JSON|格式/i);
+
+  // 登录接口：畸形 body 同样返回 400
+  const login = await h.fetch('/api/ping', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: 'not-json-at-all',
+  });
+  assert.equal(login.status, 400);
+});
+
+test('有效会话不受 IP 登录锁定影响（防 NAT 连坐 DoS）', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+
+  // 先用错误密码把 IP 锁住
+  for (let i = 0; i < 6; i++) {
+    await h.fetch('/api/ping', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'wrong-password-' + i }),
+    });
+  }
+
+  // 无会话的新请求应被 429
+  const blocked = await h.fetch('/api/ping', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ password: 'another-wrong' }),
+  });
+  assert.equal(blocked.status, 429);
+
+  // 持有有效会话的请求应正常通过（不被 IP 锁连坐）
+  const ok = await h.fetch('/api/ping', {
+    method: 'GET',
+    headers: { ...cookieHeader(cookie) },
+  });
+  assert.equal(ok.status, 200);
+});
