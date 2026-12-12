@@ -36,6 +36,7 @@
 | Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求口令，**只用于 `/<platform>/api/run-one` 与 `/api/run-batch`**；Worker 用它签发 60 秒、绑定方法/路径的 HMAC 令牌，网络上不再传口令明文。不配时自动改用 `SESSION_SECRET` / `ADMIN_TOKEN` 签名，仍会走分片自请求 |
 | Secret          | `SESSION_SECRET` | （可选）会话 Cookie 签名密钥；不配时用 `ADMIN_TOKEN`，换密码即让所有旧会话失效 |
 | Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求优先用它，未配置时登录成功会自动学习 origin |
+| Service Binding | `SELF`        | （可选）指向自身的 Service Binding；配了之后分片自请求不再走公网 origin，延迟更低、不消耗外部请求配额。在 wrangler.jsonc 里加 `"services": [{"binding": "SELF", "service": "workbuddy-trae-checkin"}]` |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
 | Variable        | `RUN_BUDGET_MS` | （可选）单次批量/Cron 的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮，避免整轮被墙钟限制截断 |
 | Variable        | `RUN_BATCH_SIZE` | （可选）每个分片自请求处理几个账号，默认 6（Trae 默认 4，因为它每账号要打 5~8 个上游请求）；账号重试多、上游慢时可调小，避免单次调用子请求触顶 |
@@ -335,7 +336,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "powershell -NoProfile -Ex
   "at": "2026-10-24 16:42:00 +08:00",
   "trae": { "accounts": 1, "checked": 1, "already": 0, "failed": 0, "results": [...] },
   "wb":   { "accounts": 1, "checked": 0, "already": 1, "failed": 0, "results": [...] },
-  "qoder":{ "count": 2, "results": [...] }
+  "qoder":{ "accounts": 2, "checked": 1, "already": 0, "failed": 1, "results": [...] }
 }
 ```
 
@@ -344,7 +345,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "powershell -NoProfile -Ex
 #### 5. 几个注意点
 
 - **不会重复加分**：签到接口是幂等的，多调几次只是多跑几遍流程，已经领过的会显示「今日已签」。
-- **同一次调用会串行跑四个平台**，整体耗时取决于账号数量，通常几秒。如果调度器有超时限制（比如 5 秒），调大一点。
+- **同一次调用会并行跑四个平台（并发 2）**，整体耗时取决于账号数量，通常几秒。如果调度器有超时限制（比如 5 秒），调大一点。
 - **口令错了返回 401** `{"error":"口令不对"}`；没配任何口令返回 500。
 - **`/cron` 走的是 `force=false`**：账号在冷却期内、或今天已签，会直接跳过，不会硬刷接口。想强制重试用控制台的「强制重签」按钮（它带 `force=1`），或调 `POST /trae/api/run?force=1`（`/wb/`、`/qoder/` 同理）。
 
