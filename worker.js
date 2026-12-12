@@ -2571,7 +2571,10 @@ async function saveScannedAccountInner(env, { label, refreshToken, accessToken, 
   if (!target) {
     // 老记录没有索引、或只能靠完全相同的 refreshToken 判定：回退全量扫描一次，
     // 命中后 putAccount 会顺手补上索引，之后再扫码就不用再扫全表。
+    // 上限 DEDUP_FALLBACK_LIMIT：账号多时防止 CPU 爆表（PERF-04）。
+    let scanned = 0;
     for (const meta of await listAccounts(env)) {
+      if (scanned++ >= DEDUP_FALLBACK_LIMIT) break;
       const old = await getAccount(env, meta.id).catch(() => null);
       if (!old) continue;
       const sameUid = !!(uid && old.uid && String(old.uid) === uid);
@@ -3126,7 +3129,9 @@ async function persistAccountInner(env, { refreshToken, label, accessToken, regi
     if (hit && regionOf(hit.region).key === reg.key && accountUid(hit) === uid) target = hit;
   }
   if (!target) {
+    let scanned = 0;
     for (const meta of await listAccounts(env)) {
+      if (scanned++ >= DEDUP_FALLBACK_LIMIT) break;
       const old = await getAccount(env, meta.id).catch(() => null);
       if (!old) continue;
       const sameRegion = regionOf(old.region).key === reg.key;
@@ -4069,7 +4074,9 @@ async function persistAccountInner(env, { accessToken, refreshToken, userId, ema
       }
     }
     if (!target) {
+      let scanned = 0;
       for (const meta of await listAccounts(env)) {
+        if (scanned++ >= DEDUP_FALLBACK_LIMIT) break;
         const old = await getAccount(env, meta.id).catch(() => null);
         if (!old || regionOf(old.region).key !== reg.key) continue;
         const oldUid = String(old.userId || jwtClaims(old.accessToken).sub || jwtClaims(old.accessToken).uid || '').trim();
@@ -5210,14 +5217,19 @@ async function handleAddInner(env, body, cookie, pairs) {
     if (hit && parseCookie(hit.cookie).pairs.sessionid_ss === pairs.sessionid_ss) same = hit;
   }
   if (!same) {
-    const existing = (await Promise.all((await listAccounts(env)).map((m) => getAccount(env, m.id).catch(() => null)))).filter(Boolean);
-    same = existing.find((a) => {
+    // 改成串行扫描 + 上限：原来 Promise.all 一次性并发解密全部账号，账号多时 CPU 爆表（PERF-04）。
+    let scanned = 0;
+    for (const meta of await listAccounts(env)) {
+      if (scanned++ >= DEDUP_FALLBACK_LIMIT) break;
+      const a = await getAccount(env, meta.id).catch(() => null);
+      if (!a) continue;
       const p = parseCookie(a.cookie).pairs;
-      return (
-        (pairs.sessionid && p.sessionid === pairs.sessionid) ||
-        (pairs.sessionid_ss && p.sessionid_ss === pairs.sessionid_ss)
-      );
-    });
+      if ((pairs.sessionid && p.sessionid === pairs.sessionid) ||
+          (pairs.sessionid_ss && p.sessionid_ss === pairs.sessionid_ss)) {
+        same = a;
+        break;
+      }
+    }
   }
   if (same) {
     // 先在一份副本上验证新 Cookie：校验失败（token_dead）不能覆盖掉原本有效的登录态，
@@ -6356,6 +6368,9 @@ async function exportAllAccounts(env) {
 /** 导入账号：按 id 覆盖写入当前 MASTER_KEY，并清掉删除 tombstone；metadata 由列表渐进重建 */
 /** 单次导入最多处理多少条：一次调用里解密 + 重新加密太多条会吃掉 10ms CPU 预算 */
 const IMPORT_BATCH = 100;
+
+/** 去重回退扫描上限：索引没命中时最多扫 100 条老记录，防止账号多时 CPU 爆表（PERF-04） */
+const DEDUP_FALLBACK_LIMIT = 100;
 
 /**
  * 导入账号。
