@@ -100,3 +100,38 @@ test('老记录没有 enabled 字段时默认启用', async (t) => {
   const list = await (await h.fetch('/trae/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.accounts[0].enabled, true);
 });
+
+test('批量删除：一次请求删多条，单条失败不影响其它条', async (t) => {
+  const h = await createHarness({ outbound: unexpected });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
+  await seed(h, 'wb', 'wb-a');
+  await seed(h, 'wb', 'wb-b');
+  await seed(h, 'wb', 'wb-c');
+
+  const res = await h.fetch('/wb/api/bulk-remove', {
+    method: 'POST', headers, body: JSON.stringify({ ids: ['wb-a', 'wb-b', 'wb-c'] }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(body.removed.sort(), ['wb-a', 'wb-b', 'wb-c']);
+  assert.equal(body.failed.length, 0);
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts.length, 0);
+});
+
+test('批量删除：ids 为空或不是数组时返回 400', async (t) => {
+  const h = await createHarness({ outbound: unexpected });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
+
+  for (const payload of [{ ids: [] }, { ids: 'not-array' }, {}]) {
+    const res = await h.fetch('/wb/api/bulk-remove', {
+      method: 'POST', headers, body: JSON.stringify(payload),
+    });
+    assert.equal(res.status, 400, JSON.stringify(payload));
+  }
+});

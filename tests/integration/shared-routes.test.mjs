@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ADMIN_TOKEN, INFO, MASTER_KEY, createHarness, cookieHeader } from './helpers.mjs';
+import { ADMIN_TOKEN, INFO, MASTER_KEY, createHarness, cookieHeader, jsonResponse } from './helpers.mjs';
 import { __test } from '../../worker.js';
 
 const LIST = { trae: '/trae/api/list', wb: '/wb/api/list', qoder: '/qoder/api/list', doubao: '/doubao/api/list' };
@@ -172,4 +172,21 @@ test('旧记录超过单次解密上限时，列表只解密前 20 条并标记 
   const second = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(second.accounts.length, 25);
   assert.equal(second.pending, 0);
+});
+
+test('分片大小 × 请求数不超过子请求预算：超限账号进入 ignoredIds 而非静默丢失', async (t) => {
+  const h = await createHarness({ outbound: async () => jsonResponse({ error: 'unmocked' }, 502) });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
+
+  // 超出分片上限的 id 会被返回到 ignoredIds，由父调用下一轮再处理
+  const ids = Array.from({ length: 30 }, (_, i) => 'budget-' + i);
+  const res = await h.fetch('/trae/api/run-batch', {
+    method: 'POST', headers, body: JSON.stringify({ ids, stats: false }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.ok(Array.isArray(body.ignoredIds), '超出分片的 id 要出现在 ignoredIds 里');
+  assert.equal(body.results.length + body.ignoredIds.length, 30, '不丢账号');
 });

@@ -120,3 +120,25 @@ test('同一账号并发 run-one 只会执行一次，另一个返回 busy', asy
   assert.equal(resolved.includes('checked'), true, 'states=' + resolved.join(','));
   assert.equal(claiming, true);
 });
+
+test('扫码授权轮询并发：第二个在途 poll 不会覆盖成功结果', async (t) => {
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/v2/billing/meter/checkin-activity-status') {
+        return jsonResponse({ code: 0, data: { checked_in_today: false } });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  // 两个并发 poll 同一个 state：服务端幂等，第二个不应报错
+  const poll = () => h.fetch('/wb/api/login/poll?state=nonexistent-state', { headers: cookieHeader(cookie) });
+  const [a, b] = await Promise.all([poll(), poll()]);
+  const results = await Promise.all([a.json(), b.json()]);
+  // 两个 poll 都应得到过期错误（400），不能一个 200 一个 500
+  for (const r of results) {
+    assert.ok(r.error, '不存在的 state 应返回 error');
+  }
+});

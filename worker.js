@@ -1303,7 +1303,36 @@ function makePlatformKit(spec) {
     if (indexOf && old) {
       for (const it of indexOf(old) || []) await indexDelete(env, it.kind, it.value);
     }
+    logEvent(env, 'info', 'accounts.remove', { platform, account: id });
     return json({ ok: true, removed: id });
+  }
+
+  /** 批量删除：一次请求删多条，逐条独立 try/catch，单条失败不影响其它条 */
+  async function handleBulkRemove(request, env) {
+    const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+    const ids = (Array.isArray(body.ids) ? body.ids : [])
+      .map((x) => String(x ?? '').trim())
+      .filter(Boolean)
+      .slice(0, 100);
+    if (!ids.length) return json({ error: '缺少 ids' }, 400);
+    const removed = [];
+    const failed = [];
+    for (const id of ids) {
+      try {
+        const old = await getAccount(env, id).catch(() => null);
+        await kv(env).put(deletedKey(id), '1', { expirationTtl: 86400 });
+        await kv(env).delete(acctKey(id));
+        if (indexOf && old) {
+          for (const it of indexOf(old) || []) await indexDelete(env, it.kind, it.value);
+        }
+        removed.push(id);
+      } catch {
+        failed.push(id);
+      }
+    }
+    logEvent(env, 'info', 'accounts.bulk_remove', { platform, removed: removed.length, failed: failed.length });
+    return json({ ok: true, removed, failed });
   }
 
   /** 改备注：昵称取不到时就靠这个，改成什么由用户定 */
@@ -1394,6 +1423,7 @@ function makePlatformKit(spec) {
     handleRunBatch,
     handleList,
     handleRemove,
+    handleBulkRemove,
     handleRename,
     handleEnable,
   };
@@ -1915,6 +1945,8 @@ const kit = makePlatformKit({
     // 私钥只报"有没有配"这个布尔，内容永不出门
     hasKeys: !!(a.privateKeyPem && a.publicKeyPem),
     hasDevice: !!String(a.deviceId || '').trim(),
+    // 令牌到期时间戳（秒）：前端据此提示「即将过期」，不泄露令牌内容
+    tokenExpiresAt: jwtExp(a.accessToken) || 0,
   }),
 });
 
@@ -1926,6 +1958,7 @@ const putAccount = kit.putAccount;
 const findByIndex = kit.findByIndex;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
+const handleBulkRemove = kit.handleBulkRemove;
 const handleRename = kit.handleRename;
 const handleEnable = kit.handleEnable;
 const handleRun = kit.handleRun;
@@ -2858,6 +2891,7 @@ const __mod = {
       'POST /api/login/claim': handleLoginClaim,
       'GET /api/list': handleList,
       'POST /api/accounts/remove': handleRemove,
+      'POST /api/accounts/bulk-remove': handleBulkRemove,
       'POST /api/rename': handleRename,
       'POST /api/enable': handleEnable,
       'GET /api/info': handleInfo,
@@ -2959,6 +2993,7 @@ const putAccount = kit.putAccount;
 const findByIndex = kit.findByIndex;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
+const handleBulkRemove = kit.handleBulkRemove;
 const handleRename = kit.handleRename;
 const handleEnable = kit.handleEnable;
 const handleRun = kit.handleRun;
@@ -3572,6 +3607,7 @@ const __mod = {
       'POST /api/login/start': handleLoginStart,
       'GET /api/login/poll': handleLoginPoll,
       'POST /api/remove': handleRemove,
+      'POST /api/bulk-remove': handleBulkRemove,
       'POST /api/rename': handleRename,
       'POST /api/enable': handleEnable,
       'GET /api/info': handleInfo,
@@ -3689,6 +3725,8 @@ const kit = makePlatformKit({
       machine: { own },
       lastCredit: a.lastCredit ?? null,
       totalCredit: a.totalCredit ?? 0,
+      // 令牌到期时间戳（秒）：前端据此提示「即将过期」，不泄露令牌内容
+      tokenExpiresAt: jwtExp(a.accessToken) || 0,
     };
   },
   listHooks: {
@@ -3716,6 +3754,7 @@ const putAccount = kit.putAccount;
 const findByIndex = kit.findByIndex;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
+const handleBulkRemove = kit.handleBulkRemove;
 const handleRename = kit.handleRename;
 const handleEnable = kit.handleEnable;
 const handleRun = kit.handleRun;
@@ -4726,6 +4765,7 @@ const __mod = {
       'POST /api/login/start': handleLoginStart,
       'GET /api/login/poll': handleLoginPoll,
       'POST /api/remove': handleRemove,
+      'POST /api/bulk-remove': handleBulkRemove,
       'POST /api/rename': handleRename,
       'POST /api/enable': handleEnable,
       'POST /api/machine': handleMachineSave,
@@ -4813,6 +4853,7 @@ const publicAccount = kit.publicAccount;
 const findByIndex = kit.findByIndex;
 const handleList = kit.handleList;
 const handleRemove = kit.handleRemove;
+const handleBulkRemove = kit.handleBulkRemove;
 const handleRename = kit.handleRename;
 const handleEnable = kit.handleEnable;
 const handleRun = kit.handleRun;
@@ -5482,6 +5523,7 @@ const __mod = {
       'POST /api/cookie': handleCookie,
       'POST /api/mode': handleMode,
       'POST /api/remove': handleRemove,
+      'POST /api/bulk-remove': handleBulkRemove,
       'POST /api/rename': handleRename,
       'POST /api/enable': handleEnable,
       'GET /api/inspect': handleInspect,
@@ -7249,7 +7291,7 @@ async function sendCloudflareEmail(cfg, subject, text) {
     throw new Error('邮箱 from/to 格式不正确（只允许单个地址，不能含换行或逗号）');
   }
   text = clipNotifyText(text, 10000);
-  const html = '<pre style="font-family:ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;font-size:14px;line-height:1.6">'
+  const html = '<pre class="db-pre">'
     + String(text).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])) + '</pre>';
   // fromName 是管理员手填的：去掉换行与尖括号/引号，避免被拼进邮件头造成注入
   const fromName = String(cfg.fromName || '').replace(/[\r\n<>"]/g, ' ').trim().slice(0, 64);
@@ -8089,6 +8131,13 @@ const PAGE_CSS = `
   .list{min-width:0;overflow-x:auto}
   .list table{width:100%;border-collapse:separate;border-spacing:0;font-size:13.5px}
   .list td.time{white-space:nowrap;font-variant-numeric:tabular-nums;font-size:12.5px;color:var(--dim)}
+  /* 批量选择列：只在勾选模式打开时显示 */
+  .list .sel{width:34px;padding-left:8px;padding-right:4px;text-align:center}
+  .list .sel input{width:16px;height:16px;cursor:pointer;accent-color:var(--pri)}
+  .bulk-bar{display:flex;align-items:center;gap:10px;padding:8px 12px;margin:0 0 8px;
+            background:var(--surface-2);border:1px solid var(--line);border-radius:10px;font-size:13px}
+  .bulk-bar[hidden]{display:none}
+  .bulk-bar .cnt{color:var(--dim);flex:1}
   .list th{text-align:left;padding:0 10px 10px;border-bottom:2px solid var(--line-2);color:var(--txt);
            font-family:var(--mono);font-size:12.5px;letter-spacing:.06em;text-transform:uppercase;
            font-weight:800;white-space:nowrap;user-select:none;position:relative}
@@ -8249,16 +8298,52 @@ const PAGE_CSS = `
   .pass-steps{margin:10px 0 0;padding-left:18px;font-size:12.5px;color:var(--dim);line-height:1.7}
   .pass-steps li{margin:2px 0}
 
+  /* 工具类：替代散落在模板里的内联样式 */
+  .hint-mt{margin:2px 0 0}
+  .hint-m0{margin:0}
+  .hint-bad{color:var(--bad);margin:2px 0 0}
+  .hint-warn{color:var(--warn);margin-bottom:8px}
+  .cb-auto{flex:0 0 auto;width:auto}
+  .lbl-pointer{cursor:pointer}
+  .ico{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;
+       stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px}
+  .ico-lg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;
+          stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px}
+  .ico-mr{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;
+          vertical-align:-2px;margin-right:3px}
+  .fill-right{flex:1;text-align:right;word-break:break-all}
+  .mt8{margin-top:8px}
+  .mt10{margin-top:10px}
+  .mt12{margin:12px 0 2px}
+  .err-mb{margin-bottom:10px}
+  .card-w420{width:min(420px,100%)}
+  .card-w460{width:min(460px,100%)}
+  .z70{z-index:70}
+  .pre-wrap{white-space:pre-wrap}
+  .db-lab-flex{display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-size:12.5px}
+  .db-sel-full{width:100%}
+  .nv-show-secrets{display:flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;color:var(--dim)}
+  .ui-textarea{display:none;width:100%;min-height:120px;padding:10px;border:1px solid var(--line-2);
+               border-radius:10px;background:var(--surface-2);color:var(--txt);
+               font-family:var(--mono);font-size:12px;resize:vertical}
+  .bar-fill{background:var(--c-trae)}
+  .lg-trae{background:var(--c-trae)}
+  .lg-wb{background:var(--c-wb)}
+  .lg-qoder{background:var(--c-qoder)}
+  .lg-doubao{background:var(--c-doubao)}
+  .db-pre{font-family:ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;font-size:14px;line-height:1.6}
+  .fail-title{margin:0;font-size:14px}
+
   @keyframes rise{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
   .login-card,.topbar,.tabs{animation:rise .55s cubic-bezier(.22,.9,.28,1) both}
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
   @media (max-width:1400px){
-    /* 窄桌面下让操作按钮成组换行，保持同一行按钮顶部对齐 */
+    /* 窄桌面下收紧操作列：按钮保持单行，避免换行导致行高参差不齐 */
     .list th,.list td{padding-left:7px;padding-right:7px}
-    .list td.ops{display:flex;flex-wrap:wrap;gap:5px;justify-content:flex-start;white-space:normal}
-    .list td.ops button{margin:0}
-    .list td.ops button + button{margin-left:0}
+    .list td.ops{white-space:nowrap}
+    .list td.ops button{padding:5px 7px;font-size:12.5px}
+    .list td.ops button + button{margin-left:3px}
   }
 
   @media (max-width:1080px){
@@ -8436,7 +8521,17 @@ function fmt(n){ return n==null||n==='' ? '—' : esc(String(n)); }
 function failBadge(a){
   const n = Number(a && a.failStreak) || 0;
   if (n < 3) return '';
-  return '<div class="hint" style="color:var(--bad);margin:2px 0 0">⚠️ 连续失败 ' + n + ' 次，建议检查或重新登录</div>';
+  return '<div class="hint hint-bad">⚠️ 连续失败 ' + n + ' 次，建议检查或重新登录</div>';
+}
+
+/* 令牌临期预警：到期时间戳（秒）距今不足 3 天时提示；已过期不提示（签到本身会刷新） */
+function tokenExpiryBadge(a){
+  const exp = Number(a && a.tokenExpiresAt) || 0;
+  if (!exp) return '';
+  const left = exp * 1000 - Date.now();
+  if (left <= 0 || left > 3 * 86400e3) return '';
+  const days = Math.ceil(left / 86400e3);
+  return '<div class="hint hint-warn" title="令牌将在 ' + days + ' 天后过期，签到时会自动刷新；若账号长期不用建议重新登录">⏳ 令牌约 ' + days + ' 天后过期</div>';
 }
 
 /* 状态由服务端按当天判定（signedToday / ranToday），前端不自行推测 */
@@ -8783,6 +8878,14 @@ function pagerHtml(p, pg){
     + '<button type="button" data-page="' + p + '|' + (pg.page + 1) + '"' + (pg.page >= pg.pages ? ' disabled' : '') + '>下一页</button>'
     + '</div>';
 }
+/* 批量操作栏：勾选任意行后出现 */
+function bulkBarHtml(p){
+  return '<div class="bulk-bar" id="bulkBar-' + p + '" hidden>'
+    + '<span class="cnt" id="bulkCnt-' + p + '">已选 0 个账号</span>'
+    + '<button type="button" id="bulkDel-' + p + '" disabled>删除选中</button>'
+    + '<button type="button" id="bulkCancel-' + p + '">取消选择</button>'
+    + '</div>';
+}
 function enableCell(p, a){
   const on = a.enabled !== false;
   return '<td class="swcell" data-label="启用"><label class="sw" title="'
@@ -8823,7 +8926,9 @@ function renderTrae(d){
     { key:'lastRun', label:'上次运行' },
   ];
   box.innerHTML = pendingBanner('trae', d) + brokenBanner('trae', d)
-    + '<table><thead><tr>'
+    + bulkBarHtml('trae')
+
+    + '<table><thead><tr><th class="sel"><input type="checkbox" data-selall="trae" aria-label="全选本页账号"></th>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
     + pg.rows.map(function(a){
@@ -8839,10 +8944,11 @@ function renderTrae(d){
             ? '<span class="rgn" title="按最近一次签到实际到账推断（100/150 积分）">免费</span>'
             : '';
         return '<tr data-id="' + esc(a.id) + '"' + (a.enabled === false ? ' class="off"' : '') + '>'
+          + '<td class="sel"><input type="checkbox" data-sel="trae|' + esc(a.id) + '" aria-label="选择此账号"></td>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('trae', a.id, a.label, planTag) + '</td>'
           + enableCell('trae', a)
           + '<td class="st" data-label="状态">' + tagTrae(a, now)
-            + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
+            + (m ? '<div class="hint hint-mt">' + esc(m) + '</div>' : '') + failBadge(a) + tokenExpiryBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
           + '<td class="num" data-label="余额">' + fmt(a.credits) + '</td>'
@@ -8885,19 +8991,22 @@ function renderWb(d){
     { key:'lastRun', label:'上次运行' },
   ];
   box.innerHTML = pendingBanner('wb', d) + brokenBanner('wb', d)
-    + '<table><thead><tr>'
+    + bulkBarHtml('wb')
+
+    + '<table><thead><tr><th class="sel"><input type="checkbox" data-selall="wb" aria-label="全选本页账号"></th>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
     + pg.rows.map(function(a){
         const m = msgWb(a);
         const gain = (a.signedToday && a.lastState==='checked' && a.lastCredit!=null) ? '+' + esc(a.lastCredit) : '—';
         return '<tr data-id="' + esc(a.id) + '"' + (a.enabled === false ? ' class="off"' : '') + '>'
+          + '<td class="sel"><input type="checkbox" data-sel="wb|' + esc(a.id) + '" aria-label="选择此账号"></td>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('wb', a.id, a.label,
               '<span class="rgn" title="' + (a.region === 'intl' ? '国际版 www.workbuddy.ai' : '国内版 copilot.tencent.com') + '">'
               + (a.region === 'intl' ? '国际版' : '国内版') + '</span>') + '</td>'
           + enableCell('wb', a)
           + '<td class="st" data-label="状态">' + tagWb(a)
-            + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
+            + (m ? '<div class="hint hint-mt">' + esc(m) + '</div>' : '') + failBadge(a) + tokenExpiryBadge(a) + '</td>'
           + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : esc(a.streak) + ' 天') + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="累计">' + fmt(a.total) + '</td>'
@@ -8935,7 +9044,7 @@ function renderQoder(d){
   const noId = d.accounts.filter(function(a){ return a.region === 'intl' && a.machine && !a.machine.configured; });
   if(noId.length){
     const keys = (d.envKeys && d.envKeys.length) ? d.envKeys.join('、') : '（没有读到任何 QODER_* 变量）';
-    warn = '<div class="err" style="margin-bottom:10px">国际版设备身份未配置（' + noId.length + ' 个账号）：'
+    warn = '<div class="err err-mb">国际版设备身份未配置（' + noId.length + ' 个账号）：'
       + '在账号的「设备身份」里单独配一份，或配置地区默认的 QODER_MACHINE_TOKEN_INTL / QODER_MACHINE_TYPE_INTL。'
       + '当前 QODER_* 变量：' + esc(keys) + '</div>';
   }
@@ -8949,7 +9058,9 @@ function renderQoder(d){
     { key:'lastRun', label:'上次运行' },
   ];
   box.innerHTML = pendingBanner('qoder', d) + brokenBanner('qoder', d) + warn
-    + '<table><thead><tr>'
+    + bulkBarHtml('qoder')
+
+    + '<table><thead><tr><th class="sel"><input type="checkbox" data-selall="qoder" aria-label="全选本页账号"></th>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
     + pg.rows.map(function(a){
@@ -8964,10 +9075,11 @@ function renderQoder(d){
             ? '<span class="mid shared" title="与本地区其他账号共用一份默认设备身份，国际版同一天只会有一个账号领到">身份：共用</span>'
             : '<span class="mid none" title="还没有设备身份，国际版只会下发营销活动">身份：缺失</span>');
         return '<tr data-id="' + esc(a.id) + '"' + (a.enabled === false ? ' class="off"' : '') + '>'
+          + '<td class="sel"><input type="checkbox" data-sel="qoder|' + esc(a.id) + '" aria-label="选择此账号"></td>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('qoder', a.id, a.label, rgn + mid) + '</td>'
           + enableCell('qoder', a)
           + '<td class="st" data-label="状态">' + tagQoder(a, now)
-            + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
+            + (m ? '<div class="hint hint-mt">' + esc(m) + '</div>' : '') + failBadge(a) + tokenExpiryBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
           + '<td class="num" data-label="余额" title="Qoder 没有余额接口">'
@@ -9092,8 +9204,79 @@ function bindDel(){
     toggleAccount(parts[0], parts[1], cb.checked, cb);
   });
 
+  /* 批量选择：勾选行 / 全选 / 删除 / 取消 */
+  document.addEventListener('change', function(ev){
+    const t = ev.target;
+    if(!t || !t.dataset) return;
+    if(t.dataset.selall){
+      const p = t.dataset.selall;
+      document.querySelectorAll('[data-sel="' + p + '|"]').forEach(function(){ /* 占位，下面用属性前缀匹配 */ });
+      document.querySelectorAll('input[data-sel]').forEach(function(c){
+        if(c.dataset.sel.indexOf(p + '|') === 0) c.checked = t.checked;
+      });
+      refreshBulkBar(p);
+      return;
+    }
+    if(t.dataset.sel){
+      const p = t.dataset.sel.split('|')[0];
+      refreshBulkBar(p);
+    }
+  });
+  document.addEventListener('click', function(ev){
+    const t = ev.target;
+    if(!t || !t.id) return;
+    const m = t.id.match(/^bulkDel-(\w+)$/);
+    if(m){ bulkDelete(m[1]); return; }
+    const c = t.id.match(/^bulkCancel-(\w+)$/);
+    if(c){
+      document.querySelectorAll('input[data-sel]').forEach(function(cb){
+        if(cb.dataset.sel.indexOf(c[1] + '|') === 0) cb.checked = false;
+      });
+      const all = document.querySelector('[data-selall="' + c[1] + '"]');
+      if(all) all.checked = false;
+      refreshBulkBar(c[1]);
+    }
+  });
+
   bindInfo();
   bindBalance();
+}
+
+/* 批量选择：统计已勾选数量，更新操作栏 */
+function refreshBulkBar(p){
+  const ids = selectedIds(p);
+  const bar = document.getElementById('bulkBar-' + p);
+  const cnt = document.getElementById('bulkCnt-' + p);
+  const del = document.getElementById('bulkDel-' + p);
+  if(!bar) return;
+  bar.hidden = !ids.length;
+  if(cnt) cnt.textContent = '已选 ' + ids.length + ' 个账号';
+  if(del) del.disabled = !ids.length;
+}
+function selectedIds(p){
+  const out = [];
+  document.querySelectorAll('input[data-sel]').forEach(function(cb){
+    if(cb.checked && cb.dataset.sel.indexOf(p + '|') === 0) out.push(cb.dataset.sel.slice(p.length + 1));
+  });
+  return out;
+}
+function bulkDelete(p){
+  const ids = selectedIds(p);
+  if(!ids.length) return;
+  const name = API_URL.name[p] || p;
+  uiConfirm('确定删除 ' + name + ' 的 ' + ids.length + ' 个账号？\\n删除后无法恢复。', function(){
+    const btn = document.getElementById('bulkDel-' + p);
+    if(btn) btn.disabled = true;
+    const url = p === 'trae' ? '/trae/api/accounts/bulk-remove' : '/' + p + '/api/bulk-remove';
+    api(url, { method:'POST', body: JSON.stringify({ ids: ids }) })
+      .then(function(r){
+        toast(name + '：已删除 ' + (r.removed || []).length + ' 个账号'
+          + (r.failed && r.failed.length ? '，失败 ' + r.failed.length + ' 个' : ''));
+        return load(p);
+      })
+      .catch(function(e){ toast(name + '：批量删除失败 ' + String(e.message || e)); })
+      .then(function(){ if(btn) btn.disabled = false; });
+  });
 }
 
 /* 单账号启停：失败时把开关拨回去 */
@@ -9354,7 +9537,7 @@ function renderAccountInfoRows(p, a, extraNote){
     ['连续失败次数', fmt(a.failStreak || 0)],
   ];
   const body = rows.map(function(r){
-    return '<div class="nv-row"><span>' + r[0] + '</span><span style="flex:1;text-align:right;word-break:break-all">' + r[1] + '</span></div>';
+    return '<div class="nv-row"><span>' + r[0] + '</span><span class="fill-right">' + r[1] + '</span></div>';
   }).join('');
   document.getElementById('infoTitle').textContent = a.label + ' · 账户信息';
   document.getElementById('infoBody').innerHTML = body;
@@ -9472,7 +9655,7 @@ function renderDoubao(d){
   const pg = pageAccounts('doubao', filtered);
   const risky = d.accounts.filter(function(a){ return a.autoClaim; }).length;
   const warn = risky
-    ? '<div class="hint" style="color:var(--warn);margin-bottom:8px">有 ' + risky + ' 个账号开启了自动领取：网页端可能返回 710010702 并作废当天额度，请确认已知晓风险。</div>'
+    ? '<div class="hint hint-warn">有 ' + risky + ' 个账号开启了自动领取：网页端可能返回 710010702 并作废当天额度，请确认已知晓风险。</div>'
     : '';
   const cols = [
     { key:'label', label:'备注' },
@@ -9484,7 +9667,9 @@ function renderDoubao(d){
     { key:'lastRun', label:'上次运行' },
   ];
   box.innerHTML = pendingBanner('doubao', d) + brokenBanner('doubao', d) + warn
-    + '<table><thead><tr>'
+    + bulkBarHtml('doubao')
+
+    + '<table><thead><tr><th class="sel"><input type="checkbox" data-selall="doubao" aria-label="全选本页账号"></th>'
     + cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
     + '<th></th></tr></thead><tbody>'
     + pg.rows.map(function(a){
@@ -9495,10 +9680,11 @@ function renderDoubao(d){
         const kind = '<span class="rgn" title="' + (a.kind==='work' ? '豆包工作' : '豆包个人号') + '">'
           + (a.kind==='work' ? '豆包工作' : '豆包') + '</span>';
         return '<tr data-id="' + esc(a.id) + '"' + (a.enabled === false ? ' class="off"' : '') + '>'
+          + '<td class="sel"><input type="checkbox" data-sel="doubao|' + esc(a.id) + '" aria-label="选择此账号"></td>'
           + '<td class="labcell" data-label="备注">' + labCellHtml('doubao', a.id, a.label, kind) + '</td>'
           + enableCell('doubao', a)
           + '<td class="st" data-label="状态">' + tagDoubao(a, now)
-            + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + failBadge(a) + '</td>'
+            + (m ? '<div class="hint hint-mt">' + esc(m) + '</div>' : '') + failBadge(a) + tokenExpiryBadge(a) + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
           + '<td class="num" data-label="余额" title="活动接口带余额时才有值">' + fmt(a.credits) + '</td>'
@@ -9824,7 +10010,7 @@ function renderStats(d){
     + kpi('失败率', fFailRate == null ? '—' : fFailRate + '%', fFail + ' 次失败', fFailRate ? 'bad' : '')
     + '</div>';
 
-  html += '<div class="row" style="margin:12px 0 2px">'
+  html += '<div class="row" class="mt12">'
     + '<div class="seg">'
       + '<button type="button" data-metric="points"' + (statMetric === 'points' ? ' class="on"' : '') + '>按积分看</button>'
       + '<button type="button" data-metric="fail"' + (statMetric === 'fail' ? ' class="on"' : '') + '>按失败看</button>'
@@ -9835,7 +10021,7 @@ function renderStats(d){
     + ps.map(function(p){
         const off = statHidden[p.key];
         return '<span data-platform="' + p.key + '"' + (off ? ' class="off"' : '') + ' title="点击' + (off ? '显示' : '隐藏') + '这个平台">'
-          + '<i style="background:var(--c-' + p.key + ')"></i>' + p.name
+          + '<i class="lg-' + p.key + '"></i>' + p.name
           + ' <b>' + fmtNum(p.points) + '</b>'
           + (p.rate == null ? '' : ' · 成功率 ' + p.rate + '%')
           + (p.failRate ? ' · <span class="fr">失败率 ' + p.failRate + '%</span>' : '')
@@ -9861,8 +10047,8 @@ function renderStats(d){
       }).join('')
     + '</tbody></table></details>';
 
-  html += '<div class="fail-panel"><div class="card-head"><h3 style="margin:0;font-size:14px">⚠️ 失败账号</h3>'
-    + '<span class="hint" style="margin:0">按失败次数排序，点上面的平台名可以过滤</span></div>'
+  html += '<div class="fail-panel"><div class="card-head"><h3 class="fail-title">⚠️ 失败账号</h3>'
+    + '<span class="hint hint-m0">按失败次数排序，点上面的平台名可以过滤</span></div>'
     + statFailList(filteredAccs) + '</div>';
 
   box.innerHTML = html;
@@ -10926,6 +11112,36 @@ $('#backupImport').onclick = function(){
     .catch(function(e){ backupMessage('导入失败：' + String(e.message || e)); btn.disabled = false; });
 };
 
+/* 主密钥迁移：先 dryRun 预览数量，确认后再真正写回 */
+function rekeyTotal(r){
+  let n = Number((r.notify || {}).migrated || 0);
+  Object.keys(r.platforms || {}).forEach(function(k){ n += Number((r.platforms[k] || {}).migrated || 0); });
+  return n;
+}
+$('#rekeyBtn').onclick = function(){
+  const btn = this;
+  btn.disabled = true;
+  backupMessage('正在预览迁移范围…');
+  api('/api/maintenance/rekey', { method:'POST', body: JSON.stringify({ confirm:'REKEY', dryRun:true }) })
+    .then(function(r){
+      const n = rekeyTotal(r);
+      btn.disabled = false;
+      if(!n){ backupMessage('没有需要迁移的账号（全部已是新密钥）'); return; }
+      uiConfirm('将把 ' + n + ' 条记录从旧密钥迁移到新密钥。\\n迁移完成后可删除 MASTER_KEY_OLD。确定继续？', function(){
+        btn.disabled = true;
+        backupMessage('迁移中…');
+        api('/api/maintenance/rekey', { method:'POST', body: JSON.stringify({ confirm:'REKEY', dryRun:false }) })
+          .then(function(r2){
+            backupMessage('已迁移 ' + rekeyTotal(r2) + ' 条记录到新密钥，现在可以删除 MASTER_KEY_OLD');
+            return loadAll();
+          })
+          .catch(function(e){ backupMessage('迁移失败：' + String(e.message || e)); })
+          .then(function(){ btn.disabled = false; });
+      });
+    })
+    .catch(function(e){ backupMessage('预览失败：' + String(e.message || e)); btn.disabled = false; });
+};
+
 document.querySelectorAll('[data-run]').forEach(function(b){
   b.onclick = function(){
     const p = b.dataset.run;
@@ -11469,10 +11685,10 @@ const PAGE_HTML = `<!DOCTYPE html>
             <button id="backupOpen" title="账号备份导出 / 导入">备份</button>
           </div>
         </div>
-        <button id="runAll" class="pri" title="一键签到所有平台所有账号"><svg style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>全部签到</button>
+        <button id="runAll" class="pri" title="一键签到所有平台所有账号"><svg class="ico-lg" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>全部签到</button>
         <button id="themeToggle" title="切换深浅色" aria-label="切换深浅色">主题</button>
-        <button id="notifyOpen" title="配置签到结果通知"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>通知</button>
-        <button id="logout" title="退出登录"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>退出</button>
+        <button id="notifyOpen" title="配置签到结果通知"><svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>通知</button>
+        <button id="logout" title="退出登录"><svg class="ico" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>退出</button>
       </div>
     </header>
 
@@ -11481,7 +11697,7 @@ const PAGE_HTML = `<!DOCTYPE html>
       <button class="tab" data-tab="wb"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>WorkBuddy <b id="cntWb" aria-label="已签数量">0</b></button>
       <button class="tab" data-tab="qoder"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>Qoder <b id="cntQoder" aria-label="已签数量">0</b></button>
       <button class="tab" data-tab="doubao"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>豆包 <b id="cntDoubao" aria-label="已签数量">0</b></button>
-      <button class="tab" data-tab="stats"><svg style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;vertical-align:-2px;margin-right:3px" viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>统计 <b id="cntStats" aria-label="今日积分">—</b></button>
+      <button class="tab" data-tab="stats"><svg class="ico-mr" viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>统计 <b id="cntStats" aria-label="今日积分">—</b></button>
     </nav>
 
     <section class="panel" id="panel-trae">
@@ -11508,9 +11724,9 @@ const PAGE_HTML = `<!DOCTYPE html>
               <button class="pri" id="traeQr">添加账号</button>
             </div>
             <div class="hint" id="traeQrStatus">点按钮打开官方登录页，用抖音扫码。登录完成后浏览器会停在一个打不开的本地页面，把地址栏里的整段链接复制过来即可。</div>
-            <div id="traeQrFallback" style="margin-top:10px">
+            <div id="traeQrFallback" class="mt10">
               <input id="traeQrUrl" aria-label="Trae 回调地址" placeholder="粘贴登录后地址栏的整段链接（127.0.0.1:17388/…）">
-              <div class="row" style="margin-top:8px">
+              <div class="row" class="mt8">
                 <button id="traeQrClaim">绑定账号</button>
               </div>
               <div class="err" id="traeQrErr"></div>
@@ -11612,16 +11828,16 @@ const PAGE_HTML = `<!DOCTYPE html>
             <label class="db-lab" for="dbLabel">备注</label>
             <input class="db-inp" id="dbLabel" maxlength="40" placeholder="留空自动生成">
             <label class="db-lab" for="dbKind">类型</label>
-            <select class="sel" id="dbKind" style="width:100%">
+            <select class="sel db-sel-full" id="dbKind">
               <option value="doubao">豆包（个人号）</option>
               <option value="work">豆包工作</option>
             </select>
             <label class="db-lab" for="dbCookie">Cookie</label>
             <textarea class="db-cookie" id="dbCookie" placeholder="从 www.doubao.com/chat/ 的 Network 里复制完整 Cookie；必须包含 sessionid 或 sessionid_ss" spellcheck="false"></textarea>
-            <label class="db-lab" style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-size:12.5px">
+            <label class="db-lab db-lab-flex">
               <input type="checkbox" id="dbAuto"> 允许自动领取（有风险）
             </label>
-            <div class="row" style="margin-top:10px">
+            <div class="row" class="mt10">
               <button class="pri" id="dbAdd">添加账号</button>
             </div>
             <div class="err" id="dbAddMsg"></div>
@@ -11666,8 +11882,8 @@ const PAGE_HTML = `<!DOCTYPE html>
           <label class="nv-h"><input type="checkbox" id="tgOn"> Telegram</label>
           <div class="nv-row"><span>Bot Token</span><input id="tgToken" type="password" placeholder="123456:ABC-DEF..." autocomplete="new-password"></div>
           <div class="nv-row"><span>Chat ID</span><input id="tgChat" placeholder="123456789" autocomplete="off"></div>
-          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
-            <input type="checkbox" id="tgOnlyFail" style="flex:0 0 auto;width:auto"></label>
+          <label class="nv-row lbl-pointer"><span>只在失败时发</span>
+            <input type="checkbox" id="tgOnlyFail" class="cb-auto"></label>
           <p class="nv-tip">勾选后当天全部成功时不推送，只有出现失败才发 Telegram，避免每天刷屏。</p>
           <p class="nv-tip">找 <b>@BotFather</b> 发 <code>/newbot</code> 拿 Token；先给 bot 发条消息，再访问 <code>api.telegram.org/bot&lt;token&gt;/getUpdates</code> 取 chat id。</p>
         </section>
@@ -11677,10 +11893,10 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="nv-row"><span>AppID</span><input id="qqAppId" placeholder="q.qq.com 创建机器人后获得" autocomplete="off"></div>
           <div class="nv-row"><span>AppSecret</span><input id="qqSecret" type="password" placeholder="同一页面的 AppSecret" autocomplete="new-password"></div>
           <div class="nv-row"><span>OpenID</span><input id="qqOpenid" placeholder="user_openid，不是 QQ 号" autocomplete="off"></div>
-          <label class="nv-row" style="cursor:pointer"><span>沙箱环境</span>
-            <input type="checkbox" id="qqSandbox" style="flex:0 0 auto;width:auto"></label>
-          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
-            <input type="checkbox" id="qqOnlyFail" style="flex:0 0 auto;width:auto"></label>
+          <label class="nv-row lbl-pointer"><span>沙箱环境</span>
+            <input type="checkbox" id="qqSandbox" class="cb-auto"></label>
+          <label class="nv-row lbl-pointer"><span>只在失败时发</span>
+            <input type="checkbox" id="qqOnlyFail" class="cb-auto"></label>
           <p class="nv-tip"><b>怎么拿</b>：本机终端跑下面这条，然后给机器人发条私聊消息，它会直接打印 OpenID。</p>
           <div class="nv-os" id="qqHelperOs">
             <button type="button" data-os="win" class="on">Windows</button>
@@ -11706,14 +11922,14 @@ const PAGE_HTML = `<!DOCTYPE html>
 
         <section class="nv-sec">
           <label class="nv-h"><input type="checkbox" id="bkOn"> Bark（iOS 推送）</label>
-          <div class="nv-row"><span>状态</span><span class="hint" id="bkStatus" style="margin:0">未配置</span>
+          <div class="nv-row"><span>状态</span><span class="hint hint-m0" id="bkStatus">未配置</span>
             <button type="button" id="barkDetailBtn">详细设置 →</button></div>
           <p class="nv-tip">服务器、Device Key、分组、铃声、「只在失败时发」都在详细设置里。</p>
         </section>
 
         <section class="nv-sec">
           <label class="nv-h"><input type="checkbox" id="emailOn"> 邮箱推送（Cloudflare Email Service）</label>
-          <div class="nv-row"><span>状态</span><span class="hint" id="emailStatus" style="margin:0">未配置</span>
+          <div class="nv-row"><span>状态</span><span class="hint hint-m0" id="emailStatus">未配置</span>
             <button type="button" id="emailDetailBtn">详细设置 →</button></div>
           <p class="nv-tip">账号 ID、API Token、收发地址、「只在失败时发」都在详细设置里。</p>
         </section>
@@ -11721,8 +11937,8 @@ const PAGE_HTML = `<!DOCTYPE html>
       </div>
       <div class="nv-foot">
         <span class="nv-msg" id="nvMsg"></span>
-        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;color:var(--dim)">
-          <input type="checkbox" id="nvShowSecrets" style="width:auto"> 显示密钥
+        <label class="nv-show-secrets">
+          <input type="checkbox" id="nvShowSecrets" class="cb-auto"> 显示密钥
         </label>
         <button type="button" id="nvTest">发测试</button>
         <button type="button" class="pri" id="nvSave">保存</button>
@@ -11732,7 +11948,7 @@ const PAGE_HTML = `<!DOCTYPE html>
 
   <!-- 账户信息 -->
   <div class="nv-mask" id="infoModal" hidden>
-    <div class="nv-card" style="width:min(420px,100%)">
+    <div class="nv-card" class="card-w420">
       <div class="nv-head">
         <h3 id="infoTitle">账户信息</h3>
         <button type="button" class="nv-x" aria-label="关闭" id="infoClose">×</button>
@@ -11743,15 +11959,15 @@ const PAGE_HTML = `<!DOCTYPE html>
   </div>
 
   <!-- 通用确认 / 长文本输入（替代原生 confirm/prompt） -->
-  <div class="nv-mask" id="uiModal" hidden style="z-index:70">
-    <div class="nv-card" style="width:min(460px,100%)">
+  <div class="nv-mask" id="uiModal" hidden class="z70">
+    <div class="nv-card" class="card-w460">
       <div class="nv-head">
         <h3 id="uiModalTitle">提示</h3>
         <button type="button" class="nv-x" aria-label="关闭" id="uiModalClose">×</button>
       </div>
       <div class="nv-body">
-        <p class="nv-tip" id="uiModalText" style="white-space:pre-wrap"></p>
-        <textarea id="uiModalInput" aria-label="输入内容" spellcheck="false" style="display:none;width:100%;min-height:120px;padding:10px;border:1px solid var(--line-2);border-radius:10px;background:var(--surface-2);color:var(--txt);font-family:var(--mono);font-size:12px;resize:vertical"></textarea>
+        <p class="nv-tip" id="uiModalText" class="pre-wrap"></p>
+        <textarea id="uiModalInput" aria-label="输入内容" spellcheck="false" class="ui-textarea"></textarea>
       </div>
       <div class="nv-foot">
         <span class="nv-msg" id="uiModalMsg"></span>
@@ -11774,8 +11990,8 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="nv-row"><span>Device Key</span><input id="bkKey" type="password" placeholder="打开 Bark App 首页复制" autocomplete="new-password"></div>
           <div class="nv-row"><span>分组</span><input id="bkGroup" placeholder="签到（可选，用于通知分组）" autocomplete="off"></div>
           <div class="nv-row"><span>铃声</span><input id="bkSound" placeholder="可选，留空用默认铃声" autocomplete="off"></div>
-          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
-            <input type="checkbox" id="bkOnlyFail" style="flex:0 0 auto;width:auto"></label>
+          <label class="nv-row lbl-pointer"><span>只在失败时发</span>
+            <input type="checkbox" id="bkOnlyFail" class="cb-auto"></label>
           <p class="nv-tip">默认勾选：当天所有账号都签到成功时不推送，只有出现失败（签到失败、令牌失效等）才会收到 Bark 通知，避免每天刷屏。取消勾选则每次运行都推送。</p>
           <p class="nv-tip"><b>怎么拿 Key</b>：iOS 上安装 <b>Bark</b> App，首页会显示一长串 Key（形如 https://api.day.app/xxxxxxxx/），把 <code>xxxxxxxx</code> 那段填到 Device Key 即可；自建了 Bark 服务器的话把服务器地址填到「服务器」。</p>
         </section>
@@ -11802,8 +12018,8 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="nv-row"><span>发件地址</span><input id="emailFrom" placeholder="welcome@你的域名（需先 Onboard Domain）" autocomplete="off"></div>
           <div class="nv-row"><span>发件人名</span><input id="emailFromName" placeholder="签到控制台（可选）" autocomplete="off"></div>
           <div class="nv-row"><span>收件地址</span><input id="emailTo" placeholder="你自己的邮箱" autocomplete="off"></div>
-          <label class="nv-row" style="cursor:pointer"><span>只在失败时发</span>
-            <input type="checkbox" id="emailOnlyFail" style="flex:0 0 auto;width:auto"></label>
+          <label class="nv-row lbl-pointer"><span>只在失败时发</span>
+            <input type="checkbox" id="emailOnlyFail" class="cb-auto"></label>
           <p class="nv-tip">默认勾选：全部签到成功时不发邮件，只有出现失败才会收到邮件，避免每天收邮件。取消勾选则每次运行都发。</p>
           <p class="nv-tip"><b>一次性准备</b>（都在 Cloudflare 控制台做，不用改 Worker 的环境变量/绑定）：</p>
           <p class="nv-tip">① <b>Compute → Email Service → Email Sending → Onboard Domain</b>，把发件域名接进来，等 DNS 生效（通常几分钟）；</p>
@@ -11863,6 +12079,10 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="nv-row"><span>备份口令</span><input id="backupPass" type="password" placeholder="至少 12 个字符，含两类字符" autocomplete="new-password"><button type="button" id="backupGen">随机生成</button></div>
           <div class="nv-row"><span>备份文件</span><input id="backupFile" type="file" accept=".json,application/json"></div>
           <p class="nv-tip">导入按账号 ID 覆盖写入；重复导入同一份备份是幂等的。导入后刷新列表即可看到账号。</p>
+        </section>
+        <section class="nv-sec">
+          <p class="nv-tip">主密钥迁移：先把旧密钥填进 <code>MASTER_KEY_OLD</code>，再部署新 <code>MASTER_KEY</code>，然后点下面的按钮把数据迁移到新密钥。迁移完成后删除 <code>MASTER_KEY_OLD</code>。</p>
+          <div class="nv-row"><span></span><button type="button" id="rekeyBtn">预览迁移范围</button></div>
         </section>
       </div>
       <div class="nv-foot">
@@ -12077,6 +12297,7 @@ export default {
             // 只有确实提交了密码（body 或 Header）的失败才进入密码错误桶；
             // 未鉴权 GET / 空密码 / 纯 Cookie 探测不应能被跨站请求用来锁死管理员。
             if (triedPassword) {
+              logEvent(env, 'warn', 'login.failed', { ip: rateLimitIp(ip) });
               const rec = await recordLoginFailure(env, ip);
               if (rec.ipLocked || rec.globalAlert) {
                 const lines = ['控制台登录异常'];
@@ -12093,6 +12314,7 @@ export default {
           rememberSelfOrigin(env, ctx, url.origin);
           return json({ ok: true, via: a.via });
         }
+        logEvent(env, 'info', 'login.success', { ip: rateLimitIp(ip) });
         await clearLoginRate(env, ip);
         const s = await signSession(env);
         rememberSelfOrigin(env, ctx, url.origin);
@@ -12201,7 +12423,9 @@ export default {
           return json({ error: '未配置 MASTER_KEY_OLD：先把旧密钥填进去，再部署新的 MASTER_KEY' }, 400);
         }
         try {
-          return json(await migrateMasterKey(env, { dryRun: body.dryRun !== false }));
+          const r = await migrateMasterKey(env, { dryRun: body.dryRun !== false });
+          if (body.dryRun === false) logEvent(env, 'info', 'rekey.done', { platforms: r.platforms, notify: r.notify });
+          return json(r);
         } catch (e) {
           logEvent(env, 'error', 'rekey.exception', { error: String(e && e.message || e) });
           return json({ error: '密钥迁移失败，详见日志' }, 500);
@@ -12224,6 +12448,7 @@ export default {
           createdAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
           accounts,
         }, String(body.passphrase), backupIterations(env));
+        logEvent(env, 'info', 'accounts.export', { counts });
         return json({ ...envelope, counts });
       }
 
@@ -12253,6 +12478,9 @@ export default {
           offset: Math.max(0, Number(body.offset) || 0),
           limit: Math.max(1, Math.min(Number(body.limit) || IMPORT_BATCH, IMPORT_BATCH)),
         });
+        if (body.dryRun !== true) {
+          logEvent(env, 'info', 'accounts.import', { offset: result.offset, processed: result.processed, platforms: result.platforms });
+        }
         return json({ ok: true, ...result });
       }
 
@@ -12264,7 +12492,9 @@ export default {
         if (typeof body.enabled !== 'boolean') {
           return json({ error: '缺少 enabled（true/false）' }, 400);
         }
-        return json({ ok: true, enabled: body.enabled, platforms: await setAllAccountsEnabled(env, ctx, body.enabled) });
+        const en = await setAllAccountsEnabled(env, ctx, body.enabled);
+        logEvent(env, 'info', body.enabled ? 'accounts.enable_all' : 'accounts.disable_all', { platforms: en });
+        return json({ ok: true, enabled: body.enabled, platforms: en });
       }
 
       if (path === '/api/run-all' && method === 'POST') {
