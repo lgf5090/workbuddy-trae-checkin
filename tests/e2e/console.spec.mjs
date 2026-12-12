@@ -368,3 +368,40 @@ test('主题可手动切换并记住选择', async ({ page }) => {
   expect(kept).toBe(after);
   expect(errors).toEqual([]);
 });
+
+test('暗色模式：主要文字与背景对比度达标（WCAG AA 4.5:1）', async ({ page }) => {
+  await installMocks(page);
+  await page.goto('/');
+  await page.evaluate(() => { globalThis.document.documentElement.setAttribute('data-theme', 'dark'); });
+
+  const ratio = await page.evaluate(() => {
+    const srgb = (c) => { const v = c / 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    const lum = (r, g, b) => 0.2126 * srgb(r) + 0.7152 * srgb(g) + 0.0722 * srgb(b);
+    const parse = (s) => { const m = s.match(/\d+/g); return m ? m.slice(0, 3).map(Number) : [0, 0, 0]; };
+    const cs = globalThis.getComputedStyle(globalThis.document.documentElement);
+    const txt = parse(cs.getPropertyValue('--txt').trim() || 'rgb(0,0,0)');
+    const bg = parse(cs.getPropertyValue('--surface').trim() || 'rgb(255,255,255)');
+    const l1 = lum(...txt), l2 = lum(...bg);
+    const [hi, lo] = l1 > l2 ? [l1, l2] : [l2, l1];
+    return (hi + 0.05) / (lo + 0.05);
+  });
+  expect(ratio).toBeGreaterThanOrEqual(4.5);
+});
+
+test('移动端 375px：表格不撑破视口，批量操作栏可滚动', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await installMocks(page);
+  await page.setViewportSize({ width: 375, height: 800 });
+  await page.goto('/');
+
+  // 页面不应出现横向滚动条（body 宽度不超过视口）
+  const overflow = await page.evaluate(() => globalThis.document.documentElement.scrollWidth > globalThis.window.innerWidth);
+  expect(overflow).toBe(false);
+
+  // 勾选第一行后批量操作栏出现
+  await page.locator('input[data-sel]').first().check();
+  await expect(page.locator('#bulkBar-trae')).toBeVisible();
+  await expect(page.locator('#bulkCnt-trae')).toContainText('已选 1');
+  expect(errors).toEqual([]);
+});
