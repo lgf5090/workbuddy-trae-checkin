@@ -7998,6 +7998,20 @@ const PAGE_CSS = `
   .topbar{position:sticky;top:0;z-index:4;display:flex;align-items:center;justify-content:space-between;
           gap:14px;flex-wrap:wrap;padding:12px 0 14px;margin-bottom:14px;background:var(--bar);
           border-bottom:1px solid var(--line)}
+  /* 顶栏「⋯ 更多」下拉菜单：手机上不再把 8 个按钮挤成 2-3 行 */
+  /* 统计页数据表：默认折叠，展开后与图表并列展示 */
+  .stat-table{margin-top:16px;border:1px solid var(--line);border-radius:10px;background:var(--surface);padding:10px 14px}
+  .stat-table summary{cursor:pointer;font-weight:600;color:var(--txt);font-size:13px}
+  .stat-table table{width:100%;border-collapse:collapse;margin-top:10px;font-size:12.5px;font-variant-numeric:tabular-nums}
+  .stat-table th,.stat-table td{padding:5px 8px;text-align:right;border-bottom:1px solid var(--line)}
+  .stat-table th:first-child,.stat-table td:first-child{text-align:left}
+  .stat-table th{color:var(--dim);font-weight:600;font-size:11px;letter-spacing:.04em}
+  .topbar-more{position:relative}
+  .topbar-more > button{padding:6px 10px;font-size:16px;line-height:1;background:var(--surface-2);border:1px solid var(--line-2);border-radius:8px;cursor:pointer}
+  .topbar-menu{position:absolute;top:100%;right:0;margin-top:6px;min-width:140px;background:var(--surface);border:1px solid var(--line-2);border-radius:10px;box-shadow:var(--sh-2);z-index:50;display:flex;flex-direction:column;padding:6px 0}
+  .topbar-menu[hidden]{display:none}
+  .topbar-menu a,.topbar-menu button{padding:8px 14px;text-align:left;background:none;border:0;color:var(--txt);font-size:13px;cursor:pointer;text-decoration:none;display:block}
+  .topbar-menu a:hover,.topbar-menu button:hover{background:var(--surface-2)}
   .chip{display:inline-flex;align-items:center;gap:8px;padding:7px 13px;border-radius:999px;border:1px solid var(--line);
         background:var(--surface);font-size:12.5px;color:var(--dim);white-space:nowrap;box-shadow:var(--sh-1)}
   .chip b{color:var(--txt);font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:12px}
@@ -9797,6 +9811,18 @@ function renderStats(d){
     + '<div>' + statRank(filteredAccs) + '</div>'
     + '</div>';
 
+  // A11Y-08：图表下面的可折叠数据表，键盘与读屏用户也能看到每天的数据
+  html += '<details class="stat-table"><summary>查看数据表（' + filteredRows.length + ' 天）</summary>'
+    + '<table><thead><tr><th>日期</th>'
+    + shownKeys.map(function(k){ return '<th>' + ({trae:'Trae',wb:'WorkBuddy',qoder:'Qoder',doubao:'豆包'})[k]; }).join('')
+    + '<th>合计</th><th>成功</th><th>失败</th></tr></thead><tbody>'
+    + filteredRows.map(function(r){
+        return '<tr><td>' + r.d + '</td>'
+          + shownKeys.map(function(k){ return '<td>' + (r[k] || 0) + '</td>'; }).join('')
+          + '<td>' + r.total + '</td><td>' + r.okTotal + '</td><td>' + r.failTotal + '</td></tr>';
+      }).join('')
+    + '</tbody></table></details>';
+
   html += '<div class="fail-panel"><div class="card-head"><h3 style="margin:0;font-size:14px">⚠️ 失败账号</h3>'
     + '<span class="hint" style="margin:0">按失败次数排序，点上面的平台名可以过滤</span></div>'
     + statFailList(filteredAccs) + '</div>';
@@ -11268,6 +11294,30 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
   };
 })();
 
+/* 顶栏「⋯ 更多」下拉菜单 */
+(function(){
+  const btn = document.getElementById('topbarMore');
+  const menu = document.getElementById('topbarMenu');
+  if(!btn || !menu) return;
+  btn.onclick = function(e){
+    e.stopPropagation();
+    const open = !menu.hidden;
+    menu.hidden = open;
+    btn.setAttribute('aria-expanded', String(!open));
+  };
+  document.addEventListener('click', function(e){
+    if(!menu.hidden && !menu.contains(e.target) && e.target !== btn){
+      menu.hidden = true;
+      btn.setAttribute('aria-expanded', 'false');
+    }
+  });
+  // 菜单里的按钮点击后自动关闭
+  menu.addEventListener('click', function(){
+    menu.hidden = true;
+    btn.setAttribute('aria-expanded', 'false');
+  });
+})();
+
 /* 主题：默认跟随系统，点按钮后记住选择 */
 (function(){
   const KEY = 'signin-theme';
@@ -11363,13 +11413,18 @@ const PAGE_HTML = `<!DOCTYPE html>
       </div>
       <div class="row">
         <span class="chip"><i class="dot"></i>今日已签 <b id="statAll">—</b></span>
-        <a class="gh" href="https://github.com/ggzhzc/workbuddy-trae-checkin" target="_blank" rel="noopener noreferrer" title="GitHub 仓库 · ggzhzc/workbuddy-trae-checkin" aria-label="GitHub 仓库">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.73.5.9 5.34.9 11.6c0 4.91 3.17 9.07 7.57 10.53.55.1.75-.24.75-.53 0-.26-.01-1.13-.02-2.05-3.08.67-3.73-1.31-3.73-1.31-.5-1.28-1.23-1.62-1.23-1.62-1-.69.08-.67.08-.67 1.11.08 1.7 1.14 1.7 1.14.98 1.69 2.58 1.2 3.21.92.1-.72.39-1.21.7-1.48-2.46-.28-5.05-1.23-5.05-5.48 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.5 10.5 0 0 1 5.56 0c2.11-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.6 5.19-5.07 5.47.4.34.75 1.01.75 2.04 0 1.48-.01 2.68-.01 3.04 0 .29.19.64.76.53 4.4-1.46 7.56-5.62 7.56-10.53C23.1 5.34 18.27.5 12 .5z"/></svg>
-          <span class="gh-t">GitHub</span>
-        </a>
-        <button id="enableAll" title="启用所有平台的账号">全部启用</button>
-        <button id="disableAll" title="停用所有平台的账号（下次签到跳过）">全部停用</button>
-        <button id="backupOpen" title="账号备份导出 / 导入">备份</button>
+        <div class="topbar-more">
+          <button id="topbarMore" title="更多操作" aria-label="更多操作" aria-haspopup="true" aria-expanded="false">⋯</button>
+          <div id="topbarMenu" class="topbar-menu" hidden>
+            <a class="gh" href="https://github.com/ggzhzc/workbuddy-trae-checkin" target="_blank" rel="noopener noreferrer" title="GitHub 仓库 · ggzhzc/workbuddy-trae-checkin" aria-label="GitHub 仓库">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.73.5.9 5.34.9 11.6c0 4.91 3.17 9.07 7.57 10.53.55.1.75-.24.75-.53 0-.26-.01-1.13-.02-2.05-3.08.67-3.73-1.31-3.73-1.31-.5-1.28-1.23-1.62-1.23-1.62-1-.69.08-.67.08-.67 1.11.08 1.7 1.14 1.7 1.14.98 1.69 2.58 1.2 3.21.92.1-.72.39-1.21.7-1.48-2.46-.28-5.05-1.23-5.05-5.48 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.5 10.5 0 0 1 5.56 0c2.11-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.6 5.19-5.07 5.47.4.34.75 1.01.75 2.04 0 1.48-.01 2.68-.01 3.04 0 .29.19.64.76.53 4.4-1.46 7.56-5.62 7.56-10.53C23.1 5.34 18.27.5 12 .5z"/></svg>
+              <span class="gh-t">GitHub</span>
+            </a>
+            <button id="enableAll" title="启用所有平台的账号">全部启用</button>
+            <button id="disableAll" title="停用所有平台的账号（下次签到跳过）">全部停用</button>
+            <button id="backupOpen" title="账号备份导出 / 导入">备份</button>
+          </div>
+        </div>
         <button id="runAll" class="pri" title="一键签到所有平台所有账号"><svg style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>全部签到</button>
         <button id="themeToggle" title="切换深浅色" aria-label="切换深浅色">主题</button>
         <button id="notifyOpen" title="配置签到结果通知"><svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>通知</button>
