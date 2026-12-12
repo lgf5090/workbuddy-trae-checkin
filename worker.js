@@ -5951,14 +5951,24 @@ async function _sessionKey(env) {
   return key;
 }
 
-async function signSession(env, ttlSec = SESSION_TTL) {
+async function signSession(env, ttlSec = SESSION_TTL, ua = '') {
   // 用毫秒时间戳，登出水位和同一秒内新签发的会话才能精确区分
   const iat = Date.now();
   const exp = iat + ttlSec * 1000;
-  const payload = b64urlEncode(_enc.encode(JSON.stringify({ v: 1, iat, exp })));
+  // sid：每个会话一个随机 ID，支持按设备单独吊销（FUNC-08）
+  const sid = randomHex(8);
+  const payload = b64urlEncode(_enc.encode(JSON.stringify({ v: 1, iat, exp, sid })));
   const key = await _sessionKey(env);
   const sig = await crypto.subtle.sign('HMAC', key, _enc.encode(payload));
-  return { token: payload + '.' + b64urlEncode(sig), exp, iat };
+  // 登记到 KV：TTL 与会话一致，吊销时直接删掉这个键
+  if (env.KV) {
+    try {
+      await env.KV.put('session:dev:' + sid, JSON.stringify({ iat, exp, ua: String(ua || '').slice(0, 120) }), {
+        expirationTtl: ttlSec + 60,
+      });
+    } catch { /* 登记失败不影响登录，只是无法按设备吊销 */ }
+  }
+  return { token: payload + '.' + b64urlEncode(sig), exp, iat, sid };
 }
 
 /** 全局吊销水位：/api/logout 写入当前时间，早于它的会话全部失效。
@@ -6001,7 +6011,13 @@ async function verifySession(env, token) {
     const data = JSON.parse(_dec.decode(b64urlDecode(parts[0])));
     if (Number(data.exp || 0) <= Date.now()) return false;
     const floor = await sessionFloor(env);
-    return Number(data.iat || 0) >= floor;
+    if (Number(data.iat || 0) < floor) return false;
+    // 按设备吊销：sid 不在 KV 里说明该会话已被单独踢掉
+    if (data.sid && env.KV) {
+      const alive = await env.KV.get('session:dev:' + data.sid).catch(() => null);
+      if (alive === null) return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -8289,6 +8305,11 @@ const PAGE_CSS = `
   .err{color:var(--bad);font-size:13px;margin-top:10px;white-space:pre-wrap;max-height:180px;overflow:auto}
   .broken-box{max-height:none}
   .broken-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  /* 登录设备列表 */
+  .sessions-list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+  .sessions-list .nv-row{align-items:flex-start}
+  .sessions-list small{display:block;margin-top:2px}
+  .cur-tag{font-size:11px;padding:1px 6px;border-radius:999px;background:var(--ok-bg);color:var(--ok);margin-left:4px}
   .broken-item{display:inline-flex;align-items:center;gap:6px;background:var(--surface-2);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12px}
   .broken-item button{font-size:12px;padding:1px 6px;min-height:24px}
   .db-lab{display:block;font-family:var(--mono);font-size:11px;letter-spacing:.1em;
@@ -11160,6 +11181,48 @@ $('#rekeyBtn').onclick = function(){
     .catch(function(e){ backupMessage('预览失败：' + String(e.message || e)); btn.disabled = false; });
 };
 
+/* 登录设备管理：列出活跃会话，可单独踢掉某个设备 */
+function sessionsMessage(t){
+  const el = document.getElementById('sessionsMsg');
+  if(el) el.textContent = t;
+}
+function renderSessions(sessions){
+  const box = document.getElementById('sessionsList');
+  if(!box) return;
+  if(!sessions || !sessions.length){ box.innerHTML = '<p class="nv-tip">没有其它登录设备</p>'; return; }
+  box.innerHTML = sessions.map(function(s){
+    const at = s.iat ? new Date(s.iat + 8*3600e3).toISOString().replace('T',' ').slice(0,16) : '—';
+    const ua = String(s.ua || '').slice(0, 60) || '未知设备';
+    return '<div class="nv-row">'
+      + '<span>' + esc(ua) + (s.current ? ' <b class="cur-tag">当前</b>' : '') + '<br><small class="hint hint-m0">' + at + ' 登录</small></span>'
+      + (s.current ? '<button type="button" disabled>本机</button>'
+                  : '<button type="button" data-kick="' + esc(s.sid) + '">踢掉</button>')
+      + '</div>';
+  }).join('');
+}
+function loadSessions(){
+  sessionsMessage('加载中…');
+  return api('/api/sessions')
+    .then(function(r){ renderSessions(r.sessions); sessionsMessage(''); })
+    .catch(function(e){ sessionsMessage('加载失败：' + String(e.message || e)); });
+}
+$('#sessionsOpen').onclick = function(){
+  $('#sessionsModal').hidden = false;
+  loadSessions();
+};
+$('#sessionsClose').onclick = function(){ $('#sessionsModal').hidden = true; };
+$('#sessionsRefresh').onclick = function(){ loadSessions(); };
+$('#sessionsModal').addEventListener('click', function(ev){ if(ev.target === this) this.hidden = true; });
+document.getElementById('sessionsList').addEventListener('click', function(ev){
+  const btn = ev.target.closest && ev.target.closest('[data-kick]');
+  if(!btn) return;
+  const sid = btn.dataset.kick;
+  btn.disabled = true;
+  api('/api/sessions/revoke', { method:'POST', body: JSON.stringify({ sid: sid }) })
+    .then(function(){ sessionsMessage('已踢掉该设备'); return loadSessions(); })
+    .catch(function(e){ sessionsMessage('踢掉失败：' + String(e.message || e)); btn.disabled = false; });
+});
+
 document.querySelectorAll('[data-run]').forEach(function(b){
   b.onclick = function(){
     const p = b.dataset.run;
@@ -11701,6 +11764,7 @@ const PAGE_HTML = `<!DOCTYPE html>
             <button id="enableAll" title="启用所有平台的账号">全部启用</button>
             <button id="disableAll" title="停用所有平台的账号（下次签到跳过）">全部停用</button>
             <button id="backupOpen" title="账号备份导出 / 导入">备份</button>
+            <button id="sessionsOpen" title="查看并踢掉已登录的设备">登录设备</button>
           </div>
         </div>
         <button id="runAll" class="pri" title="一键签到所有平台所有账号"><svg class="ico-lg" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>全部签到</button>
@@ -12111,6 +12175,23 @@ const PAGE_HTML = `<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- 登录设备管理 -->
+  <div class="nv-mask" id="sessionsModal" hidden>
+    <div class="nv-card card-w460">
+      <div class="nv-head">
+        <h3>登录设备</h3>
+        <button type="button" class="nv-x" aria-label="关闭" id="sessionsClose">×</button>
+      </div>
+      <div class="nv-body">
+        <p class="nv-tip">每个设备登录后会在这里登记。踢掉后该设备立即失效，需要重新输入密码。点「退出」会踢掉所有设备。</p>
+        <div id="sessionsList" class="sessions-list"></div>
+      </div>
+      <div class="nv-foot">
+        <span class="nv-msg" id="sessionsMsg"></span>
+        <button type="button" id="sessionsRefresh">刷新</button>
+      </div>
+    </div>
+  </div>
 
 <!-- 右键菜单 -->
 <div class="ctx-menu" id="ctxMenu" role="menu" aria-label="账号操作" hidden>
@@ -12334,9 +12415,9 @@ export default {
         }
         logEvent(env, 'info', 'login.success', { ip: rateLimitIp(ip) });
         await clearLoginRate(env, ip);
-        const s = await signSession(env);
+        const s = await signSession(env, SESSION_TTL, request.headers.get('user-agent') || '');
         rememberSelfOrigin(env, ctx, url.origin);
-        return json({ ok: true, exp: s.exp }, 200, {
+        return json({ ok: true, exp: s.exp, sid: s.sid }, 200, {
           'Set-Cookie': sessionCookie(s.token, { secure: url.protocol === 'https:' }),
         });
       }
@@ -12356,6 +12437,51 @@ export default {
         return json({ ok: true }, 200, {
           'Set-Cookie': sessionCookie('', { secure: url.protocol === 'https:', clear: true }),
         });
+      }
+
+      // 会话列表：展示当前所有活跃设备，可单独踢掉某个设备（FUNC-08）
+      if (path === '/api/sessions' && method === 'GET') {
+        const a = await guardAdmin(request, env);
+        if (!a.ok) return a.res;
+        if (!env.KV) return json({ sessions: [], current: '' });
+        const current = cookieValue(request, url.protocol === 'https:' ? '__Host-sid' : 'sid');
+        let currentSid = '';
+        try {
+          const d = JSON.parse(_dec.decode(b64urlDecode(String(current).split('.')[0])));
+          currentSid = String(d.sid || '');
+        } catch { /* 解不出就当不知道当前会话 */ }
+        const sessions = [];
+        let cursor;
+        try {
+          do {
+            const r = await env.KV.list({ prefix: 'session:dev:', cursor });
+            for (const k of r.keys) {
+              const sid = String(k.name).slice('session:dev:'.length);
+              const raw = await env.KV.get(k.name).catch(() => null);
+              if (!raw) continue;
+              try {
+                const d = JSON.parse(raw);
+                sessions.push({ sid, iat: d.iat, exp: d.exp, ua: d.ua || '', current: sid === currentSid });
+              } catch { /* 坏记录跳过 */ }
+            }
+            cursor = r.list_complete ? null : r.cursor;
+          } while (cursor);
+        } catch { /* 列表失败返回空 */ }
+        sessions.sort((x, y) => (y.current ? 1 : 0) - (x.current ? 1 : 0) || y.iat - x.iat);
+        return json({ sessions, current: currentSid });
+      }
+
+      // 踢掉指定设备的会话（不影响其它设备）
+      if (path === '/api/sessions/revoke' && method === 'POST') {
+        const a = await guardAdmin(request, env);
+        if (!a.ok) return a.res;
+        const body = await readBody(request);
+        if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+        const sid = String(body.sid || '').trim();
+        if (!sid) return json({ error: '缺少 sid' }, 400);
+        if (env.KV) await env.KV.delete('session:dev:' + sid).catch(() => {});
+        logEvent(env, 'info', 'session.revoke', { sid });
+        return json({ ok: true, revoked: sid });
       }
 
       // 积分统计：只读 KV 里的按日记录，不触发任何平台请求

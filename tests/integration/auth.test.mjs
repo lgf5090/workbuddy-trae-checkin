@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ADMIN_TOKEN, createHarness } from './helpers.mjs';
+import { ADMIN_TOKEN, createHarness, cookieHeader } from './helpers.mjs';
 
 test('/api/ping 签发 HttpOnly/SameSite/Secure 会话 Cookie', async (t) => {
   const h = await createHarness();
@@ -237,4 +237,28 @@ test('/api/version 提示未配置 LOGIN_LIMITER 与密钥回退', async (t) => 
   assert.match(text, /回退到 ADMIN_TOKEN/);
   // 默认 harness 配了 INTERNAL_SECRET / SESSION_SECRET，这里被显式清空，所以应出现回退提示
   assert.match(text, /INTERNAL_SECRET/);
+});
+
+test('会话列表与按设备吊销：当前会话标记正确，踢掉后该设备立即失效', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
+
+  // 列出活跃会话
+  const list = await h.fetch('/api/sessions', { headers: cookieHeader(cookie) });
+  assert.equal(list.status, 200);
+  const { sessions, current } = await list.json();
+  assert.ok(sessions.length >= 1, '至少有一个活跃会话');
+  assert.ok(sessions.some((s) => s.current), '当前会话要标记 current');
+  assert.ok(current, '要返回当前 sid');
+
+  // 踢掉当前会话：之后该 cookie 应失效
+  const revoke = await h.fetch('/api/sessions/revoke', {
+    method: 'POST', headers, body: JSON.stringify({ sid: current }),
+  });
+  assert.equal(revoke.status, 200);
+
+  const after = await h.fetch('/api/sessions', { headers: cookieHeader(cookie) });
+  assert.equal(after.status, 401, '被踢掉的会话应立即失效');
 });
