@@ -374,8 +374,7 @@ MAINT-01/MAINT-03（模块化 + 打包）、REL-01（Durable Object 串行）、
 
 - MAINT-01 / MAINT-03：源码模块化拆分（用户明确排除：保持单文件）
 - REL-01：Durable Object 替代 KV 锁（用户明确排除：需要付费计划）
-- FUNC-08：按设备吊销会话（全局水位已够用，per-device 需重做会话模型）
-- PERF-05/06/08/09：统计页 KV 操作数、批量启停 KDF、putAccount 写放大、双重 innerHTML 重绘
+- PERF-08：putAccount 写放大（每次签到 2-3 次调用；中间落盘是令牌链安全要求，不能省）
 
 ### 第二轮修复（2026-12-12）
 
@@ -421,9 +420,17 @@ MAINT-01/MAINT-03（模块化 + 打包）、REL-01（Durable Object 串行）、
 **新发现（1 项）**：
 - FUNC-06：令牌临期预警——Trae/Qoder 的 `fields` 加 `tokenExpiresAt`，前端 3 天内显示「⏳ 令牌约 N 天后过期」
 
+**第三轮补充（2026-12-12）**：
+
+- FUNC-08：按设备管理会话——`signSession` 加 `sid` 并登记到 `session:dev:<sid>`；
+  新增 `GET /api/sessions` / `POST /api/sessions/revoke`；前端「⋯ 更多」加「登录设备」入口
+- PERF-05：`buildStats` 结果缓存 2 分钟（按天数 key），`recordStats` 写入时清缓存
+- PERF-06：全量启停先用 `metadata.enabled` 过滤，状态未变的账号跳过整把锁
+- PERF-09：`applyRunResultLocal` 加 `skipRender` 参数，单账号签到不再双重整表重绘
+
 ### 验证边界
 
-- ✅ 已执行：`npm run lint`（通过）、`npm test`（124 项集成 + 60 项单元全通过）
+- ✅ 已执行：`npm run lint`（通过）、`npm test`（187 项：60 单元 + 127 集成全通过）
 - 🔍 未执行：真实上游联调、Cloudflare 生产环境、真实浏览器暗色模式截图
 - ⚠️ 标注「需实测」的条目修复后需在真实环境复验
 
