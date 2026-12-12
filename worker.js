@@ -1374,6 +1374,9 @@ function makePlatformKit(spec) {
       let unchanged = 0;
       let busy = 0;
       for (const m of list) {
+        // metadata 里已有 enabled：状态没变的账号直接跳过，省掉整把锁的 KV 开销
+        const meta = m.metadata && typeof m.metadata === 'object' ? m.metadata : null;
+        if (meta && (meta.enabled !== false) === enabled) { unchanged++; continue; }
         const r = await withAccountLock(env, m.id, async (acct) => {
           if (!acct) return 'gone';
           if ((acct.enabled !== false) === enabled) return 'unchanged';
