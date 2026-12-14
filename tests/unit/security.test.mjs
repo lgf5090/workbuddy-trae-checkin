@@ -99,6 +99,33 @@ test('readRawBounded 对超限请求体流式截断，不整包读入', async ()
   assert.equal(await __test.readRawBounded(req, 1024 * 1024), null);
 });
 
+test('normalizeSelfOrigin 只接受 https 与本地 http', () => {
+  assert.equal(__test.normalizeSelfOrigin('https://worker.test'), 'https://worker.test');
+  assert.equal(__test.normalizeSelfOrigin('https://worker.test/path'), 'https://worker.test');
+  assert.equal(__test.normalizeSelfOrigin('http://worker.test'), '');
+  assert.equal(__test.normalizeSelfOrigin('http://localhost:8787'), 'http://localhost:8787');
+  assert.equal(__test.normalizeSelfOrigin('ftp://worker.test'), '');
+  assert.equal(__test.normalizeSelfOrigin(''), '');
+});
+
+test('readSelfOriginValue 拒绝旧版裸字符串、过期值与非法 scheme', () => {
+  assert.equal(__test.readSelfOriginValue('https://worker.test'), '');
+  assert.equal(
+    __test.readSelfOriginValue(JSON.stringify({ origin: 'https://worker.test', at: Date.now() })),
+    'https://worker.test'
+  );
+  assert.equal(
+    __test.readSelfOriginValue(
+      JSON.stringify({ origin: 'https://worker.test', at: Date.now() - 8 * 86400000 })
+    ),
+    ''
+  );
+  assert.equal(
+    __test.readSelfOriginValue(JSON.stringify({ origin: 'http://evil.test', at: Date.now() })),
+    ''
+  );
+});
+
 test('rateLimitIp 把 IPv6 收拢到 /64，IPv4 保持不变', () => {
   assert.equal(__test.rateLimitIp('203.0.113.7'), '203.0.113.7');
   const a = __test.rateLimitIp('2001:db8:1:2:aaaa::1');

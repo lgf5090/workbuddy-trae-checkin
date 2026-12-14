@@ -1015,7 +1015,7 @@ function makePlatformKit(spec) {
   async function selfRunBatch(origin, env, ids, force) {
     const path = selfPrefix + '/api/run-batch';
     const bodyText = JSON.stringify({ ids, force, stats: false });
-    const token = await signSelfToken(env, 'POST', path, bodyText);
+    const token = await signSelfToken(env, 'POST', path, bodyText, 60000, origin);
     if (!token) throw new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
     const res = await fetchWithTimeout(
       origin + path,
@@ -5867,13 +5867,15 @@ async function bodyDigest(text) {
   return b64urlEncode(new Uint8Array(buf)).slice(0, 32);
 }
 
-async function signSelfToken(env, method, path, bodyText = '', ttlMs = 60000) {
+async function signSelfToken(env, method, path, bodyText = '', ttlMs = 60000, origin = '') {
   const key = await _internalKey(env);
   if (!key) return '';
   const exp = Date.now() + Math.max(5000, Math.min(Number(ttlMs) || 60000, 300000));
-  const msg = 'v1|' + exp + '|' + String(method).toUpperCase() + '|' + String(path) + '|' + (await bodyDigest(bodyText));
+  // v2：把目标 origin 绑进签名，令牌被投递到别的域名后不能再拿回本部署重放
+  const dest = String(origin || '').replace(/\/+$/, '');
+  const msg = 'v2|' + exp + '|' + String(method).toUpperCase() + '|' + String(path) + '|' + dest + '|' + (await bodyDigest(bodyText));
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, _enc.encode(msg)));
-  return 'v1.' + exp + '.' + b64urlEncode(sig);
+  return 'v2.' + exp + '.' + b64urlEncode(sig);
 }
 
 /** 内部令牌密钥：专用秘密直接用作 HMAC 密钥；回退到人类口令时用 PBKDF2 抬高离线爆破成本 */
@@ -5897,7 +5899,7 @@ async function verifySelfToken(env, request) {
   if (!secret) return false;
   const raw = String(request.headers.get('X-Internal-Token') || '').trim();
   const parts = raw.split('.');
-  if (parts.length !== 3 || parts[0] !== 'v1') return false;
+  if (parts.length !== 3 || parts[0] !== 'v2') return false;
   const exp = Number(parts[1]);
   // 严格按 exp 判定，不再给 5 秒过期宽限：宽限只会放大截获令牌的重放窗口。
   if (!Number.isFinite(exp) || exp <= Date.now() || exp > Date.now() + 300000) return false;
@@ -5906,7 +5908,7 @@ async function verifySelfToken(env, request) {
   // 未认证客户端可以用超大请求体把 isolate 内存撑高。
   const bodyText = await readRawBounded(request.clone(), MAX_BODY_BYTES);
   if (bodyText === null) return false;
-  const msg = 'v1|' + parts[1] + '|' + String(request.method || 'GET').toUpperCase() + '|' + url.pathname + '|' + (await bodyDigest(bodyText));
+  const msg = 'v2|' + parts[1] + '|' + String(request.method || 'GET').toUpperCase() + '|' + url.pathname + '|' + url.origin + '|' + (await bodyDigest(bodyText));
   const key = await _internalKey(env);
   if (!key) return false;
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, _enc.encode(msg)));
@@ -6679,10 +6681,10 @@ async function runCronJob(env, cron) {
   const startedAt = Date.now();
   logEvent(env, 'info', 'cron.start', { cron });
   try {
-    let origin = String(env.WORKER_URL || '').replace(/\/+$/, '');
+    let origin = normalizeSelfOrigin(env.WORKER_URL);
     if (!origin && env.KV) {
       try {
-        origin = (await env.KV.get(SELF_ORIGIN_KEY)) || '';
+        origin = readSelfOriginValue(await env.KV.get(SELF_ORIGIN_KEY));
       } catch {
         /* 读不到就让模块降级为直接执行 */
       }
@@ -12347,14 +12349,49 @@ const PAGE_HTML = `<!DOCTYPE html>
 /* ------------------------------------------------------------------ */
 
 const SELF_ORIGIN_KEY = '__self_origin__';
+const SELF_ORIGIN_TTL_SEC = 7 * 86400;
+let _selfOriginCleared = false;
+
+/** 自学习 origin 只接受 https（本地开发允许 http://localhost / 127.0.0.1）且不带账号密码 */
+function normalizeSelfOrigin(value) {
+  try {
+    const u = new URL(String(value || '').trim());
+    if (u.username || u.password) return '';
+    const local = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) return '';
+    return u.origin;
+  } catch {
+    return '';
+  }
+}
+
+/** 自学习 origin 存 {origin, at}：过期（默认 7 天）或格式非法都当作没有 */
+function readSelfOriginValue(raw) {
+  if (!raw) return '';
+  try {
+    const d = JSON.parse(raw);
+    if (!d || typeof d !== 'object') return '';
+    const at = Number(d.at || 0);
+    if (!at || Date.now() - at > SELF_ORIGIN_TTL_SEC * 1000) return '';
+    return normalizeSelfOrigin(d.origin);
+  } catch {
+    // 旧版裸字符串没有时间戳，按过期处理；cron 会退回模块内联执行，不会把令牌发到未知主机
+    return '';
+  }
+}
 
 /** 登录成功后学习自身 origin，供 Cron 自请求使用；WORKER_URL 优先，且只写一次。 */
 function rememberSelfOrigin(env, ctx, origin) {
   if (!env.KV || String(env.WORKER_URL || '').trim()) return;
+  const clean = normalizeSelfOrigin(origin);
+  if (!clean) return;
   ctx.waitUntil((async () => {
     try {
-      const cur = await env.KV.get(SELF_ORIGIN_KEY);
-      if (cur !== origin) await env.KV.put(SELF_ORIGIN_KEY, origin);
+      const cur = readSelfOriginValue(await env.KV.get(SELF_ORIGIN_KEY));
+      if (cur === clean) return;
+      await env.KV.put(SELF_ORIGIN_KEY, JSON.stringify({ origin: clean, at: Date.now() }), {
+        expirationTtl: SELF_ORIGIN_TTL_SEC,
+      });
     } catch {
       /* 记不上不影响本次请求 */
     }
@@ -12419,21 +12456,20 @@ export default {
 
     // 只在管理员鉴权通过时记录 origin，避免未鉴权请求（/health、favicon、爬虫）污染
     // __self_origin__；配置了 WORKER_URL 时以它为准，不读也不写这个 KV 键。
-    if (env.KV && !String(env.WORKER_URL || '').trim()) {
-      const given =
-        request.headers.get('X-Admin-Token') ||
-        (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-      if (env.ADMIN_TOKEN && safeEqual(given, env.ADMIN_TOKEN)) {
-        ctx.waitUntil(
-          (async () => {
-            try {
-              const cur = await env.KV.get(SELF_ORIGIN_KEY);
-              if (cur !== url.origin) await env.KV.put(SELF_ORIGIN_KEY, url.origin);
-            } catch {
-              /* 记不上就算了，不影响这次请求本身 */
-            }
-          })()
-        );
+    if (env.KV) {
+      if (String(env.WORKER_URL || '').trim()) {
+        // 配置 WORKER_URL 时清掉旧的自学习值：否则以后删掉 WORKER_URL 会复活一个过期 origin
+        if (!_selfOriginCleared) {
+          _selfOriginCleared = true;
+          ctx.waitUntil(env.KV.delete(SELF_ORIGIN_KEY).catch(() => {}));
+        }
+      } else {
+        const given =
+          request.headers.get('X-Admin-Token') ||
+          (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+        if (env.ADMIN_TOKEN && safeEqual(given, env.ADMIN_TOKEN)) {
+          rememberSelfOrigin(env, ctx, url.origin);
+        }
       }
     }
 
@@ -13009,6 +13045,8 @@ export const __test = {
   redactNotifyError,
   rateLimitIp,
   readRawBounded,
+  normalizeSelfOrigin,
+  readSelfOriginValue,
   nvSeal,
   nvOpen,
   nvOpenDetailed,
