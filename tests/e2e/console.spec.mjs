@@ -295,7 +295,7 @@ test('排序作用于全量数据：降序时第 2 页的最新账号排到第 1
   expect(errors).toEqual([]);
 });
 
-test('移动端可以用下拉框排序（表头在 ≤640px 时被隐藏）', async ({ page }) => {
+test('移动端可以用下拉框排序（表头在窄屏时被隐藏）', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   const state = await installMocks(page);
@@ -403,5 +403,67 @@ test('移动端 375px：表格不撑破视口，批量操作栏可滚动', async
   await page.locator('input[data-sel]').first().check();
   await expect(page.locator('#bulkBar-trae')).toBeVisible();
   await expect(page.locator('#bulkCnt-trae')).toContainText('已选 1');
+  expect(errors).toEqual([]);
+});
+
+test('桌面侧边栏可收起为图标栏，并在刷新后保持选择', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+
+  const app = page.locator('#app');
+  await expect(app).toHaveAttribute('data-sidebar', 'expanded');
+  await page.click('#sidebarCollapse');
+  await expect(app).toHaveAttribute('data-sidebar', 'icon');
+  await expect(page.locator('#sidebarCollapse')).toHaveAttribute('aria-expanded', 'false');
+
+  await page.reload();
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+  await expect(page.locator('#app')).toHaveAttribute('data-sidebar', 'icon');
+
+  await page.click('#sidebarCollapse');
+  await expect(page.locator('#app')).toHaveAttribute('data-sidebar', 'expanded');
+  expect(errors).toEqual([]);
+});
+
+test('移动端底部导航切换平台，更多弹层可打开通知设置', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await installMocks(page);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+
+  // 底部 tab 切换：WorkBuddy 面板显示、Trae 面板隐藏
+  await page.click('.bottom-item[data-tab="wb"]');
+  await expect(page.locator('#panel-wb')).toBeVisible();
+  await expect(page.locator('#panel-trae')).toBeHidden();
+  await expect(page.locator('#crumbCurrent')).toHaveText('WorkBuddy');
+  await expect(page.locator('.bottom-item[data-tab="wb"]')).toHaveClass(/on/);
+
+  // 更多弹层 → 通知设置
+  await page.click('#mobileMore');
+  await expect(page.locator('#mobileMenu')).toBeVisible();
+  await expect(page.locator('#mobileMenu .sheet-item')).toHaveCount(7);
+  await page.click('#mobileMenu [data-open="notify"]');
+  await expect(page.locator('#mobileMenu')).toBeHidden();
+  await expect(page.locator('#nvModal')).toBeVisible();
+
+  // 弹层必须高于底部导航，否则底部 tab 会盖住弹窗
+  const layers = await page.evaluate(() => ({
+    modal: Number(globalThis.getComputedStyle(globalThis.document.getElementById('nvModal')).zIndex),
+    nav: Number(globalThis.getComputedStyle(globalThis.document.querySelector('.bottom-nav')).zIndex),
+  }));
+  expect(layers.modal).toBeGreaterThan(layers.nav);
+
+  // 移动端对话框从底部弹出：卡片底边贴住视口底部
+  const box = await page.locator('#nvModal .nv-card').boundingBox();
+  expect(box).toBeTruthy();
+  expect(box.y + box.height).toBeGreaterThan(790);
+  await page.click('#nvClose');
+  await expect(page.locator('#nvModal')).toBeHidden();
   expect(errors).toEqual([]);
 });

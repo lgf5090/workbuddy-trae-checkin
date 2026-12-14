@@ -8887,7 +8887,6 @@ const PAGE_CSS = `
   .fill-right{flex:1;text-align:right;word-break:break-all}
   .mt8{margin-top:8px}
   .mt10{margin-top:10px}
-  .mt12{margin:12px 0 2px}
   .err-mb{margin-bottom:10px}
   .card-w420{width:min(420px,100%)}
   .card-w460{width:min(460px,100%)}
@@ -8905,7 +8904,6 @@ const PAGE_CSS = `
   .lg-qoder{background:var(--c-qoder)}
   .lg-doubao{background:var(--c-doubao)}
   .db-pre{font-family:var(--mono);white-space:pre-wrap;font-size:14px;line-height:1.6}
-  .fail-title{margin:0;font-size:14px}
 
   @keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
   .login-card,.sheet{animation:rise .28s ease both}
@@ -8953,20 +8951,27 @@ const PAGE_CSS = `
   }
 
   /* ==========================================================================
-     统计
+     统计仪表盘
      ========================================================================== */
-  #panel-stats{max-width:1240px;margin:0 auto}
-  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:12px;margin-bottom:16px}
-  .kpi{padding:16px;border:1px solid var(--line);border-radius:var(--r);background:var(--surface);box-shadow:var(--sh-1)}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(146px,1fr));gap:12px;margin-bottom:16px}
+  .kpi{padding:15px 16px;border:1px solid var(--line);border-radius:var(--r);background:var(--surface);box-shadow:var(--sh-1)}
+  .kpi-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
   .kpi .k{font-size:12px;letter-spacing:0;color:var(--dim);font-weight:500}
+  .kpi-ico{width:15px;height:15px;flex:0 0 auto;fill:none;stroke:var(--dim);stroke-width:2;
+    stroke-linecap:round;stroke-linejoin:round;opacity:.7}
   .kpi .v{font-size:24px;font-weight:600;letter-spacing:-.025em;font-variant-numeric:tabular-nums;margin-top:4px;line-height:1.2}
   .kpi .v.bad{color:var(--bad)}
+  .kpi .v.ok{color:var(--ok)}
   .kpi .s{font-size:11.5px;color:var(--dim);margin-top:3px}
+  .card-desc{font-size:11.5px;color:var(--dim);margin:3px 0 0;line-height:1.5}
   .seg{display:inline-flex;gap:2px;padding:3px;border:1px solid var(--line);border-radius:9px;background:var(--muted)}
   .seg button{height:28px;padding:0 11px;border:0;border-radius:6px;background:transparent;font-size:12px;
     font-weight:500;color:var(--dim);box-shadow:none}
   .seg button:hover{color:var(--txt);background:transparent;transform:none;box-shadow:none}
   .seg button.on{background:var(--surface);color:var(--txt);border:1px solid var(--line);box-shadow:var(--sh-1)}
+  .chart-card{padding:18px}
+  .chart-card .card-head{margin-bottom:12px}
+  .chart-card .chart-wrap{border:0;border-radius:0;padding:6px 0 0;background:transparent}
   .chart-wrap{border:1px solid var(--line);border-radius:10px;padding:14px 14px 4px;background:var(--surface);overflow:hidden}
   .chart-wrap svg{display:block;width:100%;height:auto}
   .legend{display:flex;flex-wrap:wrap;gap:8px;margin:12px 2px 0;font-size:12px;color:var(--dim)}
@@ -8976,39 +8981,54 @@ const PAGE_CSS = `
   .legend i{display:inline-block;width:8px;height:8px;border-radius:3px;margin-right:6px;vertical-align:0}
   .legend b{color:var(--txt);font-variant-numeric:tabular-nums}
   .fr{color:var(--bad);font-variant-numeric:tabular-nums}
-  .rank th.sortable{cursor:pointer;user-select:none}
-  .rank th.sortable:hover{color:var(--txt)}
-  .rank-more{margin-top:10px;width:100%;font-size:12px;height:32px}
-  .fail-panel{margin-top:16px}
-  .fail-panel .card-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
-  .stats-two{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr);gap:16px;margin-top:16px}
-  .donut{display:flex;flex-direction:column;align-items:center;gap:2px;padding:8px 0}
-  .donut svg{width:180px;height:180px}
-  .rank{width:100%;border-collapse:collapse;font-size:12.5px}
+  .stats-two{display:grid;grid-template-columns:minmax(0,320px) minmax(0,1fr);gap:16px;margin-top:16px}
+  .donut-card,.rank-card,.fail-panel{padding:18px}
+  .donut-card{display:flex;flex-direction:column}
+  .donut-card .card-head,.rank-card .card-head,.fail-panel .card-head{margin-bottom:10px;align-items:flex-start}
+  .donut{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:4px 0;flex:1}
+  .donut svg{width:190px;height:190px}
+  .donut .cap{font-size:11.5px;color:var(--dim)}
+  .rank{width:100%;border-collapse:separate;border-spacing:0;font-size:12.5px}
   .rank th{text-align:left;padding:8px;font-size:11.5px;letter-spacing:0;color:var(--dim);
-    border-bottom:1px solid var(--line);font-weight:500;white-space:nowrap}
+    border-bottom:1px solid var(--line);font-weight:500;white-space:nowrap;background:var(--muted)}
+  .rank th:first-child{border-radius:6px 0 0 6px}
+  .rank th:last-child{border-radius:0 6px 6px 0}
   .rank td{padding:8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;vertical-align:middle}
   .rank tr:last-child td{border-bottom:0}
+  .rank tbody tr:hover{background:var(--muted)}
   .rank .p{font-weight:550}
+  .rank th.sortable{cursor:pointer;user-select:none}
+  .rank th.sortable:hover{color:var(--txt)}
   .rank .bar{height:5px;border-radius:999px;background:var(--idle-bg);overflow:hidden;min-width:56px}
   .rank .bar i{display:block;height:100%;border-radius:999px}
   .rank .tag{margin-left:0}
+  .rank-more{margin-top:12px;width:100%;font-size:12px;height:32px}
+  .fail-panel{margin-top:16px}
   select.sel{font:inherit;font-size:13px;height:36px;padding:0 32px 0 11px;border:1px solid var(--input);border-radius:8px;
     background-color:var(--surface);color:var(--txt);outline:none;cursor:pointer}
   select.sel:focus{border-color:var(--txt);box-shadow:0 0 0 3px var(--ring)}
-  .stat-table{margin-top:16px;border:1px solid var(--line);border-radius:10px;background:var(--surface);padding:12px 14px}
-  .stat-table summary{cursor:pointer;font-weight:550;color:var(--txt);font-size:13px}
-  .stat-table table{width:100%;border-collapse:collapse;margin-top:10px;font-size:12.5px;font-variant-numeric:tabular-nums}
-  .stat-table th,.stat-table td{padding:6px 8px;text-align:right;border-bottom:1px solid var(--line)}
+  .stat-table{margin-top:16px;padding:0;overflow:hidden}
+  .stat-table summary{padding:14px 18px;cursor:pointer;font-weight:550;color:var(--txt);font-size:13px}
+  .stat-table summary:hover{background:var(--muted)}
+  .stat-table-body{padding:0 18px 16px;overflow-x:auto}
+  .stat-table table{width:100%;border-collapse:collapse;margin-top:4px;font-size:12.5px;font-variant-numeric:tabular-nums}
+  .stat-table th,.stat-table td{padding:7px 8px;text-align:right;border-bottom:1px solid var(--line)}
   .stat-table th:first-child,.stat-table td:first-child{text-align:left}
   .stat-table th{color:var(--dim);font-weight:500;font-size:11.5px}
-  @media (max-width:900px){.stats-two{grid-template-columns:minmax(0,1fr)}}
+  .stats-foot{margin-top:18px;padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+  .stats-foot .hint{margin-top:6px}
+  .stats-foot .hint:first-child{margin-top:0}
+  @media (max-width:1100px){
+    .stats-two{grid-template-columns:minmax(0,1fr)}
+    .donut svg{width:170px;height:170px}
+  }
   @media (max-width:640px){
     .rank .bar-cell{display:none}
     .rank td:first-child{white-space:nowrap;max-width:112px;overflow:hidden;text-overflow:ellipsis}
     .rank th,.rank td{padding:7px 6px}
     .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
     .kpi .v{font-size:20px}
+    .chart-card,.donut-card,.rank-card,.fail-panel{padding:16px}
   }
 
   #toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,10px);z-index:140;
@@ -10624,29 +10644,43 @@ function renderStats(d){
   // 其它标签显示「已签 / 总数」，这里显示积分会让人误读；统一成同一口径
   $('#cntStats').textContent = signedCount(allAccounts());
 
-  const kpi = function(k, v, sub, cls){
-    return '<div class="kpi"><div class="k">' + k + '</div><div class="v' + (cls ? ' ' + cls : '') + '">' + v + '</div>'
+  const KI = {
+    today:'<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+    total:'<path d="M3 17l6-6 4 4 7-7"/><path d="M14 8h6v6"/>',
+    avg:'<path d="M22 12h-4l-3 8L9 4l-3 8H2"/>',
+    best:'<circle cx="12" cy="8" r="5"/><path d="M8.5 13L7 22l5-3 5 3-1.5-9"/>',
+    streak:'<path d="M12 2s5 5 5 9a5 5 0 0 1-10 0c0-2 1-3.6 2.5-5"/>',
+    ok:'<circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>',
+    fail:'<path d="M10.3 3.6L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>'
+  };
+  const kpi = function(k, v, sub, cls, icon){
+    return '<div class="kpi"><div class="kpi-head"><span class="k">' + k + '</span>'
+      + (icon ? '<svg class="kpi-ico" viewBox="0 0 24 24">' + icon + '</svg>' : '')
+      + '</div><div class="v' + (cls ? ' ' + cls : '') + '">' + v + '</div>'
       + (sub ? '<div class="s">' + sub + '</div>' : '') + '</div>';
   };
   const avg = fActiveDays ? round1(fAll / fActiveDays) : 0;
   let html = '<div class="kpis">'
-    + kpi('今日', fmtNum(fToday), d.range.to + ' · ' + filteredName)
-    + kpi('区间合计', fmtNum(fAll), d.range.days + ' 天 · ' + filteredName)
-    + kpi('日均', fmtNum(avg), fActiveDays + ' 个活跃日')
-    + kpi('最佳单日', fmtNum(fBest.total), fBest.d || '—')
-    + kpi('连续签到', (s.streak || 0) + ' 天', '全部平台 · 至少一个账号成功')
-    + kpi('成功率', fSuccessRate == null ? '—' : fSuccessRate + '%', '成功 / 失败 · ' + filteredName)
-    + kpi('失败率', fFailRate == null ? '—' : fFailRate + '%', fFail + ' 次失败', fFailRate ? 'bad' : '')
+    + kpi('今日', fmtNum(fToday), d.range.to + ' · ' + filteredName, '', KI.today)
+    + kpi('区间合计', fmtNum(fAll), d.range.days + ' 天 · ' + filteredName, '', KI.total)
+    + kpi('日均', fmtNum(avg), fActiveDays + ' 个活跃日', '', KI.avg)
+    + kpi('最佳单日', fmtNum(fBest.total), fBest.d || '—', '', KI.best)
+    + kpi('连续签到', (s.streak || 0) + ' 天', '全部平台 · 至少一个账号成功', '', KI.streak)
+    + kpi('成功率', fSuccessRate == null ? '—' : fSuccessRate + '%', '成功 / 失败 · ' + filteredName,
+        fSuccessRate == null ? '' : 'ok', KI.ok)
+    + kpi('失败率', fFailRate == null ? '—' : fFailRate + '%', fFail + ' 次失败',
+        fFailRate ? 'bad' : '', KI.fail)
     + '</div>';
 
-  html += '<div class="row" class="mt12">'
-    + '<div class="seg">'
-      + '<button type="button" data-metric="points"' + (statMetric === 'points' ? ' class="on"' : '') + '>按积分看</button>'
-      + '<button type="button" data-metric="fail"' + (statMetric === 'fail' ? ' class="on"' : '') + '>按失败看</button>'
-    + '</div>'
-    + '</div>';
-  html += '<div class="chart-wrap">' + statChart(filteredRows, window.innerWidth < 700, statMetric) + '</div>';
-  html += '<div class="legend">'
+  html += '<div class="card chart-card">'
+    + '<div class="card-head"><div><h3>积分趋势</h3>'
+      + '<p class="card-desc">按天汇总 · 点击图例可筛选平台</p></div>'
+      + '<div class="seg">'
+        + '<button type="button" data-metric="points"' + (statMetric === 'points' ? ' class="on"' : '') + '>按积分看</button>'
+        + '<button type="button" data-metric="fail"' + (statMetric === 'fail' ? ' class="on"' : '') + '>按失败看</button>'
+      + '</div></div>'
+    + '<div class="chart-wrap">' + statChart(filteredRows, window.innerWidth < 700, statMetric) + '</div>'
+    + '<div class="legend">'
     + ps.map(function(p){
         const off = statHidden[p.key];
         return '<span data-platform="' + p.key + '"' + (off ? ' class="off"' : '') + ' title="点击' + (off ? '显示' : '隐藏') + '这个平台">'
@@ -10656,17 +10690,23 @@ function renderStats(d){
           + (p.failRate ? ' · <span class="fr">失败率 ' + p.failRate + '%</span>' : '')
           + '</span>';
       }).join('')
-    + '</div>';
+    + '</div></div>';
 
   html += '<div class="stats-two">'
-    + '<div class="donut">' + statDonut(filteredPs, filteredTotal) + '<div class="cap">平台占比（区间合计'
-      + (shownKeys.length < 4 ? '・已筛选' : '') + '）</div></div>'
-    + '<div>' + statRank(filteredAccs) + '</div>'
+    + '<div class="card donut-card">'
+      + '<div class="card-head"><h3>平台占比</h3><span class="meta">区间合计</span></div>'
+      + '<div class="donut">' + statDonut(filteredPs, filteredTotal)
+        + '<div class="cap">' + filteredName + '</div></div>'
+    + '</div>'
+    + '<div class="card rank-card">'
+      + '<div class="card-head"><h3>账号排行</h3><span class="meta">点击列标题排序</span></div>'
+      + statRank(filteredAccs)
+    + '</div>'
     + '</div>';
 
   // A11Y-08：图表下面的可折叠数据表，键盘与读屏用户也能看到每天的数据
-  html += '<details class="stat-table"><summary>查看数据表（' + filteredRows.length + ' 天）</summary>'
-    + '<table><thead><tr><th>日期</th>'
+  html += '<details class="stat-table card"><summary>查看数据表（' + filteredRows.length + ' 天）</summary>'
+    + '<div class="stat-table-body"><table><thead><tr><th>日期</th>'
     + shownKeys.map(function(k){ return '<th>' + ({trae:'Trae',wb:'WorkBuddy',qoder:'Qoder',doubao:'豆包'})[k]; }).join('')
     + '<th>合计</th><th>成功</th><th>失败</th></tr></thead><tbody>'
     + filteredRows.map(function(r){
@@ -10674,10 +10714,11 @@ function renderStats(d){
           + shownKeys.map(function(k){ return '<td>' + (r[k] || 0) + '</td>'; }).join('')
           + '<td>' + r.total + '</td><td>' + r.okTotal + '</td><td>' + r.failTotal + '</td></tr>';
       }).join('')
-    + '</tbody></table></details>';
+    + '</tbody></table></div></details>';
 
-  html += '<div class="fail-panel"><div class="card-head"><h3 class="fail-title">⚠️ 失败账号</h3>'
-    + '<span class="hint hint-m0">按失败次数排序，点上面的平台名可以过滤</span></div>'
+  html += '<div class="card fail-panel"><div class="card-head">'
+    + '<div><h3>失败账号</h3><p class="card-desc">按失败次数排序，点上面的平台名可以筛选</p></div>'
+    + '<span class="meta">' + (fFail ? fFail + ' 次失败' : '无失败记录') + '</span></div>'
     + statFailList(filteredAccs) + '</div>';
 
   box.innerHTML = html;
@@ -12816,21 +12857,24 @@ const PAGE_HTML = `<!DOCTYPE html>
     </section>
 
     <section class="panel" id="panel-stats" hidden>
-      <div class="card">
-        <div class="card-head">
+      <div class="page-head">
+        <div class="page-head-text">
           <h2>积分统计</h2>
-          <div class="row">
-            <div class="seg" id="statRange">
-              <button type="button" data-days="7">7 天</button>
-              <button type="button" data-days="30" class="on">30 天</button>
-              <button type="button" data-days="90">90 天</button>
-            </div>
-            <button type="button" id="statExport">导出 CSV</button>
-          </div>
+          <p>按天汇总各平台实际到账积分、成功率与失败账号，数据只保存在你自己的 KV。</p>
         </div>
-        <div id="statBody"><div class="empty">加载中…</div></div>
+        <div class="page-actions">
+          <div class="seg" id="statRange">
+            <button type="button" data-days="7">7 天</button>
+            <button type="button" data-days="30" class="on">30 天</button>
+            <button type="button" data-days="90">90 天</button>
+          </div>
+          <button type="button" id="statExport">导出 CSV</button>
+        </div>
+      </div>
+      <div id="statBody"><div class="empty">加载中…</div></div>
+      <div class="stats-foot">
         <div class="hint" id="cronStatus">定时任务状态：—</div>
-        <div class="hint">只统计本工具实际领到的积分：当天已签但没有新增到账记 0，余额取平台返回值，不是官网实时余额。不同平台的单位不同（Trae 积分 / WorkBuddy 积分 / Qoder credits / 豆包额度），合计只用于趋势参考。数据存在你自己的 KV 里，不上传任何地方。</div>
+        <p class="hint">只统计本工具实际领到的积分：当天已签但没有新增到账记 0，余额取平台返回值，不是官网实时余额。不同平台的单位不同（Trae 积分 / WorkBuddy 积分 / Qoder credits / 豆包额度），合计只用于趋势参考。数据存在你自己的 KV 里，不上传任何地方。</p>
       </div>
     </section>
         </div>
