@@ -27,6 +27,17 @@ test('/cron 拒绝查询参数口令，正确 Header 可触发', async (t) => {
   assert.equal(data.accepted, true);
 });
 
+test('/cron 连续错误口令计入登录失败桶，超过阈值返回 429', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const post = () => h.fetch('/cron', {
+    method: 'POST',
+    headers: { 'X-Cron-Secret': 'wrong', 'CF-Connecting-IP': '198.51.100.10' },
+  });
+  for (let i = 0; i < 5; i++) assert.equal((await post()).status, 401);
+  assert.equal((await post()).status, 429);
+});
+
 test('scheduled 入口能通过真实 KV 环境执行', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());

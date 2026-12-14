@@ -12431,7 +12431,23 @@ export default {
       if (path === '/cron') {
         if (method !== 'POST') return json({ error: '请使用 POST' }, 405);
         const c = requireCron(request, env);
-        if (!c.ok) return c.res;
+        if (!c.ok) {
+          // CRON_SECRET 与登录口令一样是共享秘密：失败必须进入同一失败桶并消耗边缘限流，
+          // 否则 /cron 就是一条不计数的爆破通道（审计第 14 条）。
+          // 未配置 CRON_SECRET 是部署错误（500），不做计数，避免匿名流量把它当爆破刷。
+          if (String(env.CRON_SECRET || '')) {
+            const ip = request.headers.get('CF-Connecting-IP') || '';
+            const edge = await edgeLoginLimit(env, ip);
+            if (edge.blocked) return json({ error: '尝试过多，请稍后重试' }, 429);
+            const rl = await checkLoginRate(env, ip);
+            if (rl.blocked) {
+              return json({ error: `尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429);
+            }
+            const rec = await recordLoginFailure(env, ip);
+            await sendLoginAlertThrottled(env, ctx, ip, rec);
+          }
+          return c.res;
+        }
         // 外部调度器（cron-job.org / GitHub Actions / curl）通常 30~60 秒就超时：
         // 同步跑完再返回，账号多时客户端会先断开。改成后台执行 + 立即 202，
         // 结果写进 system:cron:last，由 /api/version 与统计页查看。
