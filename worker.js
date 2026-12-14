@@ -8419,7 +8419,7 @@ const PAGE_CSS = `
   .skip:focus{left:12px}
   :focus-visible{outline:2px solid var(--txt);outline-offset:2px}
 
-  .wrap{position:relative;max-width:1480px;margin:0 auto;padding:22px clamp(16px,3vw,34px) 64px}
+  .login-wrap{position:relative;max-width:1480px;margin:0 auto;padding:22px clamp(16px,3vw,34px) 64px}
 
   /* 品牌区 */
   .brand{display:flex;align-items:center;gap:11px;min-width:0}
@@ -8480,47 +8480,161 @@ const PAGE_CSS = `
   button.danger:hover{background:var(--bad-bg);border-color:var(--bad);color:var(--bad)}
   button:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
   .row{display:flex;gap:9px;flex-wrap:wrap;align-items:center}
-  .gh{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:36px;padding:0 13px;border-radius:8px;
-      border:1px solid var(--line-2);background:var(--surface);color:var(--txt);font-size:13px;font-weight:550;
-      text-decoration:none;white-space:nowrap;box-shadow:var(--sh-1)}
-  .gh svg{width:15px;height:15px;flex:0 0 auto;fill:currentColor}
-  .gh:hover{background:var(--muted)}
-  .gh:focus-visible{outline:2px solid var(--txt);outline-offset:2px}
 
   /* ==========================================================================
-     顶栏（旧结构，第二批替换为侧边栏外壳）
+     应用外壳：可折叠侧边栏 + 顶栏 + 移动端底部导航
      ========================================================================== */
-  .topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;
-          gap:14px;flex-wrap:wrap;padding:12px 0 14px;margin-bottom:18px;
-          background:var(--bar);border-bottom:1px solid var(--line);
-          -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+  .app{--sidebar-w:248px;display:flex;min-height:100dvh;background:var(--bg)}
+  .sidebar{position:sticky;top:0;z-index:60;display:flex;flex-direction:column;flex:0 0 var(--sidebar-w);
+    width:var(--sidebar-w);height:100dvh;padding:12px 10px;background:var(--sidebar);
+    border-right:1px solid var(--sidebar-border);overflow:hidden;
+    transition:width .18s ease,flex-basis .18s ease}
+  .sidebar-head{display:flex;align-items:center;gap:6px;padding:4px 4px 12px}
+  .sidebar .brand{flex:1;min-width:0;text-decoration:none;border-radius:8px;padding:2px}
+  .sidebar .brand:hover{background:var(--accent)}
+  .sidebar .brand .mark{width:30px;height:30px;border-radius:9px}
+  .sidebar .brand .mark svg{width:16px;height:16px}
+  .brand-text{display:flex;flex-direction:column;line-height:1.25;min-width:0}
+  .brand-text b{font-size:13.5px;font-weight:600;letter-spacing:-.01em;white-space:nowrap}
+  .brand-text small{font-size:10.5px;color:var(--dim);white-space:nowrap}
+  .sidebar-nav{display:flex;flex-direction:column;gap:16px;flex:1;min-height:0;overflow-y:auto;
+    overflow-x:hidden;padding:2px 2px 4px}
+  .nav-group{display:flex;flex-direction:column;gap:2px}
+  .nav-label{margin:0 0 4px;padding:0 8px;font-size:11px;font-weight:500;color:var(--dim);letter-spacing:.02em}
+  .nav-item{display:flex;align-items:center;gap:9px;width:100%;height:34px;padding:0 8px;border:1px solid transparent;
+    border-radius:7px;background:transparent;box-shadow:none;color:var(--dim);font-size:13px;font-weight:500;
+    text-align:left;text-decoration:none;cursor:pointer;flex:0 0 auto}
+  .nav-item svg{width:16px;height:16px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:2;
+    stroke-linecap:round;stroke-linejoin:round}
+  .nav-item:hover{background:var(--accent);color:var(--txt);border-color:transparent;transform:none;box-shadow:none}
+  .nav-item.on{background:var(--accent);color:var(--txt);font-weight:600}
+  .nav-item .nav-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .nav-count{flex:0 0 auto;font-family:var(--mono);font-size:10.5px;color:var(--dim);background:var(--idle-bg);
+    border-radius:999px;padding:1px 6px;line-height:16px;font-weight:500}
+  .nav-item.on .nav-count{background:var(--surface);color:var(--txt)}
+  .sidebar-foot{border-top:1px solid var(--sidebar-border);padding-top:8px;display:flex;flex-direction:column;gap:2px}
+  .sidebar-user{display:flex;align-items:center;gap:8px;padding:4px 6px;margin-top:2px;border-radius:8px}
+  .sidebar-user:hover{background:var(--accent)}
+  .avatar{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;flex:0 0 auto;
+    background:var(--primary);color:var(--primary-foreground);font-size:11px;font-weight:600}
+  .su-meta{flex:1;min-width:0;line-height:1.3}
+  .su-meta b{display:block;font-size:12px;font-weight:550;white-space:nowrap}
+  .su-meta small{display:block;font-size:10.5px;color:var(--dim);white-space:nowrap}
+  .sidebar-user .icon-btn{width:28px;height:28px;flex:0 0 auto}
+
+  .app-body{flex:1;min-width:0;display:flex;flex-direction:column}
+  .app-header{position:sticky;top:0;z-index:50;display:flex;align-items:center;gap:10px;height:56px;
+    padding:0 clamp(16px,2.4vw,28px);border-bottom:1px solid var(--line);
+    background:var(--bar);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+  .header-crumbs{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--dim);min-width:0}
+  .header-crumbs svg{width:13px;height:13px;opacity:.6;fill:none;stroke:currentColor;stroke-width:2;
+    stroke-linecap:round;stroke-linejoin:round}
+  .header-crumbs strong{color:var(--txt);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mobile-brand{display:none;align-items:center;gap:8px;min-width:0}
+  .mobile-brand .mark{width:26px;height:26px;border-radius:8px}
+  .mobile-brand .mark svg{width:14px;height:14px}
+  .mobile-brand b{font-size:13.5px;font-weight:600;white-space:nowrap}
+  .header-actions{margin-left:auto;display:flex;align-items:center;gap:7px;min-width:0}
+  .header-search{display:flex;align-items:center;gap:7px;width:230px;height:34px;padding:0 10px;
+    border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--dim)}
+  .header-search:focus-within{border-color:var(--txt);box-shadow:0 0 0 3px var(--ring)}
+  .header-search svg{width:14px;height:14px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:2;
+    stroke-linecap:round;stroke-linejoin:round}
+  .header-search input{flex:1;min-width:0;height:auto;border:0;background:transparent;padding:0;
+    font-size:12.5px;box-shadow:none!important}
+  .header-search input:focus{border:0;box-shadow:none}
+  .icon-btn{width:34px;height:34px;padding:0;flex:0 0 auto;border-color:transparent;background:transparent;
+    color:var(--dim);box-shadow:none}
+  .icon-btn:hover{background:var(--muted);color:var(--txt);border-color:transparent}
+  .icon-btn svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2;
+    stroke-linecap:round;stroke-linejoin:round}
+  .mobile-only{display:none}
+  .content{width:100%;max-width:1480px;margin:0 auto;padding:22px clamp(16px,2.4vw,30px) 72px;flex:1}
+
   .chip{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 12px;border-radius:999px;
         border:1px solid var(--line);background:var(--surface);font-size:12px;color:var(--dim);white-space:nowrap}
   .chip b{color:var(--txt);font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:12px;font-weight:600}
   .chip .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-bg)}
-  .topbar-more{position:relative}
-  .topbar-more > button{width:36px;padding:0;font-size:16px;line-height:1}
-  .topbar-menu{position:absolute;top:calc(100% + 6px);right:0;min-width:180px;padding:5px;
-    background:var(--popover);border:1px solid var(--line);border-radius:10px;box-shadow:var(--sh-2);
-    z-index:60;display:flex;flex-direction:column}
-  .topbar-menu[hidden]{display:none}
-  .topbar-menu a,.topbar-menu button{height:32px;padding:0 10px;justify-content:flex-start;text-align:left;
-    background:transparent;border:0;border-radius:6px;color:var(--txt);font-size:13px;font-weight:450;
-    cursor:pointer;text-decoration:none;display:flex;box-shadow:none}
-  .topbar-menu a:hover,.topbar-menu button:hover{background:var(--muted)}
 
-  /* 旧标签栏（第二批替换） */
-  .tabs{display:inline-flex;gap:2px;margin-bottom:20px;padding:3px;border:1px solid var(--line);border-radius:10px;
-        background:var(--muted);max-width:100%;overflow:auto}
-  .tab{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 13px;border:1px solid transparent;
-       border-radius:7px;background:transparent;color:var(--dim);font-size:13px;font-weight:500;white-space:nowrap;box-shadow:none}
-  .tab:hover{color:var(--txt);background:rgba(255,255,255,.55);border-color:transparent;transform:none;box-shadow:none}
-  :root[data-theme=dark] .tab:hover{background:rgba(255,255,255,.06)}
-  .tab.on{background:var(--surface);border-color:var(--line);color:var(--txt);font-weight:600;box-shadow:var(--sh-1)}
-  .tab.on:hover{background:var(--surface);border-color:var(--line);color:var(--txt)}
-  .tab b{font-family:var(--mono);font-size:11px;font-weight:500;padding:1px 6px;border-radius:999px;
-         background:var(--idle-bg);color:var(--dim);font-variant-numeric:tabular-nums}
-  .tab.on b{background:var(--muted);color:var(--txt)}
+  .sidebar-backdrop{display:none;position:fixed;inset:0;z-index:95;background:rgba(9,9,11,.5);
+    -webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)}
+  .sidebar-toggle{display:none}
+
+  /* 移动端底部导航 */
+  .bottom-nav{display:none;position:fixed;left:0;right:0;bottom:0;z-index:90;
+    height:calc(58px + env(safe-area-inset-bottom));padding:0 4px env(safe-area-inset-bottom);
+    background:color-mix(in srgb,var(--background) 92%,transparent);
+    -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-top:1px solid var(--line)}
+  .bottom-item{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
+    height:100%;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--dim);
+    font-size:10.5px;font-weight:500}
+  .bottom-item svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;
+    stroke-linecap:round;stroke-linejoin:round}
+  .bottom-item .bi-ico{display:grid;place-items:center;height:26px;width:44px;border-radius:999px;
+    transition:background .15s}
+  .bottom-item .plat-icon{width:22px;height:22px;border-radius:7px;margin:0}
+  .bottom-item .plat-icon svg{width:14px;height:14px}
+  .bottom-item:hover{background:transparent;border-color:transparent;color:var(--dim);transform:none;box-shadow:none}
+  .bottom-item.on{color:var(--txt);font-weight:600}
+  .bottom-item.on .bi-ico{background:var(--muted)}
+
+  /* 移动端「更多」底部弹层 */
+  .sheet-mask{align-items:flex-end;padding:0}
+  .sheet{width:100%;max-height:88dvh;overflow:auto;background:var(--popover);
+    border:1px solid var(--line);border-bottom:0;border-radius:16px 16px 0 0;
+    padding:8px 10px calc(14px + env(safe-area-inset-bottom));box-shadow:var(--sh-2);
+    animation:sheet-up .22s ease}
+  @keyframes sheet-up{from{transform:translateY(14px);opacity:.6}to{transform:none;opacity:1}}
+  .sheet-grip{width:36px;height:4px;border-radius:999px;background:var(--line-2);margin:4px auto 10px}
+  .sheet-title{margin:0;padding:0 8px 8px;font-size:12px;font-weight:500;color:var(--dim)}
+  .sheet-item{display:flex;align-items:center;gap:10px;width:100%;height:44px;padding:0 10px;border:0;
+    border-radius:8px;background:transparent;box-shadow:none;color:var(--txt);font-size:14px;font-weight:450;
+    justify-content:flex-start;text-align:left;text-decoration:none}
+  .sheet-item svg{width:17px;height:17px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:2;
+    stroke-linecap:round;stroke-linejoin:round;color:var(--dim)}
+  .sheet-item:hover{background:var(--muted);border-color:transparent;transform:none;box-shadow:none}
+  .sheet-item.danger{color:var(--bad)}
+  .sheet-item.danger svg{color:var(--bad)}
+  .sheet-sep{height:1px;background:var(--line);margin:6px 8px}
+
+  @media (min-width:901px){
+    .app[data-sidebar=icon]{--sidebar-w:64px}
+    .app[data-sidebar=icon] .brand-text,
+    .app[data-sidebar=icon] .nav-label,
+    .app[data-sidebar=icon] .nav-text,
+    .app[data-sidebar=icon] .nav-count,
+    .app[data-sidebar=icon] .su-meta{display:none}
+    .app[data-sidebar=icon] .sidebar-head{flex-direction:column;gap:6px;padding:4px 0 10px}
+    .app[data-sidebar=icon] .sidebar .brand{flex:0 0 auto;padding:2px}
+    .app[data-sidebar=icon] .nav-item{justify-content:center;padding:0}
+    .app[data-sidebar=icon] .sidebar-nav{padding:2px 0}
+    .app[data-sidebar=icon] .sidebar-user{justify-content:center;padding:4px 0}
+    .app[data-sidebar=icon] .sidebar-user .avatar{display:none}
+    .app[data-sidebar=icon] .sidebar-user .icon-btn{width:34px;height:34px}
+  }
+  @media (max-width:900px){
+    .app{display:block}
+    .sidebar{position:fixed;top:0;left:0;bottom:0;width:280px;flex-basis:280px;height:100dvh;
+      transform:translateX(-100%);transition:transform .2s ease;z-index:100;
+      padding-top:calc(12px + env(safe-area-inset-top))}
+    .app.nav-open .sidebar{transform:none;box-shadow:var(--sh-2)}
+    .app.nav-open .sidebar-backdrop{display:block}
+    .sidebar-toggle{display:inline-flex}
+    #sidebarCollapse{display:none}
+    .bottom-nav{display:flex}
+    .app-header{height:54px;gap:8px}
+    .header-crumbs{display:none}
+    .mobile-brand{display:flex}
+    .mobile-only{display:inline-flex}
+    .header-search{display:none}
+    .content{padding-bottom:96px}
+  }
+  @media (max-width:640px){
+    .header-actions{gap:4px}
+    .header-actions .chip{display:none}
+    .header-actions .btn-label{display:none}
+    #runAll{padding:0 10px}
+  }
 
   /* ==========================================================================
      布局与卡片
@@ -8726,7 +8840,7 @@ const PAGE_CSS = `
   .fail-title{margin:0;font-size:14px}
 
   @keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-  .login-card,.topbar,.tabs{animation:rise .28s ease both}
+  .login-card,.sheet{animation:rise .28s ease both}
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
   @media (max-width:1400px){
@@ -8735,12 +8849,9 @@ const PAGE_CSS = `
   }
   @media (max-width:1360px){
     .grid{grid-template-columns:minmax(0,1fr)}
-    .topbar{position:static}
   }
   @media (max-width:640px){
     #loginView{min-height:auto;padding:40px 0}
-    .topbar .gh{padding:0 10px}
-    .topbar .gh .gh-t{display:none}
     .list table,.list tbody,.list tr,.list td{display:block}
     .list thead{display:none}
     .list tbody{display:grid;gap:10px}
@@ -8757,7 +8868,6 @@ const PAGE_CSS = `
     .list td.st>div{flex:1 1 100%;text-align:right;margin-top:4px}
     .list td.ops{flex-wrap:wrap;justify-content:flex-end;gap:6px;padding-top:10px}
     .list td.ops button + button{margin-left:0}
-    .tab{padding:0 11px;font-size:12.5px}
   }
 
   /* ==========================================================================
@@ -9102,6 +9212,7 @@ function login(password){
         setLoginErr('');
         $('#loginView').hidden = true;
         $('#mainView').hidden = false;
+        updatePageMeta(state.tab);
         loadAll();
       });
     })
@@ -9125,11 +9236,17 @@ function logout(msg, notifyServer){
   if(uiModalCleanup){ try{ uiModalCleanup(); }catch(e){} }
   const ctx = document.getElementById('ctxMenu');
   if(ctx) ctx.hidden = true;
-  document.querySelectorAll('.tab').forEach(function(t){
+  document.querySelectorAll('[data-tab]').forEach(function(t){
     const on = t.dataset.tab === 'trae';
     t.classList.toggle('on', on);
     t.setAttribute('aria-selected', on ? 'true' : 'false');
+    if(on) t.setAttribute('aria-current', 'page');
+    else t.removeAttribute('aria-current');
   });
+  const appEl = document.getElementById('app');
+  if(appEl) appEl.classList.remove('nav-open');
+  const gs = document.getElementById('globalSearch');
+  if(gs) gs.value = '';
   ['trae','wb','qoder','doubao','stats'].forEach(function(k){
     const p = document.getElementById('panel-' + k);
     if(p) p.hidden = k !== 'trae';
@@ -10703,7 +10820,9 @@ function runAll(){
 }
 function runAllNow(){
   const btn = $('#runAll');
-  btn.disabled = true; btn.textContent = '签到中…';
+  const btnLabel = btn.querySelector('.btn-label');
+  btn.disabled = true;
+  if(btnLabel) btnLabel.textContent = '签到中…';
   ['trae','wb','qoder','doubao'].forEach(function(k){ showErr(k, ''); });
   api('/api/run-all', { method:'POST', body:'{}' })
     .then(function(d){
@@ -10739,50 +10858,88 @@ function runAllNow(){
       return loadAll();
     })
     .catch(function(e){ showErr('trae', e); toast('全部签到失败：' + (e.message || e)); })
-    .then(function(){ btn.disabled = false; btn.textContent = '全部签到'; });
+    .then(function(){
+      btn.disabled = false;
+      if(btnLabel) btnLabel.textContent = '全部签到';
+    });
 }
 
-/* ---------------- 标签页 ---------------- */
+/* ---------------- 标签页与页面信息 ---------------- */
 
-document.querySelectorAll('.tab').forEach(function(t){
+const PAGE_META = {
+  trae:{ name:'Trae', desc:'扫码添加账号，查看今日签到状态与积分' },
+  wb:{ name:'WorkBuddy', desc:'支持国内版与国际版，扫码后自动保存账号' },
+  qoder:{ name:'Qoder', desc:'国内版与国际版独立授权，按账号领取积分' },
+  doubao:{ name:'豆包', desc:'粘贴 Cookie 添加账号，默认只查询不领取' },
+  stats:{ name:'积分统计', desc:'按天查看各平台到账、成功率与账号排行' }
+};
+
+function updatePageMeta(p){
+  const meta = PAGE_META[p] || PAGE_META.trae;
+  const crumb = document.getElementById('crumbCurrent');
+  if(crumb) crumb.textContent = meta.name;
+  document.title = '签到控制台 · ' + meta.name;
+  const gs = document.getElementById('globalSearch');
+  if(!gs) return;
+  if(p === 'stats'){
+    gs.value = '';
+    gs.disabled = true;
+    gs.placeholder = '统计页暂不支持搜索';
+  }else{
+    gs.disabled = false;
+    gs.placeholder = '搜索 ' + meta.name + ' 账号';
+    gs.value = listSearch[p] || '';
+  }
+}
+
+function switchTab(p){
+  state.tab = p;
+  document.querySelectorAll('[data-tab]').forEach(function(x){
+    const on = x.dataset.tab === p;
+    x.classList.toggle('on', on);
+    x.setAttribute('aria-selected', on ? 'true' : 'false');
+    if(on) x.setAttribute('aria-current', 'page');
+    else x.removeAttribute('aria-current');
+  });
+  ['trae','wb','qoder','doubao','stats'].forEach(function(k){
+    const panel = document.getElementById('panel-' + k);
+    if(panel) panel.hidden = p !== k;
+  });
+  updatePageMeta(p);
+  const app = document.getElementById('app');
+  if(app && app.classList.contains('nav-open') && window.closeSidebarNav) window.closeSidebarNav();
+  if(p === 'stats') loadStats();
+}
+
+document.querySelectorAll('[data-tab]').forEach(function(t){
   const p = t.dataset.tab;
-  t.setAttribute('role', 'tab');
-  t.id = 'tab-' + p;
+  if(!p) return;
   t.setAttribute('aria-controls', 'panel-' + p);
   t.setAttribute('aria-selected', t.classList.contains('on') ? 'true' : 'false');
-  t.onclick = function(){
-    state.tab = p;
-    document.querySelectorAll('.tab').forEach(function(x){
-      x.classList.toggle('on', x === t);
-      x.setAttribute('aria-selected', x === t ? 'true' : 'false');
-    });
-    ['trae','wb','qoder','doubao','stats'].forEach(function(k){ $('#panel-' + k).hidden = p !== k; });
-    if(p === 'stats') loadStats();
-  };
+  t.onclick = function(){ switchTab(p); };
 });
+updatePageMeta(state.tab);
 
-/* 无障碍：tablist/tabpanel/dialog 语义 + Esc 关闭弹窗 */
+/* 无障碍：区域语义 + 弹窗 + 方向键导航 */
 (function initA11y(){
-  const tabs = document.querySelector('nav.tabs');
-  if(tabs) tabs.setAttribute('role', 'tablist');
   ['trae','wb','qoder','doubao','stats'].forEach(function(k){
     const p = $('#panel-' + k);
-    if(p) p.setAttribute('role', 'tabpanel');
-    if(p) p.setAttribute('aria-labelledby', 'tab-' + k);
+    if(!p) return;
+    p.setAttribute('role', 'region');
+    p.setAttribute('aria-label', (PAGE_META[k] || {}).name || k);
   });
-  if(tabs){
-    // 方向键在标签间移动，符合 tablist 键盘习惯
-    tabs.addEventListener('keydown', function(e){
-      if(e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-      const list = Array.prototype.slice.call(tabs.querySelectorAll('.tab'));
+  document.querySelectorAll('.sidebar-nav, .bottom-nav').forEach(function(nav){
+    // 方向键在导航项之间移动焦点；回车/空格仍交给按钮原生行为
+    nav.addEventListener('keydown', function(e){
+      if(e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      const list = Array.prototype.slice.call(nav.querySelectorAll('[data-tab]'));
       const i = list.indexOf(document.activeElement);
       if(i < 0) return;
       e.preventDefault();
-      const next = list[(i + (e.key === 'ArrowRight' ? 1 : -1) + list.length) % list.length];
-      next.focus();
-      next.click();
+      const step = (e.key === 'ArrowRight' || e.key === 'ArrowDown') ? 1 : -1;
+      list[(i + step + list.length) % list.length].focus();
     });
-  }
+  });
   document.querySelectorAll('.nv-mask').forEach(function(m){
     m.setAttribute('role', 'dialog');
     m.setAttribute('aria-modal', 'true');
@@ -12006,28 +12163,99 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   };
 })();
 
-/* 顶栏「⋯ 更多」下拉菜单 */
+/* 应用外壳：侧边栏折叠、移动端抽屉、更多弹层、全局搜索 */
 (function(){
-  const btn = document.getElementById('topbarMore');
-  const menu = document.getElementById('topbarMenu');
-  if(!btn || !menu) return;
-  btn.onclick = function(e){
-    e.stopPropagation();
-    const open = !menu.hidden;
-    menu.hidden = open;
-    btn.setAttribute('aria-expanded', String(!open));
+  const app = document.getElementById('app');
+  if(!app) return;
+  const KEY = 'signin-sidebar';
+  const mq = window.matchMedia ? window.matchMedia('(min-width:901px)') : null;
+  let mode = '';
+  try { mode = String(localStorage.getItem(KEY) || ''); } catch(e){}
+  if(mode !== 'icon' && mode !== 'expanded'){
+    mode = (mq && !mq.matches) ? 'expanded' : (window.innerWidth < 1200 ? 'icon' : 'expanded');
+  }
+  app.setAttribute('data-sidebar', mode);
+
+  const collapseBtn = document.getElementById('sidebarCollapse');
+  function syncCollapse(){
+    const icon = app.getAttribute('data-sidebar') === 'icon';
+    if(!collapseBtn) return;
+    const label = icon ? '展开侧边栏' : '收起侧边栏';
+    collapseBtn.setAttribute('aria-expanded', String(!icon));
+    collapseBtn.title = label;
+    collapseBtn.setAttribute('aria-label', label);
+    collapseBtn.innerHTML = '<svg viewBox="0 0 24 24"><path d="'
+      + (icon ? 'M9 18l6-6-6-6' : 'M15 18l-6-6 6-6') + '"/></svg>';
+  }
+  syncCollapse();
+  if(collapseBtn) collapseBtn.onclick = function(){
+    const next = app.getAttribute('data-sidebar') === 'icon' ? 'expanded' : 'icon';
+    app.setAttribute('data-sidebar', next);
+    try { localStorage.setItem(KEY, next); } catch(e){}
+    syncCollapse();
   };
+
+  const backdrop = document.getElementById('sidebarBackdrop');
+  const drawerBtn = document.getElementById('sidebarToggle');
+  function closeNav(){
+    app.classList.remove('nav-open');
+    if(drawerBtn) drawerBtn.setAttribute('aria-expanded', 'false');
+  }
+  function openNav(){
+    app.classList.add('nav-open');
+    if(drawerBtn) drawerBtn.setAttribute('aria-expanded', 'true');
+  }
+  window.closeSidebarNav = closeNav;
+  if(drawerBtn) drawerBtn.onclick = function(){
+    if(app.classList.contains('nav-open')) closeNav(); else openNav();
+  };
+  if(backdrop) backdrop.onclick = closeNav;
+  document.addEventListener('keydown', function(e){ if(e.key === 'Escape') closeNav(); });
   document.addEventListener('click', function(e){
-    if(!menu.hidden && !menu.contains(e.target) && e.target !== btn){
-      menu.hidden = true;
-      btn.setAttribute('aria-expanded', 'false');
-    }
+    if(!app.classList.contains('nav-open')) return;
+    const t = e.target;
+    if(t && t.closest && (t.closest('.sidebar') || t.closest('#sidebarToggle'))) return;
+    closeNav();
   });
-  // 菜单里的按钮点击后自动关闭
-  menu.addEventListener('click', function(){
-    menu.hidden = true;
-    btn.setAttribute('aria-expanded', 'false');
-  });
+  if(mq && mq.addEventListener) mq.addEventListener('change', function(ev){ if(ev.matches) closeNav(); });
+
+  /* 移动端「更多」底部弹层：动作复用侧边栏里的按钮 */
+  const moreBtn = document.getElementById('mobileMore');
+  const sheet = document.getElementById('mobileMenu');
+  function closeSheet(){ if(sheet) sheet.hidden = true; }
+  if(moreBtn) moreBtn.onclick = function(e){
+    e.stopPropagation();
+    if(sheet) sheet.hidden = false;
+  };
+  if(sheet){
+    sheet.addEventListener('click', function(e){
+      if(e.target === sheet){ closeSheet(); return; }
+      const b = e.target.closest && e.target.closest('[data-open]');
+      if(!b) return;
+      closeSheet();
+      const map = {
+        notify:'notifyOpen', backup:'backupOpen', sessions:'sessionsOpen',
+        enableAll:'enableAll', disableAll:'disableAll', logout:'logout'
+      };
+      const target = document.getElementById(map[b.dataset.open]);
+      if(target) target.click();
+    });
+  }
+
+  /* 全局搜索：代理到当前平台的表格搜索框 */
+  const gs = document.getElementById('globalSearch');
+  if(gs){
+    let timer = 0;
+    gs.addEventListener('input', function(){
+      const p = state.tab;
+      if(p === 'stats' || !Object.prototype.hasOwnProperty.call(listSearch, p)) return;
+      const inp = document.querySelector('[data-search="' + p + '"]');
+      if(!inp) return;
+      inp.value = gs.value;
+      clearTimeout(timer);
+      timer = setTimeout(function(){ if(inp.oninput) inp.oninput(); }, 120);
+    });
+  }
 })();
 
 /* 主题：默认跟随系统，点按钮后记住选择 */
@@ -12038,16 +12266,31 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   if(saved === 'dark' || saved === 'light') document.documentElement.setAttribute('data-theme', saved);
   const btn = document.getElementById('themeToggle');
   if(!btn) return;
+  const SUN = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
+  const MOON = '<svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
   const current = function(){
     const attr = document.documentElement.getAttribute('data-theme');
     if(attr) return attr;
     return (window.matchMedia && window.matchMedia('(prefers-color-scheme:dark)').matches) ? 'dark' : 'light';
   };
+  const paint = function(){
+    const dark = current() === 'dark';
+    btn.innerHTML = dark ? MOON : SUN;
+    const label = dark ? '切换到浅色' : '切换到深色';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  };
+  paint();
   btn.onclick = function(){
     const next = current() === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', next);
     try { localStorage.setItem(KEY, next); } catch(e){}
+    paint();
   };
+  if(window.matchMedia){
+    const m = window.matchMedia('(prefers-color-scheme:dark)');
+    if(m.addEventListener) m.addEventListener('change', function(){ if(!document.documentElement.getAttribute('data-theme')) paint(); });
+  }
 })();
 
 /* 可访问性补全：这些关联关系用运行时补，避免在 HTML 里逐个手写 */
@@ -12091,9 +12334,8 @@ const PAGE_HTML = `<!DOCTYPE html>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-<div class="wrap">
 
-  <div id="loginView">
+  <div class="login-wrap" id="loginView">
     <div class="brand">
       <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
       <div>
@@ -12115,43 +12357,117 @@ const PAGE_HTML = `<!DOCTYPE html>
 
   <a class="skip" href="#mainView">跳到主内容</a>
   <main id="mainView" tabindex="-1" hidden>
-    <header class="topbar">
-      <div class="brand">
-        <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
-        <div>
-          <div class="eyebrow">Daily Check-in <span class="ver">${BUILD}</span></div>
-          <h1>签到控制台</h1>
+    <div class="app" id="app" data-sidebar="expanded">
+      <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+      <aside class="sidebar" id="sidebar" aria-label="控制台导航">
+        <div class="sidebar-head">
+          <a class="brand" href="/" aria-label="签到控制台首页">
+            <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
+            <span class="brand-text"><b>签到控制台</b><small>Daily Check-in</small></span>
+          </a>
+          <button class="icon-btn" id="sidebarCollapse" title="收起侧边栏" aria-label="收起侧边栏" aria-expanded="true" aria-controls="sidebar">
+            <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
         </div>
-      </div>
-      <div class="row">
-        <span class="chip"><i class="dot"></i>今日已签 <b id="statAll">—</b></span>
-        <div class="topbar-more">
-          <button id="topbarMore" title="更多操作" aria-label="更多操作" aria-haspopup="true" aria-expanded="false">⋯</button>
-          <div id="topbarMenu" class="topbar-menu" hidden>
-            <a class="gh" href="https://github.com/ggzhzc/workbuddy-trae-checkin" target="_blank" rel="noopener noreferrer" title="GitHub 仓库 · ggzhzc/workbuddy-trae-checkin" aria-label="GitHub 仓库">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.73.5.9 5.34.9 11.6c0 4.91 3.17 9.07 7.57 10.53.55.1.75-.24.75-.53 0-.26-.01-1.13-.02-2.05-3.08.67-3.73-1.31-3.73-1.31-.5-1.28-1.23-1.62-1.23-1.62-1-.69.08-.67.08-.67 1.11.08 1.7 1.14 1.7 1.14.98 1.69 2.58 1.2 3.21.92.1-.72.39-1.21.7-1.48-2.46-.28-5.05-1.23-5.05-5.48 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.5 10.5 0 0 1 5.56 0c2.11-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.6 5.19-5.07 5.47.4.34.75 1.01.75 2.04 0 1.48-.01 2.68-.01 3.04 0 .29.19.64.76.53 4.4-1.46 7.56-5.62 7.56-10.53C23.1 5.34 18.27.5 12 .5z"/></svg>
-              <span class="gh-t">GitHub</span>
-            </a>
-            <button id="enableAll" title="启用所有平台的账号">全部启用</button>
-            <button id="disableAll" title="停用所有平台的账号（下次签到跳过）">全部停用</button>
-            <button id="backupOpen" title="账号备份导出 / 导入">备份</button>
-            <button id="sessionsOpen" title="查看并踢掉已登录的设备">登录设备</button>
+
+        <nav class="sidebar-nav" aria-label="平台与工具">
+          <div class="nav-group">
+            <p class="nav-label">平台</p>
+            <button class="tab nav-item on" data-tab="trae" title="Trae" aria-controls="panel-trae">
+              <span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span>
+              <span class="nav-text">Trae</span><b class="nav-count" id="cntTrae" aria-label="已签数量">0</b>
+            </button>
+            <button class="tab nav-item" data-tab="wb" title="WorkBuddy" aria-controls="panel-wb">
+              <span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+              <span class="nav-text">WorkBuddy</span><b class="nav-count" id="cntWb" aria-label="已签数量">0</b>
+            </button>
+            <button class="tab nav-item" data-tab="qoder" title="Qoder" aria-controls="panel-qoder">
+              <span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>
+              <span class="nav-text">Qoder</span><b class="nav-count" id="cntQoder" aria-label="已签数量">0</b>
+            </button>
+            <button class="tab nav-item" data-tab="doubao" title="豆包" aria-controls="panel-doubao">
+              <span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>
+              <span class="nav-text">豆包</span><b class="nav-count" id="cntDoubao" aria-label="已签数量">0</b>
+            </button>
+            <button class="tab nav-item" data-tab="stats" title="积分统计" aria-controls="panel-stats">
+              <svg viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>
+              <span class="nav-text">积分统计</span><b class="nav-count" id="cntStats" aria-label="今日签到的账号">—</b>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <p class="nav-label">管理</p>
+            <button class="nav-item" id="notifyOpen" title="签到通知">
+              <svg viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+              <span class="nav-text">签到通知</span>
+            </button>
+            <button class="nav-item" id="backupOpen" title="备份与恢复">
+              <svg viewBox="0 0 24 24"><path d="M21 8v13H3V8"/><rect x="1" y="3" width="22" height="5" rx="1"/><path d="M10 12h4"/></svg>
+              <span class="nav-text">备份与恢复</span>
+            </button>
+            <button class="nav-item" id="sessionsOpen" title="登录设备">
+              <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 22h8M12 18v4"/></svg>
+              <span class="nav-text">登录设备</span>
+            </button>
+            <button class="nav-item" id="enableAll" title="启用所有平台账号">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>
+              <span class="nav-text">全部启用</span>
+            </button>
+            <button class="nav-item" id="disableAll" title="停用所有平台账号">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/></svg>
+              <span class="nav-text">全部停用</span>
+            </button>
+          </div>
+        </nav>
+
+        <div class="sidebar-foot">
+          <a class="nav-item" href="https://github.com/ggzhzc/workbuddy-trae-checkin" target="_blank" rel="noopener noreferrer" title="GitHub 仓库 · ggzhzc/workbuddy-trae-checkin">
+            <svg viewBox="0 0 24 24"><path d="M12 .5C5.73.5.9 5.34.9 11.6c0 4.91 3.17 9.07 7.57 10.53.55.1.75-.24.75-.53 0-.26-.01-1.13-.02-2.05-3.08.67-3.73-1.31-3.73-1.31-.5-1.28-1.23-1.62-1.23-1.62-1-.69.08-.67.08-.67 1.11.08 1.7 1.14 1.7 1.14.98 1.69 2.58 1.2 3.21.92.1-.72.39-1.21.7-1.48-2.46-.28-5.05-1.23-5.05-5.48 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.5 10.5 0 0 1 5.56 0c2.11-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.6 5.19-5.07 5.47.4.34.75 1.01.75 2.04 0 1.48-.01 2.68-.01 3.04 0 .29.19.64.76.53 4.4-1.46 7.56-5.62 7.56-10.53C23.1 5.34 18.27.5 12 .5z"/></svg>
+            <span class="nav-text">GitHub 仓库</span>
+          </a>
+          <div class="sidebar-user">
+            <span class="avatar" aria-hidden="true">管</span>
+            <div class="su-meta"><b>管理员</b><small>会话已加密</small></div>
+            <button class="icon-btn" id="logout" title="退出登录" aria-label="退出登录">
+              <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            </button>
           </div>
         </div>
-        <button id="runAll" class="pri" title="一键签到所有平台所有账号"><svg class="ico-lg" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>全部签到</button>
-        <button id="themeToggle" title="切换深浅色" aria-label="切换深浅色">主题</button>
-        <button id="notifyOpen" title="配置签到结果通知"><svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>通知</button>
-        <button id="logout" title="退出登录"><svg class="ico" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>退出</button>
-      </div>
-    </header>
+      </aside>
 
-    <nav class="tabs" role="tablist" aria-label="平台与统计">
-      <button class="tab on" data-tab="trae"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span>Trae <b id="cntTrae" aria-label="已签数量">0</b></button>
-      <button class="tab" data-tab="wb"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>WorkBuddy <b id="cntWb" aria-label="已签数量">0</b></button>
-      <button class="tab" data-tab="qoder"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>Qoder <b id="cntQoder" aria-label="已签数量">0</b></button>
-      <button class="tab" data-tab="doubao"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>豆包 <b id="cntDoubao" aria-label="已签数量">0</b></button>
-      <button class="tab" data-tab="stats"><svg class="ico-mr" viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>统计 <b id="cntStats" aria-label="今日积分">—</b></button>
-    </nav>
+      <div class="app-body">
+        <header class="app-header">
+          <button class="icon-btn sidebar-toggle" id="sidebarToggle" title="打开导航" aria-label="打开导航" aria-expanded="false" aria-controls="sidebar">
+            <svg viewBox="0 0 24 24"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+          </button>
+          <div class="mobile-brand">
+            <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
+            <b>签到控制台</b>
+          </div>
+          <div class="header-crumbs" aria-label="当前位置">
+            <span>控制台</span>
+            <svg viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+            <strong id="crumbCurrent">Trae</strong>
+          </div>
+          <div class="header-actions">
+            <label class="header-search" for="globalSearch">
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+              <input id="globalSearch" type="search" placeholder="搜索当前平台账号" aria-label="搜索当前平台账号" autocomplete="off" spellcheck="false">
+            </label>
+            <span class="chip"><i class="dot"></i>今日已签 <b id="statAll">—</b></span>
+            <button id="runAll" class="pri" title="一键签到所有平台所有账号">
+              <svg class="ico-lg" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg><span class="btn-label">全部签到</span>
+            </button>
+            <button id="themeToggle" class="icon-btn" title="切换深浅色" aria-label="切换深浅色">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+            </button>
+            <button id="mobileMore" class="icon-btn mobile-only" title="更多操作" aria-label="更多操作" aria-haspopup="dialog" aria-controls="mobileMenu">
+              <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="content">
 
     <section class="panel" id="panel-trae">
       <div class="grid">
@@ -12318,9 +12634,63 @@ const PAGE_HTML = `<!DOCTYPE html>
         <div class="hint">只统计本工具实际领到的积分：当天已签但没有新增到账记 0，余额取平台返回值，不是官网实时余额。不同平台的单位不同（Trae 积分 / WorkBuddy 积分 / Qoder credits / 豆包额度），合计只用于趋势参考。数据存在你自己的 KV 里，不上传任何地方。</div>
       </div>
     </section>
+        </div>
+      </div>
+    </div>
+
+    <nav class="bottom-nav" aria-label="平台快捷导航">
+      <button class="bottom-item on" data-tab="trae" title="Trae" aria-controls="panel-trae">
+        <span class="bi-ico"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span></span>
+        <span>Trae</span>
+      </button>
+      <button class="bottom-item" data-tab="wb" title="WorkBuddy" aria-controls="panel-wb">
+        <span class="bi-ico"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span></span>
+        <span>WorkBuddy</span>
+      </button>
+      <button class="bottom-item" data-tab="qoder" title="Qoder" aria-controls="panel-qoder">
+        <span class="bi-ico"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span></span>
+        <span>Qoder</span>
+      </button>
+      <button class="bottom-item" data-tab="doubao" title="豆包" aria-controls="panel-doubao">
+        <span class="bi-ico"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span></span>
+        <span>豆包</span>
+      </button>
+      <button class="bottom-item" data-tab="stats" title="积分统计" aria-controls="panel-stats">
+        <span class="bi-ico"><svg viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg></span>
+        <span>统计</span>
+      </button>
+    </nav>
   </main>
 
-</div>
+  <div class="nv-mask sheet-mask" id="mobileMenu" hidden aria-label="更多操作">
+    <div class="sheet">
+      <div class="sheet-grip" aria-hidden="true"></div>
+      <p class="sheet-title">更多操作</p>
+      <button type="button" class="sheet-item" data-open="notify">
+        <svg viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>签到通知
+      </button>
+      <button type="button" class="sheet-item" data-open="backup">
+        <svg viewBox="0 0 24 24"><path d="M21 8v13H3V8"/><rect x="1" y="3" width="22" height="5" rx="1"/><path d="M10 12h4"/></svg>备份与恢复
+      </button>
+      <button type="button" class="sheet-item" data-open="sessions">
+        <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 22h8M12 18v4"/></svg>登录设备
+      </button>
+      <div class="sheet-sep"></div>
+      <button type="button" class="sheet-item" data-open="enableAll">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>全部启用
+      </button>
+      <button type="button" class="sheet-item" data-open="disableAll">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/></svg>全部停用
+      </button>
+      <a class="sheet-item" href="https://github.com/ggzhzc/workbuddy-trae-checkin" target="_blank" rel="noopener noreferrer">
+        <svg viewBox="0 0 24 24"><path d="M12 .5C5.73.5.9 5.34.9 11.6c0 4.91 3.17 9.07 7.57 10.53.55.1.75-.24.75-.53 0-.26-.01-1.13-.02-2.05-3.08.67-3.73-1.31-3.73-1.31-.5-1.28-1.23-1.62-1.23-1.62-1-.69.08-.67.08-.67 1.11.08 1.7 1.14 1.7 1.14.98 1.69 2.58 1.2 3.21.92.1-.72.39-1.21.7-1.48-2.46-.28-5.05-1.23-5.05-5.48 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.5 10.5 0 0 1 5.56 0c2.11-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.6 5.19-5.07 5.47.4.34.75 1.01.75 2.04 0 1.48-.01 2.68-.01 3.04 0 .29.19.64.76.53 4.4-1.46 7.56-5.62 7.56-10.53C23.1 5.34 18.27.5 12 .5z"/></svg>GitHub 仓库
+      </a>
+      <div class="sheet-sep"></div>
+      <button type="button" class="sheet-item danger" data-open="logout">
+        <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>退出登录
+      </button>
+    </div>
+  </div>
 
 
   <!-- 通知设置 -->
