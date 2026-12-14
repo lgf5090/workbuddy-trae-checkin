@@ -8787,8 +8787,8 @@ const PAGE_CSS = `
   .list td.ops button{padding:0 8px}
   .list td.ops button + button{margin-left:2px}
   .op-t{display:inline}
-  @media (max-width:1600px) and (min-width:1101px){
-    /* 桌面窄屏：次要行操作收成纯图标，避免表格被撑出横向滚动 */
+  @media (min-width:1101px){
+    /* 桌面端：次要行操作收成纯图标，避免表格被撑出横向滚动 */
     .list td.ops button[data-bal] .op-t,
     .list td.ops button[data-info] .op-t,
     .list td.ops button[data-machine] .op-t,
@@ -8882,15 +8882,12 @@ const PAGE_CSS = `
        stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px}
   .ico-lg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;
           stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px}
-  .ico-mr{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;
-          vertical-align:-2px;margin-right:3px}
   .fill-right{flex:1;text-align:right;word-break:break-all}
   .mt8{margin-top:8px}
   .mt10{margin-top:10px}
   .err-mb{margin-bottom:10px}
   .card-w420{width:min(420px,100%)}
   .card-w460{width:min(460px,100%)}
-  .z70{z-index:70}
   .pre-wrap{white-space:pre-wrap}
   .db-lab-flex{display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-size:12.5px}
   .db-sel-full{width:100%}
@@ -8913,9 +8910,9 @@ const PAGE_CSS = `
     .list th,.list td{padding-left:8px;padding-right:8px}
     .list td.ops button{padding:0 7px;font-size:11.5px}
   }
-  @media (max-width:1500px){
+  @media (max-width:1759px){
     .panel-grid{grid-template-columns:minmax(0,1fr)}
-    .side-col{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+    .side-col{grid-template-columns:minmax(0,400px)}
   }
   @media (max-width:1180px){
     .header-actions .chip{display:none}
@@ -9024,6 +9021,8 @@ const PAGE_CSS = `
   }
   @media (max-width:640px){
     .rank .bar-cell{display:none}
+    .rank th:nth-child(2),.rank td:nth-child(2){display:none}
+    .rank-card,.fail-panel{overflow-x:auto}
     .rank td:first-child{white-space:nowrap;max-width:112px;overflow:hidden;text-overflow:ellipsis}
     .rank th,.rank td{padding:7px 6px}
     .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -9035,6 +9034,9 @@ const PAGE_CSS = `
     padding:9px 16px;border-radius:9px;background:var(--txt);color:var(--bg);font-size:13px;font-weight:500;
     box-shadow:var(--sh-2);opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;max-width:80vw}
   #toast.show{opacity:1;transform:translate(-50%,0)}
+  @media (max-width:900px){
+    #toast{bottom:calc(70px + env(safe-area-inset-bottom))}
+  }
 
   /* ==========================================================================
      弹窗（第四批继续重构为移动端底部弹层）
@@ -12624,7 +12626,7 @@ const PAGE_HTML = `<!DOCTYPE html>
               <input id="globalSearch" type="search" placeholder="搜索当前平台账号" aria-label="搜索当前平台账号" autocomplete="off" spellcheck="false">
             </label>
             <span class="chip"><i class="dot"></i>今日已签 <b id="statAll">—</b></span>
-            <button id="runAll" class="pri" title="一键签到所有平台所有账号">
+            <button id="runAll" class="pri" title="一键签到所有平台所有账号" aria-label="全部签到">
               <svg class="ico-lg" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg><span class="btn-label">全部签到</span>
             </button>
             <button id="themeToggle" class="icon-btn" title="切换深浅色" aria-label="切换深浅色">
@@ -12681,7 +12683,7 @@ const PAGE_HTML = `<!DOCTYPE html>
             <button class="pri block" id="traeQr">添加账号</button>
             <div class="hint" id="traeQrStatus">点按钮打开官方登录页，用抖音扫码。登录完成后浏览器会停在一个打不开的本地页面，把地址栏里的整段链接复制过来即可。</div>
             <div id="traeQrFallback" class="mt10">
-              <input id="traeQrUrl" aria-label="Trae 回调地址" placeholder="粘贴登录后地址栏的整段链接（127.0.0.1:17388/…）">
+              <input id="traeQrUrl" aria-label="Trae 回调地址" placeholder="粘贴地址栏的整段回调链接">
               <button class="block mt8" id="traeQrClaim">绑定账号</button>
               <div class="err" id="traeQrErr"></div>
             </div>
@@ -13014,7 +13016,7 @@ const PAGE_HTML = `<!DOCTYPE html>
 
   <!-- 账户信息 -->
   <div class="nv-mask" id="infoModal" hidden>
-    <div class="nv-card" class="card-w420">
+    <div class="nv-card card-w420">
       <div class="nv-head">
         <h3 id="infoTitle">账户信息</h3>
         <button type="button" class="nv-x" aria-label="关闭" id="infoClose">×</button>
@@ -13025,14 +13027,14 @@ const PAGE_HTML = `<!DOCTYPE html>
   </div>
 
   <!-- 通用确认 / 长文本输入（替代原生 confirm/prompt） -->
-  <div class="nv-mask" id="uiModal" hidden class="z70">
-    <div class="nv-card" class="card-w460">
+  <div class="nv-mask" id="uiModal" hidden>
+    <div class="nv-card card-w460">
       <div class="nv-head">
         <h3 id="uiModalTitle">提示</h3>
         <button type="button" class="nv-x" aria-label="关闭" id="uiModalClose">×</button>
       </div>
       <div class="nv-body">
-        <p class="nv-tip" id="uiModalText" class="pre-wrap"></p>
+        <p class="nv-tip pre-wrap" id="uiModalText"></p>
         <textarea id="uiModalInput" aria-label="输入内容" spellcheck="false" class="ui-textarea"></textarea>
       </div>
       <div class="nv-foot">
