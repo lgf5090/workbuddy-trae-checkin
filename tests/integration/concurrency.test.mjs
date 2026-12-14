@@ -58,15 +58,21 @@ test('删除账号与运行中的签到并发时不会复活账号', async (t) =
   });
   await claimSeen;
 
-  const removed = await h.fetch('/doubao/api/remove', {
+  const remove = () => h.fetch('/doubao/api/remove', {
     method: 'POST',
     headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
     body: JSON.stringify({ id: 'doubao-race' }),
   });
-  assert.equal(removed.status, 200);
+  // 签到持有账号锁：删除不能绕过锁硬删，否则会被在途写回复活
+  const removed = await remove();
+  assert.equal(removed.status, 409);
 
   const res = await run;
   assert.equal(res.status, 200);
+
+  // 签到结束后再删除：tombstone + 删除都在锁内完成，账号不会被复活
+  const removed2 = await remove();
+  assert.equal(removed2.status, 200);
 
   const list = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.count, 0);

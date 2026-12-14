@@ -273,12 +273,31 @@ async function withKvLock(kv, name, fn, ttlMs = 45000) {
       const cur = JSON.parse(raw);
       if (Number(cur.exp || 0) > now) return { ok: false, busy: true };
     }
-  } catch { /* 读不到就当没锁 */ }
+  } catch {
+    // 读不到不能假设没锁：宁可本次返回 busy，也不要和并发写者同时进临界区。
+    return { ok: false, busy: true };
+  }
   try {
     await kv.put(key, JSON.stringify({ token, exp: now + ttlMs }), {
       expirationTtl: Math.max(60, Math.ceil(ttlMs / 1000) + 30),
     });
-  } catch { /* 锁写失败就继续，别阻塞签到 */ }
+  } catch {
+    // 写失败同样按 busy 处理：之前「写失败就继续」会让两个调用方都以为拿到了锁。
+    return { ok: false, busy: true };
+  }
+  // 回读确认：两个并发调用都写入后，只有最后写入者能读回自己的 token。
+  // KV 最终一致，给两次机会；仍读不到自己的 token 就按 busy 让调用方重试。
+  let mine = false;
+  for (let i = 0; i < 2 && !mine; i++) {
+    try {
+      const raw = await kv.get(key);
+      mine = !!raw && JSON.parse(raw).token === token;
+    } catch {
+      return { ok: false, busy: true };
+    }
+    if (!mine) await new Promise((r) => setTimeout(r, 50));
+  }
+  if (!mine) return { ok: false, busy: true };
   try {
     return { ok: true, value: await fn() };
   } finally {
@@ -7396,6 +7415,10 @@ async function sendQQ(env, cfg, text, { alert = false } = {}) {
     try { sent = Number(await env?.KV?.get(capKey)) || 0; } catch { /* 读不到就按 0 算 */ }
     if (sent >= cap) throw new Error(`QQ 今日已发送 ${sent} 条，达到上限 ${cap}，已跳过`);
     const token = await qqAccessToken(env, cfg);
+    // 换 token 期间可能已有别的发送方推进了计数：发送前再读一次，避免突破每日上限。
+    let latest = sent;
+    try { latest = Math.max(latest, Number(await env?.KV?.get(capKey)) || 0); } catch { /* 读不到就按本地值 */ }
+    if (latest >= cap) throw new Error(`QQ 今日已发送 ${latest} 条，达到上限 ${cap}，已跳过`);
     const base = cfg.sandbox ? 'https://sandbox.api.sgroup.qq.com' : 'https://api.sgroup.qq.com';
     const r = await notifyFetch(base + '/v2/users/' + encodeURIComponent(cfg.openid) + '/messages', {
       headers: { 'content-type': 'application/json', authorization: 'QQBot ' + token },
@@ -7404,7 +7427,7 @@ async function sendQQ(env, cfg, text, { alert = false } = {}) {
     if (r.status >= 400) {
       throw new Error('QQ 发送失败 HTTP ' + r.status + '：' + (r.json.message || r.text.slice(0, 140)));
     }
-    try { await env.KV.put(capKey, String(sent + 1), { expirationTtl: 172800 }); } catch { /* 计数失败不影响发送 */ }
+    try { await env.KV.put(capKey, String(latest + 1), { expirationTtl: 172800 }); } catch { /* 计数失败不影响发送 */ }
   };
   // 计数 + 发送 + 自增放在同一把锁里，避免并发时突破每日上限
   const locked = await withKvLock(env?.KV, (alert ? 'qq-alert-cap:' : 'qq-cap:') + bjDay(), send, 30000);
