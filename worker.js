@@ -8434,14 +8434,42 @@ const PAGE_CSS = `
   h1{font-size:19px;line-height:1.3;margin:1px 0 0;font-weight:650;letter-spacing:-.015em}
 
   /* 登录 */
-  #loginView{min-height:min(76dvh,720px);display:grid;place-content:center;gap:22px}
-  #loginView .brand .mark{width:42px;height:42px;border-radius:12px}
-  #loginView .brand .mark svg{width:22px;height:22px}
-  .login-card{width:min(400px,92vw);padding:24px;background:var(--surface);border:1px solid var(--line);
-              border-radius:var(--r);box-shadow:var(--sh-1)}
+  #loginView{min-height:calc(100dvh - 44px);display:flex;align-items:center;justify-content:center;
+    padding:28px clamp(16px,3vw,34px)}
+  .auth-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,400px);gap:64px;align-items:center;
+    width:100%;max-width:1120px}
+  .auth-intro{min-width:0}
+  .auth-intro .brand .mark{width:42px;height:42px;border-radius:12px}
+  .auth-intro .brand .mark svg{width:22px;height:22px}
+  .auth-title{margin:30px 0 0;font-size:clamp(30px,4vw,44px);line-height:1.16;letter-spacing:-.035em;font-weight:650}
+  .auth-lead{margin:16px 0 0;color:var(--dim);font-size:14px;line-height:1.7;max-width:46ch}
+  .auth-points{list-style:none;margin:26px 0 0;padding:0;display:grid;gap:10px}
+  .auth-points li{display:flex;align-items:flex-start;gap:9px;font-size:12.5px;color:var(--dim);line-height:1.6}
+  .auth-points svg{width:15px;height:15px;flex:0 0 auto;margin-top:2px;fill:none;stroke:var(--ok);
+    stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+  .auth-platforms{display:flex;flex-wrap:wrap;gap:8px;margin-top:28px}
+  .plat-chip{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 10px;border:1px solid var(--line);
+    border-radius:999px;background:var(--surface);font-size:12px;font-weight:500;color:var(--dim)}
+  .plat-chip .plat-icon{margin:0;width:18px;height:18px;border-radius:5px}
+  .plat-chip .plat-icon svg{width:12px;height:12px}
+  .login-card{width:100%;max-width:400px;justify-self:end;padding:28px;background:var(--surface);
+    border:1px solid var(--line);border-radius:14px;box-shadow:var(--sh-2)}
+  .auth-card-title{margin:0;font-size:18px;font-weight:650;letter-spacing:-.02em}
+  .auth-sub{margin:6px 0 22px;font-size:12.5px;color:var(--dim)}
+  .auth-foot{margin-top:18px;padding-top:14px;border-top:1px solid var(--line);font-size:11px;color:var(--dim)}
+  .login-card .hint{font-size:11.5px;line-height:1.7;margin-top:12px}
   .lbl{display:block;font-size:13px;font-weight:550;color:var(--txt);margin-bottom:8px}
   .field{display:flex;gap:8px}
   .field input{flex:1;min-width:0}
+  @media (max-width:900px){
+    #loginView{min-height:auto;padding:12px 16px}
+    .auth-grid{grid-template-columns:minmax(0,1fr);gap:28px;max-width:440px;margin:0 auto}
+    .auth-title{font-size:26px;margin-top:20px}
+    .auth-lead{font-size:13px;margin-top:12px}
+    .auth-points{display:none}
+    .auth-platforms{margin-top:16px}
+    .login-card{max-width:none;justify-self:stretch;padding:22px}
+  }
 
   /* ==========================================================================
      表单与按钮
@@ -8916,7 +8944,6 @@ const PAGE_CSS = `
     .list .pager{border-top:0;padding-top:0}
   }
   @media (max-width:640px){
-    #loginView{min-height:auto;padding:40px 0}
     .page-head-text h2{font-size:18px}
     .page-actions{width:100%}
     .page-actions button{flex:1 1 auto}
@@ -8984,7 +9011,7 @@ const PAGE_CSS = `
     .kpi .v{font-size:20px}
   }
 
-  #toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,10px);z-index:120;
+  #toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,10px);z-index:140;
     padding:9px 16px;border-radius:9px;background:var(--txt);color:var(--bg);font-size:13px;font-weight:500;
     box-shadow:var(--sh-2);opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;max-width:80vw}
   #toast.show{opacity:1;transform:translate(-50%,0)}
@@ -8992,11 +9019,14 @@ const PAGE_CSS = `
   /* ==========================================================================
      弹窗（第四批继续重构为移动端底部弹层）
      ========================================================================== */
-  .nv-mask{position:fixed;inset:0;z-index:80;background:rgba(9,9,11,.5);
+  .nv-mask{position:fixed;inset:0;z-index:110;background:rgba(9,9,11,.5);
     display:flex;align-items:center;justify-content:center;padding:24px;
-    -webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
+    -webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);animation:fade-in .15s ease}
+  @keyframes fade-in{from{opacity:0}to{opacity:1}}
+  @keyframes dialog-in{from{opacity:0;transform:translateY(8px) scale(.985)}to{opacity:1;transform:none}}
   .nv-card{width:min(600px,100%);max-height:min(90vh,860px);display:flex;flex-direction:column;
-    background:var(--popover);border:1px solid var(--line);border-radius:12px;box-shadow:var(--sh-2);overflow:hidden}
+    background:var(--popover);border:1px solid var(--line);border-radius:12px;box-shadow:var(--sh-2);
+    overflow:hidden;animation:dialog-in .18s ease}
   .nv-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 20px;
     border-bottom:1px solid var(--line)}
   .nv-head h3{margin:0;font-size:15px;font-weight:600;color:var(--txt);letter-spacing:-.01em}
@@ -9006,8 +9036,9 @@ const PAGE_CSS = `
   .nv-body{padding:4px 20px 16px;overflow:auto}
   .nv-sec{padding:14px 0;border-bottom:1px solid var(--line)}
   .nv-sec:last-child{border-bottom:0}
-  .nv-h{display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;margin-bottom:10px;cursor:pointer;
-    color:var(--txt)}
+  .nv-h{display:flex;align-items:center;gap:9px;font-size:13px;font-weight:600;margin:0 0 10px;cursor:pointer;
+    color:var(--txt);padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2)}
+  .nv-h:hover{background:var(--muted)}
   .nv-h input{width:15px;height:15px;accent-color:var(--pri);cursor:pointer}
   .nv-row{display:flex;align-items:center;gap:9px;margin-bottom:8px}
   .nv-row>span{min-width:86px;flex:none;font-size:12.5px;color:var(--dim);white-space:nowrap}
@@ -9033,6 +9064,28 @@ const PAGE_CSS = `
   .nv-foot button.pri{background:var(--pri);color:var(--pri-ink);border-color:var(--pri)}
   .nv-foot button.pri:hover{opacity:.9}
   .nv-msg{flex:1;font-size:12px;color:var(--dim);min-height:16px}
+  @media (max-width:640px){
+    .nv-mask{align-items:flex-end;padding:0}
+    .nv-card{width:100%;max-height:92dvh;border-radius:16px 16px 0 0;border-bottom:0;
+      animation:sheet-up .22s ease}
+    .nv-card::before{content:"";display:block;flex:0 0 auto;width:36px;height:4px;border-radius:999px;
+      background:var(--line-2);margin:8px auto 0}
+    .nv-head{padding:8px 16px 12px}
+    .nv-head h3{font-size:14px}
+    .nv-body{padding:0 16px 12px}
+    .nv-sec{padding:12px 0}
+    .nv-row{flex-direction:column;align-items:stretch;gap:6px;margin-bottom:10px}
+    .nv-row>span{min-width:0;font-size:12px}
+    .nv-row.lbl-pointer{flex-direction:row;align-items:center;justify-content:space-between}
+    .nv-row.lbl-pointer input{width:15px;flex:0 0 auto}
+    .nv-row button{width:100%}
+    .nv-row input[type=file]{width:100%}
+    .nv-foot{padding:10px 16px calc(12px + env(safe-area-inset-bottom));flex-wrap:wrap}
+    .nv-foot .nv-msg{flex:1 1 100%;min-height:0}
+    .nv-foot button{flex:1}
+    .nv-h{font-size:12.5px}
+    .nv-cmd code{font-size:11px}
+  }
 
   /* 平台图标 */
   .plat-icon{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;
@@ -9050,7 +9103,7 @@ const PAGE_CSS = `
   .tab .plat-icon svg{width:11px;height:11px}
 
   /* 右键菜单 */
-  .ctx-menu{position:fixed;z-index:130;min-width:184px;padding:5px;background:var(--popover);
+  .ctx-menu{position:fixed;z-index:150;min-width:184px;padding:5px;background:var(--popover);
     border:1px solid var(--line);border-radius:10px;box-shadow:var(--sh-2);
     font-size:13px;opacity:0;transform:scale(.97);pointer-events:none;
     transition:opacity .12s,transform .12s}
@@ -12391,23 +12444,43 @@ const PAGE_HTML = `<!DOCTYPE html>
 <body>
 
   <div class="login-wrap" id="loginView">
-    <div class="brand">
-      <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
-      <div>
-        <div class="eyebrow">Daily Check-in</div>
-        <h1>签到控制台</h1>
-      </div>
-    </div>
+    <div class="auth-grid">
+      <section class="auth-intro">
+        <div class="brand">
+          <span class="mark"><svg viewBox="0 0 24 24"><path d="M6.2 12.6l3.7 3.7L17.9 8.1"/></svg></span>
+          <div>
+            <div class="eyebrow">Daily Check-in</div>
+            <h1>签到控制台</h1>
+          </div>
+        </div>
+        <h2 class="auth-title">四个平台，<br>一次签到。</h2>
+        <p class="auth-lead">Trae、WorkBuddy、Qoder、豆包统一管理。自动续期、并发签到、积分统计与结果通知，都在一个面板里完成。</p>
+        <ul class="auth-points">
+          <li><svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>多账号统一管理，单账号失败不影响整批</li>
+          <li><svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>令牌自动续期，签到结果可推送 Telegram / QQ / Bark / 邮件</li>
+          <li><svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>凭据加密存储，数据只留在你自己的 Cloudflare KV</li>
+        </ul>
+        <div class="auth-platforms" aria-label="支持的平台">
+          <span class="plat-chip"><i class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></i>Trae</span>
+          <span class="plat-chip"><i class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></i>WorkBuddy</span>
+          <span class="plat-chip"><i class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></i>Qoder</span>
+          <span class="plat-chip"><i class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></i>豆包</span>
+        </div>
+      </section>
 
-    <form class="login-card" id="loginForm">
-      <label class="lbl" for="pwd">登录密码</label>
-      <div class="field">
-        <input id="pwd" type="password" placeholder="输入登录密码" autocomplete="current-password">
-        <button id="loginbtn" class="pri" type="submit">登录</button>
-      </div>
-      <div class="hint">密码即后台的 <code>ADMIN_TOKEN</code>。登录状态存在本机浏览器，公共电脑用完请点「退出登录」。</div>
-      <div class="err" id="loginErr"></div>
-    </form>
+      <form class="login-card" id="loginForm">
+        <h2 class="auth-card-title">登录控制台</h2>
+        <p class="auth-sub">输入后台的 <code>ADMIN_TOKEN</code> 继续</p>
+        <label class="lbl" for="pwd">登录密码</label>
+        <div class="field">
+          <input id="pwd" type="password" placeholder="输入登录密码" autocomplete="current-password">
+          <button id="loginbtn" class="pri" type="submit">登录</button>
+        </div>
+        <div class="hint">登录状态只保存在 HttpOnly Cookie 中，前端不保存任何令牌。公共电脑用完请点「退出登录」。</div>
+        <div class="err" id="loginErr"></div>
+        <div class="auth-foot">会话有效期 12 小时 · 连续输错会触发登录限流</div>
+      </form>
+    </div>
   </div>
 
   <a class="skip" href="#mainView">跳到主内容</a>
