@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 import { makeEnv } from './helpers.mjs';
 
 /** 用真实共享管道 + 内存 KV，验证去重索引的维护与清理 */

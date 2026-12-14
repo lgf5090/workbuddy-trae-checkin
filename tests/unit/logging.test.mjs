@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 /** 临时替换某个 console 方法，收集输出 */
 async function capture(method, fn) {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 test('未绑定 METRICS 时指标写入自动 no-op', () => {
   assert.doesNotThrow(() => __test.recordMetric({}, 'signin', ['trae', 'checked'], [1, 2]));

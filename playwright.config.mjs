@@ -1,7 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
 /**
- * 前端 E2E：静态服务器直接输出 worker.js 里的页面资源，
+ * 前端 E2E：静态服务器直接输出 src/ui/page.js 里的页面资源，
  * 所有 /api/* 请求由用例内 mock，不依赖 wrangler、KV 或外部网络。
  */
 export default defineConfig({

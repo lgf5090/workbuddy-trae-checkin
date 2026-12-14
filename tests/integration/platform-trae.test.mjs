@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHarness, cookieHeader, futureJwt, jsonResponse, MASTER_KEY, INFO } from './helpers.mjs';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 function traeMock({ checked = false, claimStatus = 200 } = {}) {
   let claimed = false;

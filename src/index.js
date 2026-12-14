@@ -1,0 +1,72 @@
+/**
+ * Worker 入口
+ */
+import { rateLimitIp, revokeSessions, safeEqual, signSession, verifySession } from './core/auth.js';
+import { clipNotifyText, isEmailAddress, isPublicHttpsUrl, nvOpen, nvOpenDetailed, nvSeal, summarizeResult, tally } from './core/notify.js';
+import { makePlatformKit } from './core/platform-kit.js';
+import { normalizeSelfOrigin, readSelfOriginValue } from './core/self-origin.js';
+import { mergeFailStreak, mergeStatState } from './core/state.js';
+import { _openRecord, _openRecordWithKeys, _sealRecord, hashHex, masterKeyCandidates, oldMasterKeys } from './lib/crypto.js';
+import { readRawBounded } from './lib/http.js';
+import { logEvent, recordMetric, redactNotifyError, sanitizeInspect } from './lib/log.js';
+import { jwtExp, runBatchSize, runBatchTimeoutMs, runBudgetMs, runPool, withKvLock } from './lib/runtime.js';
+import { Qoder } from './platforms/qoder.js';
+import { Trae } from './platforms/trae.js';
+import { backupPassphraseOk, decryptBackup, encryptBackup, exportAllAccounts, importAllAccounts } from './shell/backup.js';
+import { cronPlatforms } from './shell/cron.js';
+import { buildStats } from './shell/stats.js';
+import { pageAssets } from './ui/page.js';
+
+import handler from './shell/routes.js';
+
+export default handler;
+
+/* 仅给 node:test 用的内部函数出口；Cloudflare 运行时不会用到，不含任何密钥 */
+export const __test = {
+  jwtExp,
+  safeEqual,
+  isPublicHttpsUrl,
+  isEmailAddress,
+  clipNotifyText,
+  tally,
+  summarizeResult,
+  buildStats,
+  _sealRecord,
+  _openRecord,
+  signSession,
+  verifySession,
+  revokeSessions,
+  hashHex,
+  sanitizeInspect,
+  logEvent,
+  recordMetric,
+  runBudgetMs,
+  runBatchSize,
+  runBatchTimeoutMs,
+  mergeFailStreak,
+  mergeStatState,
+  redactNotifyError,
+  rateLimitIp,
+  readRawBounded,
+  normalizeSelfOrigin,
+  readSelfOriginValue,
+  nvSeal,
+  nvOpen,
+  nvOpenDetailed,
+  masterKeyCandidates,
+  oldMasterKeys,
+  _openRecordWithKeys,
+  encryptBackup,
+  decryptBackup,
+  exportAllAccounts,
+  importAllAccounts,
+  backupPassphraseOk,
+  pageAssets,
+  runPool,
+  withKvLock,
+  cronPlatforms,
+  makePlatformKit,
+  // 性能缓存测试钩子（只暴露无密钥的内部函数）
+  traeImportPrivateKey: Trae.__test.importPrivateKey,
+  qoderMachineIdentityFor: Qoder.__test.machineIdentityFor,
+};

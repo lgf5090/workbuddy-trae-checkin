@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 import { MASTER, makeKV } from './helpers.mjs';
 
 test('会话令牌：签名/验签/篡改/过期', async () => {

@@ -1,6 +1,6 @@
 export default [
   {
-    files: ['worker.js', 'tests/**/*.mjs'],
+    files: ['src/**/*.js', 'tests/**/*.mjs'],
     languageOptions: {
       ecmaVersion: 2023,
       sourceType: 'module',

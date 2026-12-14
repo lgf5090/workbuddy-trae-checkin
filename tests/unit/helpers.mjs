@@ -1,4 +1,4 @@
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 export const MASTER = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1)).toString('base64');
 export const b64urlJson = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
@@ -58,7 +58,7 @@ export function makeEnv() {
 export const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
 
 export async function call(env, path, { method = 'GET', body, token = 'internal-pass' } = {}) {
-  const { default: worker } = await import('../../worker.js');
+  const { default: worker } = await import('../../src/index.js');
   const headers = { 'Content-Type': 'application/json' };
   if (token === 'internal-pass') {
     // 共享管道测试用真实会话，而不是 INTERNAL_SECRET；后者现在只允许 run-one。

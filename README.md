@@ -2,7 +2,7 @@
 
 把四个平台的每日签到搬到云端：**不用开电脑、不用装客户端、不用守时间**。各登录一次把账号托管进去，之后 Worker 自己续期令牌、按时签到。
 
-全部代码在 `worker.js` 一个文件里，没有构建、没有依赖，粘进 Cloudflare 网页控制台就能跑。
+源码按工程结构拆在 `src/` 下（入口 `src/index.js`），用 Wrangler 打包部署；没有额外的运行时依赖。
 
 |        | Trae          | WorkBuddy        | Qoder                 | 豆包 / 豆包工作              |
 | ------ | ------------- | ---------------- | --------------------- | ---------------------- |
@@ -47,11 +47,12 @@
 
 ## 一、部署
 
-全程在 Cloudflare 网页控制台完成，不用装工具、不用命令行。
+仓库已带好 `wrangler.jsonc`，用 Wrangler 一条命令构建并部署（多文件源码不再适合在网页编辑器里手工粘贴）。
 
 1. [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **Create**，起个名字（如 `signin-all`）
-2. 点 **Edit code**，把 `worker.js` 全文粘进去 → **Deploy**
-3. 回 Worker 设置页，加这几个绑定：
+2. 本地 `npm install`，把 `wrangler.jsonc` 里的 KV `id` 换成自己的命名空间 ID（没有就先 `npx wrangler kv namespace create KV`）
+3. `npm run deploy`（等价于 `wrangler deploy`，入口是 `src/index.js`）
+4. 回 Worker 设置页，加这几个绑定：
 
 | 类型              | 名称            | 值                                            |
 | --------------- | ------------- | -------------------------------------------- |
@@ -507,7 +508,7 @@ npm run test:integration  # tests/integration：Miniflare 真 KV + workerd + moc
 npm test                  # 顺序执行 unit + integration
 npm run test:e2e:install  # 首次运行 E2E 前安装 Chromium
 npm run test:e2e          # Playwright 前端冒烟（登录/搜索/分页/启停/菜单/统计/侧边栏/底部导航）
-npm run lint              # eslint worker.js tests + 页面 JS 独立 ESLint
+npm run lint              # eslint src tests + 页面 JS 独立 ESLint
 npm run dev               # wrangler dev（需要先准备 .dev.vars）
 ```
 
@@ -517,11 +518,26 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 
 集成测试使用 `tests/integration/helpers.mjs` 启动真实 workerd：KV 是 Miniflare 本地命名空间，Worker 对自身 origin 的 fetch 会回环到同一实例，上游请求通过 `outboundService` mock。已覆盖登录/登出/限流、静态资源与 CSP、四平台 list/rename/remove、统计聚合、通知合并与渠道发送、Cron/scheduled、Trae/WB/Qoder/豆包单账号签到、删除并发竞态、SSRF/非法 region 等。测试按领域拆分，不在一个文件里。
 
-`worker.js` 末尾的 `__test` 导出只给测试用，不含任何密钥。
+`src/index.js` 末尾的 `__test` 导出只给测试用，不含任何密钥。
+
+源码目录（改功能时按层找文件）：
+
+```text
+src/
+  index.js              Worker 入口：fetch / scheduled / __test
+  config/upstream.js    上游客户端版本号（UPSTREAM_VERSIONS）
+  lib/                  编码、加密、HTTP、日志、并发池与 KV 锁
+  core/                 平台共用管道、鉴权会话、状态口径、通知、统计缓存、自学习 origin
+  platforms/            trae / workbuddy / qoder / doubao 四个平台的差异逻辑
+  shell/                绑定适配、批量执行、Cron、统计、备份、密钥迁移、路由分发
+  ui/page.js            控制台图标 / CSS / JS / HTML 与静态资源版本号
+```
+
+`tests/integration/helpers.mjs` 会把 `src/` 下的模块显式交给 Miniflare，新增源码文件不需要再改测试脚手架。
 
 四个平台的账号存储、列表摘要、改名删除、单账号自请求、批量执行、每日统计和模块路由都由同一个 `makePlatformKit` 提供，平台只描述自己的差异项（KV 绑定、HKDF info、签到函数、对外字段）。所以改一次并发/锁/鉴权逻辑，四个平台同时生效，不用再改四遍。
 
-控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到按 6 个账号一片（Trae 4 个）发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；单账号入口带 KV 锁，降低并发轮换令牌的概率。
+控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（都在 `src/ui/page.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到按 6 个账号一片（Trae 4 个）发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；单账号入口带 KV 锁，降低并发轮换令牌的概率。
 
 `/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 只认会话 Cookie；内部 HMAC 令牌只用于 `/<platform>/api/run-one` 与 `/<platform>/api/run-batch`。
 
@@ -555,7 +571,7 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 
 ## 九、上游版本号与兼容性核对
 
-上游接口会看「请求来自哪个客户端版本」。这些版本号都是抓包得到的写死值，**客户端一升级就可能失效**，所以集中放在 `worker.js` 顶部的 `UPSTREAM_VERSIONS`，改一处就够：
+上游接口会看「请求来自哪个客户端版本」。这些版本号都是抓包得到的写死值，**客户端一升级就可能失效**，所以集中放在 `src/config/upstream.js` 的 `UPSTREAM_VERSIONS`，改一处就够：
 
 | 平台 | 用在哪 | 默认值 | 覆盖方式 |
 | --- | --- | --- | --- |

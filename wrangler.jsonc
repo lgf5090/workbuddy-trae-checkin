@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "workbuddy-trae-checkin",
-  "main": "worker.js",
+  "main": "src/index.js",
   "compatibility_date": "2026-12-10",
   // 部署前把 id 换成你自己的 KV Namespace ID（wrangler kv namespace create KV）
   "kv_namespaces": [

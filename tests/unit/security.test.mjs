@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ReadableStream } from 'node:stream/web';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 import { MASTER } from './helpers.mjs';
 
 test('safeEqual 比较字符串', () => {

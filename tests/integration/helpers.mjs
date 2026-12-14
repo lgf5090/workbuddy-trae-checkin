@@ -1,7 +1,8 @@
 import { Miniflare, NoOpLog, convertV4MiniflareOptions } from 'miniflare';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const MASTER_KEY = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1)).toString('base64');
@@ -28,6 +29,14 @@ const DEFAULT_BINDINGS = {
   LOG_LEVEL: 'silent',
 };
 
+/** 递归列出 src/ 下所有 ES 模块文件（Miniflare 需要显式提供模块清单） */
+function listSourceModules() {
+  return fs
+    .readdirSync(path.join(ROOT, 'src'), { recursive: true })
+    .filter((f) => f.endsWith('.js'))
+    .map((f) => path.join(ROOT, 'src', f));
+}
+
 function defaultOutbound(request) {
   return new Response(JSON.stringify({ error: 'unmocked upstream: ' + request.url }), {
     status: 502,
@@ -49,8 +58,13 @@ export async function createHarness({ bindings = {}, outbound = defaultOutbound,
   };
 
   mf = new Miniflare(convertV4MiniflareOptions({
-    scriptPath: path.join(ROOT, 'worker.js'),
-    modules: true,
+    // 源码按目录拆分后，Miniflare 不会自动跟随 import：显式登记全部模块，
+    // 数组第一项为入口模块（src/index.js）。
+    modulesRoot: ROOT,
+    modules: [
+      path.join(ROOT, 'src', 'index.js'),
+      ...listSourceModules().filter((f) => f !== path.join(ROOT, 'src', 'index.js')),
+    ].map((file) => ({ type: 'ESModule', path: file })),
     compatibilityDate: '2026-12-10',
     kvNamespaces: ['KV'],
     bindings: { ...DEFAULT_BINDINGS, ...bindings },

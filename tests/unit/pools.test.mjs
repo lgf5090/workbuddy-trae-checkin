@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 import { makeKV } from './helpers.mjs';
 
 test('runPool 限制并发且保持顺序', async () => {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 /** PKCS#8 DER → PEM（只用于测试导入缓存） */
 function pkcs8Pem(der) {

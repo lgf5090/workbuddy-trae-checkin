@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHarness, cookieHeader, jsonResponse, MASTER_KEY, INFO } from './helpers.mjs';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 function doubaoMock({ checked = false, group = 'pc_incentive_task_mvp_v3' } = {}) {
   let claimed = checked;

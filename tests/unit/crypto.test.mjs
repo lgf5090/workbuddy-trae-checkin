@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 import { MASTER, b64urlJson } from './helpers.mjs';
 
 test('jwtExp 兼容秒/毫秒/TokenExpireAt/非法值', () => {

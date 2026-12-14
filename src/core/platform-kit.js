@@ -1,0 +1,949 @@
+/**
+ * 平台共用管道：账号存储 / 列表 / 批量执行 / 统计埋点 / 模块路由
+ */
+import { requireAdmin, signSelfToken } from './auth.js';
+import { FAIL_STATES, STAT_OK_STATES, STAT_TTL, mergeFailStreak, mergeStatState } from './state.js';
+import { invalidateStatsCache } from './stats-cache.js';
+import { _openRecordWithKeys, _sealRecord, oldMasterKeys } from '../lib/crypto.js';
+import { _enc, b64urlEncode, bjDay, randomHex } from '../lib/encoding.js';
+import { json, readBody } from '../lib/http.js';
+import { friendlyError, logEvent, recordMetric } from '../lib/log.js';
+import { fetchWithTimeout, runBatchSize, runBatchTimeoutMs, runBudgetMs, runParentSubreqBudget, runPool, selfFetchImpl, withKvLock } from '../lib/runtime.js';
+
+
+/** 去重回退扫描上限：索引没命中时最多扫 100 条老记录，防止账号多时 CPU 爆表（PERF-04） */
+const DEDUP_FALLBACK_LIMIT = 100;
+/* ================================================================== */
+/* 平台共用管道：账号存储 / 列表摘要 / 批量执行 / 统计 / 路由            */
+/*                                                                     */
+/* 四个平台的签到业务各不相同（设备签名、令牌轮换、PKCE、Cookie），但外围 */
+/* 管道是同一套。这里只留一份实现，平台通过 spec 描述自己的差异项，       */
+/* 改一处四个平台一起生效。                                            */
+/* ================================================================== */
+
+/**
+ * 造一个平台的公共管道。spec 里只有真正的差异项：
+ *   name       平台标识（日志用）
+ *   kv         (env) => 带前缀的 KV 视图
+ *   masterKey  (env) => 主密钥
+ *   info       HKDF info 串：决定密文与平台绑定，换平台就解不开
+ *   selfPrefix 自请求前缀（'/trae' / '/wb' / '/qoder' / '/doubao'）
+ *   signin     (env, acct, { force }) => 签到结果
+ *   skipFast   (acct) => 结果行 | null：今天已完成且无需任何维护时直接返回，省掉账号锁（可选）
+ *   fields     (a, now, today) => 平台专属对外字段
+ *   listHooks  { extra(env, ctx), patch(account, ctx, extra) } 列表附加信息（可选）
+ */
+function makePlatformKit(spec) {
+  const { kv, masterKey, info, selfPrefix, signin, fields, listHooks } = spec;
+  const indexOf = spec.indexOf || null;
+  const platform = selfPrefix.replace(/^\//, '') || 'unknown';
+  const acctKey = (id) => `acct:${id}`;
+  const deletedKey = (id) => `deleted:${id}`;
+  const ACCT_PREFIX = acctKey('');
+
+  const sealRecord = (env, obj, aad) => _sealRecord(masterKey(env), info, obj, aad);
+  // 解密允许历史密钥：轮换 MASTER_KEY 后，旧记录仍能读，写入继续用当前密钥
+  const openRecord = async (env, text, aad) =>
+    (await _openRecordWithKeys([masterKey(env), ...oldMasterKeys(env)], info, text, aad)).obj;
+
+  /* 去重索引：把稳定标识（uid / sessionid）哈希后映射到账号 id。
+     新增/更新账号时维护；查重先查索引，未命中再回退全量解密（兼容老数据）。 */
+  async function indexKey(kind, value) {
+    const digest = await crypto.subtle.digest('SHA-256', _enc.encode(String(value)));
+    return 'idx:' + kind + ':' + b64urlEncode(digest).slice(0, 32);
+  }
+  async function indexPut(env, kind, value, id) {
+    if (!value) return;
+    try {
+      const key = await indexKey(kind, value);
+      // 索引已经指向同一个账号就不重复写：签到会多次 putAccount，
+      // 每次都写索引会让 KV 日写入配额成倍放大（免费版 1000 次/天）。
+      if ((await kv(env).get(key)) === String(id)) return;
+      await kv(env).put(key, String(id));
+    } catch { /* 索引是旁路，失败不影响账号本身 */ }
+  }
+  async function indexDelete(env, kind, value) {
+    if (!value) return;
+    await kv(env).delete(await indexKey(kind, value)).catch(() => null);
+  }
+  async function findByIndex(env, kind, value) {
+    if (!value) return null;
+    const id = await kv(env).get(await indexKey(kind, value)).catch(() => null);
+    if (!id) return null;
+    const acct = await getAccount(env, id).catch(() => null);
+    return acct;
+  }
+
+  /** 以 KV.list 为准：索引键在并发写入下会丢账号，账号键本身不会 */
+  async function listAccounts(env) {
+    const out = [];
+    let cursor;
+    do {
+      const r = await kv(env).list({ prefix: ACCT_PREFIX, cursor });
+      for (const k of r.keys) {
+        const id = String(k.name || '').slice(ACCT_PREFIX.length);
+        // metadata 里存着这份记录的对外字段，列表页拿到就不用再逐条解密；老记录没有就是 null
+        if (id) out.push({ id, metadata: k.metadata || null });
+      }
+      cursor = r.list_complete ? null : r.cursor;
+    } while (cursor);
+    return out;
+  }
+
+  async function getAccount(env, id) {
+    const raw = await kv(env).get(acctKey(id));
+    if (!raw) return null;
+    // 记录与所在的 KV key 绑定（AAD）：换个键名解不开，防止密文在账号之间被挪用
+    return openRecord(env, raw, acctKey(id));
+  }
+
+  /**
+   * 单次调用最多解密多少条旧记录。
+   * 每条解密都要一次 HKDF deriveKey + AES-GCM（旧密钥候选还会成倍放大），
+   * 导入或升级后有 N 条旧记录时，一次性全解密很容易吃掉免费版 10ms CPU（1102）。
+   */
+  const LIST_DECRYPT_CAP = 20;
+
+  /** 只返回未停用的账号；老 metadata 没有 enabled 字段时退回解密确认 */
+  async function listEnabledAccounts(env) {
+    const list = await listAccounts(env);
+    const out = [];
+    let decrypted = 0;
+    for (const m of list) {
+      const fresh = m.metadata && typeof m.metadata === 'object' && m.metadata.v === META_VER;
+      if (fresh) {
+        if (m.metadata.enabled !== false) out.push(m);
+        continue;
+      }
+      if (decrypted >= LIST_DECRYPT_CAP) {
+        // 超出上限的旧记录先按「未停用」放行：签到路径会在账号锁内重读并复查
+        // enabled，停用的账号在那里被跳过，不会被误签。
+        out.push(m);
+        continue;
+      }
+      decrypted++;
+      const a = await getAccount(env, m.id).catch(() => null);
+      if (a && a.enabled !== false) out.push(m);
+    }
+    return out;
+  }
+
+  /**
+   * 账号级锁：所有“读整条记录 → 修改 → 写回”的入口都应在锁内重读，
+   * 避免后写者用旧快照覆盖刚轮换的 refreshToken。
+   */
+  async function withAccountLock(env, id, fn, ttlMs = 300000) {
+    return withKvLock(kv(env), 'acct:' + id, async () => {
+      const fresh = await getAccount(env, id).catch(() => null);
+      return fn(fresh);
+    }, ttlMs);
+  }
+
+  /** 在账号锁内执行签到：批量、单账号、Cron 本地降级共用同一把锁。 */
+  async function runSigninLocked(env, acct, opts = {}) {
+    const startedAt = Date.now();
+    // 快路径：今天已经签过、且平台确认这次不需要任何维护工作时，不拿账号锁。
+    // 锁的 put + delete 是两次 KV 写（delete 也计入写配额），「今日已签、跳过」这条
+    // 最快的路径原本也要付这个代价；账号多了会先撞上免费版每天 1000 次写的上限。
+    const fast = !opts.force && acct && acct.enabled !== false && typeof spec.skipFast === 'function'
+      ? spec.skipFast(acct)
+      : null;
+    let out = fast;
+    if (!out) {
+      const locked = await withAccountLock(env, acct.id, async (fresh) => {
+        if (!fresh) return { id: acct.id, label: acct.label, state: 'error', msg: '账号不存在或已删除' };
+        if (fresh.enabled === false) {
+          return { id: fresh.id, label: fresh.label, state: 'disabled', msg: '账号已停用，本次签到已跳过' };
+        }
+        const r = await signin(env, fresh, opts);
+        // 失败计数也在锁内合并：锁外「读最新→写回」会与并发签到互相覆盖。
+        // signin 已经把最新记录写回 KV，这里只补 failStreak，且只在变化时写。
+        if (r && r.state && r.state !== 'busy') {
+          const latest = await getAccount(env, acct.id).catch(() => null);
+          if (latest) {
+            const { was, next } = mergeFailStreak(latest, r.state);
+            r.failStreak = next;
+            if (next !== was) await putAccount(env, latest);
+          }
+        }
+        return r;
+      });
+      out = locked.busy
+        ? { id: acct.id, label: acct.label, state: 'busy', msg: '另一个任务正在处理该账号' }
+        : locked.value;
+    }
+    if (out && out.state) {
+      const level = FAIL_STATES.has(out.state)
+        ? 'error'
+        : ['rate', 'cooldown', 'pending', 'busy'].includes(out.state)
+          ? 'warn'
+          : 'info';
+      const ms = Date.now() - startedAt;
+      logEvent(env, level, 'signin.result', {
+        platform,
+        account: acct.id,
+        state: out.state,
+        ms,
+        message: out.msg || '',
+      });
+      recordMetric(env, 'signin', [platform, out.state], [ms, Number(out.points ?? out.lastCredit ?? 0) || 0]);
+    }
+    return out;
+  }
+
+  /**
+   * 刷新令牌失败后的兜底：别处的签到可能刚把新令牌写回 KV。
+   * 只有 accessToken/refreshToken 确实变了才返回最新记录，避免拿旧快照重试。
+   */
+  async function reloadIfRotated(env, acct, before = {}) {
+    const latest = await getAccount(env, acct.id).catch(() => null);
+    if (!latest) return null;
+    const a0 = String(before.accessToken ?? acct.accessToken ?? '');
+    const r0 = String(before.refreshToken ?? acct.refreshToken ?? '');
+    const a1 = String(latest.accessToken || '');
+    const r1 = String(latest.refreshToken || '');
+    return (a1 && a1 !== a0) || (r1 && r1 !== r0) ? latest : null;
+  }
+
+  /**
+   * metadata 版本号：公开字段一改就要 +1。
+   * 老记录的 metadata 里没有新字段（例如 WB 的 lastCredit），列表会退回去解密，
+   * 否则页面上「本次」会一直显示成 “—”。
+   */
+  const META_VER = 2;
+
+  /** 对外字段：只放页面要展示的；令牌 / 私钥这类能直接冒用身份的字段一律不出去 */
+  function publicAccount(a, now, today) {
+    return {
+      v: META_VER,
+      id: a.id,
+      label: a.label,
+      lastState: a.lastState,
+      lastMsg: a.lastMsg,
+      lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
+      lastOkDate: a.lastOkDate ?? null,
+      totalSigned: a.totalSigned ?? 0,
+      enabled: a.enabled !== false,
+      cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
+      failStreak: Number(a.failStreak) || 0,
+      today,
+      signedToday: a.lastOkDate === today,
+      ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
+      ...(fields ? fields(a, now, today) : {}),
+    };
+  }
+
+  /**
+   * 连续签到天数：旧格式读 3 个月的整月明细，新格式读月度成功位图。
+   * 位图一个月一个键，recordStats 只改成功那一位，不再重写整月明细。
+   * 结果缓存 5 分钟：连签天数不会频繁变化，列表页不必每次都打 7 次 KV。
+   */
+  let _streakCache = { at: 0, value: new Map() };
+  async function statStreaks(env, now = Date.now()) {
+    if (Date.now() - _streakCache.at < 300000) return _streakCache.value;
+    const today = bjDay(now);
+    const months = [];
+    const cur = new Date(now + 8 * 3600e3);
+    for (let i = 0; i < 3; i++) {
+      months.push(cur.toISOString().slice(0, 7));
+      cur.setUTCDate(1);
+      cur.setUTCMonth(cur.getUTCMonth() - 1);
+    }
+    const [boxes, bitmaps, todayBox] = await Promise.all([
+      Promise.all(months.map((m) => kv(env).get('stat:' + m).catch(() => null))),
+      Promise.all(months.map((m) => kv(env).get('statok:' + m).catch(() => null))),
+      // 今天的日键是最新明细：位图写失败或尚未传播时用它兜底
+      kv(env).get('stat:' + today).catch(() => null),
+    ]);
+    const okDays = new Map(); // id -> Set(YYYY-MM-DD)
+    const mark = (id, day) => {
+      let set = okDays.get(id);
+      if (!set) okDays.set(id, (set = new Set()));
+      set.add(day);
+    };
+    const markBox = (box, day) => {
+      for (const [id, v] of Object.entries(box)) {
+        if (id === '__at') continue;
+        const st = String((Array.isArray(v) ? v[0] : '') || '');
+        if (STAT_OK_STATES.has(st)) mark(id, day);
+      }
+    };
+    // 旧格式：stat:YYYY-MM = { [day]: { [id]: [state, ...] } }
+    for (const raw of boxes) {
+      if (!raw) continue;
+      let box;
+      try {
+        box = JSON.parse(raw) || {};
+      } catch {
+        continue;
+      }
+      for (const [day, bucket] of Object.entries(box)) {
+        if (!bucket || typeof bucket !== 'object') continue;
+        markBox(bucket, day);
+      }
+    }
+    // 新格式：statok:YYYY-MM = { [id]: '0101...' }，下标 0 是 1 号
+    bitmaps.forEach((raw, i) => {
+      if (!raw) return;
+      let box;
+      try {
+        box = JSON.parse(raw) || {};
+      } catch {
+        return;
+      }
+      for (const [id, bits] of Object.entries(box)) {
+        if (id === '__at') continue;
+        const s = String(bits || '');
+        for (let d = 0; d < s.length && d < 31; d++) {
+          if (s[d] === '1') mark(id, `${months[i]}-${String(d + 1).padStart(2, '0')}`);
+        }
+      }
+    });
+    if (todayBox) {
+      try {
+        markBox(JSON.parse(todayBox) || {}, today);
+      } catch { /* 坏数据忽略 */ }
+    }
+    const out = new Map();
+    for (const [id, set] of okDays) {
+      const cursor = new Date(now + 8 * 3600e3);
+      // 今天还没跑就从昨天起算，别把「今天没到点」算成断签
+      if (!set.has(today)) cursor.setUTCDate(cursor.getUTCDate() - 1);
+      let streak = 0;
+      for (; streak < 400; streak++) {
+        if (!set.has(cursor.toISOString().slice(0, 10))) break;
+        cursor.setUTCDate(cursor.getUTCDate() - 1);
+      }
+      if (streak) out.set(id, streak);
+    }
+    _streakCache = { at: Date.now(), value: out };
+    return out;
+  }
+
+  async function putAccount(env, acct) {
+    const key = acctKey(acct.id);
+    // 删除后的短 TTL tombstone：正在跑的签到不能把已删除账号重新写回来。
+    // 读失败按「已删除」处理：宁可这次不写，也不复活一个刚删掉的账号。
+    const deleted = await kv(env).get(deletedKey(acct.id)).catch(() => '1');
+    if (deleted) return false;
+    const text = await sealRecord(env, acct, key);
+    // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，按 UTF-8 字节数判断，
+    // 超了先截短说明文字，还超就直接留空（宁可少显示一行，也不能写失败）
+    let meta = publicAccount(acct, Date.now(), bjDay());
+    const size = () => _enc.encode(JSON.stringify(meta)).length;
+    if (size() > 1000) meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
+    if (size() > 1000) meta = { ...meta, lastMsg: '' };
+    // 封印（HKDF + AES-GCM）期间可能有人删了这个账号：写回前再确认一次，
+    // 把「读 tombstone → 封印 → 写回」的窗口收窄到最后一次读。
+    const deletedNow = await kv(env).get(deletedKey(acct.id)).catch(() => '1');
+    if (deletedNow) return false;
+    await kv(env).put(key, text, { metadata: meta });
+    // 维护去重索引：令牌轮换不影响稳定 uid / sessionid；失败不影响账号本身
+    if (indexOf) {
+      try {
+        for (const it of indexOf(acct) || []) await indexPut(env, it.kind, it.value, acct.id);
+      } catch { /* 索引是旁路 */ }
+    }
+    return true;
+  }
+
+  /**
+   * 月度成功位图：只给连签用，记录「这一天成功过」。
+   * 值形如 { [id]: '0101...' }（下标 0 是 1 号），一个月一个键，
+   * 不会随着月份里的明细增长而变大。
+   */
+  async function recordStatOk(env, day, rows) {
+    const ids = Array.from(
+      new Set(
+        rows
+          .filter((r) => STAT_OK_STATES.has(String(r.state || '')))
+          .map((r) => String(r.id))
+      )
+    );
+    if (!ids.length) return;
+    const index = Number(day.slice(8, 10)) - 1;
+    if (!(index >= 0 && index <= 30)) return;
+    const key = 'statok:' + day.slice(0, 7);
+    const apply = async () => {
+      let box = {};
+      const raw = await kv(env).get(key);
+      if (raw) {
+        try { box = JSON.parse(raw) || {}; } catch { box = {}; }
+      }
+      let changed = false;
+      for (const id of ids) {
+        let bits = String(box[id] || '');
+        if (bits.length < 31) bits = bits.padEnd(31, '0');
+        if (bits[index] === '1') continue;
+        box[id] = bits.slice(0, index) + '1' + bits.slice(index + 1);
+        changed = true;
+      }
+      if (!changed) return;
+      box.__at = Date.now();
+      await kv(env).put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
+    };
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await new Promise((r) => setTimeout(r, 200 * attempt));
+        const locked = await withKvLock(kv(env), key, apply, 15000);
+        if (!locked.busy) return;
+      }
+      // 位图抢不到锁也没关系：statStreaks 会直接读今天的日键兜底。
+    } catch { /* 连签是旁路 */ }
+  }
+
+  /**
+   * 每日统计埋点：只记结果不记令牌。
+   * 新格式按天一条 stat:YYYY-MM-DD，值为 { [id]: [状态, 当日到账, 余额, 备注] }，
+   * 写入只影响当天，不再重写整月明细；旧格式 stat:YYYY-MM 仍能读取。
+   * 只有 Trae 拿得到真实余额（usage_summary），其它平台第 3 列留空，
+   * 别把「本期累计 / 累计领取」当成余额写进来。
+   */
+  async function recordStats(env, results, day = bjDay()) {
+    // busy 只是「这轮没轮到」，不能覆盖当天已有的签到状态
+    const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy');
+    if (!rows.length) return;
+    _streakCache = { at: 0, value: new Map() };
+    invalidateStatsCache();
+    const key = 'stat:' + day;
+    // 只读改写当天：账号多时也只是一天的数据，不会随月份增长
+    const apply = async () => {
+      let box = {};
+      const raw = await kv(env).get(key);
+      if (raw) {
+        try { box = JSON.parse(raw) || {}; } catch { box = {}; }
+      }
+      for (const r of rows) {
+        const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
+        // 余额缺失（例如这一轮只是「已签跳过」）别当 0 记：Number(null) 会变成 0
+        const bal = r.credits == null ? NaN : Number(r.credits);
+        const label = String(r.label || '').slice(0, 40);
+        const prev = box[r.id];
+        const prevPt = prev ? Number(prev[1]) || 0 : 0;
+        const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
+        const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
+        // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
+        // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
+        box[r.id] = [
+          mergeStatState(prev ? prev[0] : '', r.state),
+          Math.max(prevPt, pt),
+          balNow == null ? prevBal : balNow,
+          label || (prev ? prev[3] || '' : ''),
+        ];
+      }
+      box.__at = Date.now();
+      await kv(env).put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
+    };
+    try {
+      let locked = { busy: true };
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await new Promise((r) => setTimeout(r, 100 * (1 << attempt) + Math.random() * 100));
+        locked = await withKvLock(kv(env), key, apply, 15000);
+        if (!locked.busy) break;
+      }
+      if (!locked.busy) {
+        await recordStatOk(env, day, rows);
+        return;
+      }
+      // 抢不到当天锁时不再直接丢弃：写一条按天的小 delta，由统计读取时合并。
+      // 这样极端并发下最多多几个键，不会丢当天结果；delta 8 天后自动过期。
+      const at = Date.now();
+      const lines = rows.map((r) => {
+        const pt = Math.max(0, Number(r.points ?? r.lastCredit ?? 0) || 0);
+        const bal = r.credits == null ? null : Number(r.credits);
+        return [
+          String(r.id),
+          String(r.state || ''),
+          pt,
+          Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null,
+          String(r.label || '').slice(0, 40),
+        ];
+      });
+      await kv(env).put('statd:' + day + ':' + at.toString(36) + '-' + randomHex(3), JSON.stringify({ at, day, rows: lines }), {
+        expirationTtl: 8 * 86400,
+      });
+      await recordStatOk(env, day, rows);
+    } catch {
+      /* 统计是旁路，坏了不影响签到 */
+    }
+  }
+
+  /** 连续失败计数：失败 +1，成功清零，限流/待确认等中间状态不变；用来提醒"反复失败需要人工处理" */
+  async function trackFailStreak(env, acct, state, forcePersist = false, patch = null) {
+    // 调用方可能持有递归重试前的旧快照。这里重读最新记录，只合并 failStreak 字段，
+    // 避免把内层刚写入的新 refreshToken / lastOkDate 用旧对象覆盖。
+    let latest;
+    try {
+      latest = await getAccount(env, acct.id);
+    } catch {
+      latest = undefined;
+    }
+    if (latest === null) {
+      // 账号已被删除：不要用一次失败计数把它重新创建出来。
+      acct.failStreak = Number(acct.failStreak) || 0;
+      return;
+    }
+    const target = latest || acct;
+    // 异常分支的 lastState/lastMsg/lastRun 也要跟着落盘，否则重读最新记录时会被丢掉
+    const { was, next } = mergeFailStreak(target, state, patch);
+    acct.failStreak = next;
+    if (forcePersist || next !== was) await putAccount(env, target);
+  }
+
+  /**
+   * 分片自请求：一次最多处理 RUN_BATCH_SIZE 个账号，让子调用各自拥有独立配额。
+   * 父调用只为每个分片花 1 个子请求，账号数再多也不会先把自己的配额打满。
+   */
+  async function selfRunBatch(origin, env, ids, force) {
+    const path = selfPrefix + '/api/run-batch';
+    const bodyText = JSON.stringify({ ids, force, stats: false });
+    const token = await signSelfToken(env, 'POST', path, bodyText, 60000, origin);
+    if (!token) throw new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
+    const res = await fetchWithTimeout(
+      origin + path,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
+        body: bodyText,
+      },
+      runBatchTimeoutMs(env),
+      selfFetchImpl(env)
+    );
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      logEvent(env, 'warn', 'self_request.bad_json', { platform, status: res.status });
+    }
+    if (!data) throw new Error('自请求失败 HTTP ' + res.status);
+    if (data.error) throw new Error(data.error);
+    if (!Array.isArray(data.results)) throw new Error('自请求返回格式不正确');
+    return data.results;
+  }
+
+  /** 本地兜底：只在一个分片内执行，避免父调用把所有账号的上游请求都揽下来 */
+  async function runIdsLocally(env, ids, force, deadline = 0) {
+    const results = [];
+    for (const id of ids) {
+      let label = id;
+      // 兜底路径同样要守预算：分片超时后父调用会本地重跑同一批账号，
+      // 没有 deadline 的话这条路径可以无限超出 runBudgetMs / runBatchTimeoutMs。
+      if (deadline && Date.now() >= deadline) {
+        results.push({ id, label, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
+        continue;
+      }
+      try {
+        const acct = await getAccount(env, id);
+        if (!acct) {
+          results.push({ id, label, state: 'error', msg: '账号不存在' });
+          continue;
+        }
+        label = acct.label || id;
+        const r = await runSigninLocked(env, acct, { force });
+        results.push(r);
+      } catch (e) {
+        results.push({ id, label, state: 'error', msg: friendlyError(e) });
+      }
+    }
+    return results;
+  }
+
+  /** 内部批量签到：只接受父调用的分片请求，统计由父调用统一记录 */
+  async function handleRunBatch(request, env) {
+    const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+    const all = (Array.isArray(body.ids) ? body.ids : [])
+      .map((x) => String(x ?? '').trim())
+      .filter(Boolean);
+    const limit = runBatchSize(env, platform);
+    const ids = all.slice(0, limit);
+    const ignoredIds = all.slice(limit);
+    if (!ids.length) return json({ error: '缺少 ids' }, 400);
+    const force = body.force === true || body.force === 1 || body.force === '1';
+    const results = await runIdsLocally(env, ids, force, Date.now() + runBatchTimeoutMs(env));
+    if (body.stats !== false) await recordStats(env, results);
+    return json({ results, ...(ignoredIds.length ? { ignoredIds } : {}) });
+  }
+
+  /** 批量签到：按分片自请求（独立配额），自请求不通时只本地兜底一个分片 */
+  async function handleRun(request, env, force) {
+    const list = await listEnabledAccounts(env);
+    const origin = new URL(request.url).origin;
+    const deadline = Date.now() + runBudgetMs(env);
+    const chunks = [];
+    const batch = runBatchSize(env, platform);
+    for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
+    let fallbackUsed = false;
+    const parentBudget = runParentSubreqBudget(env);
+    let dispatched = 0;
+
+    const grouped = await runPool(chunks, 2, async (chunk) => {
+      if (Date.now() >= deadline) {
+        return chunk.map((meta) => ({
+          id: meta.id,
+          label: (meta.metadata && meta.metadata.label) || meta.id,
+          state: 'busy',
+          msg: '本次运行时间预算已到，留到下一轮',
+        }));
+      }
+      if (dispatched >= parentBudget) {
+        // 父调用的子请求预算用完了：继续发分片只会让整次调用在
+        // 「Too many subrequests」里失败，剩余账号明确标记为待处理。
+        logEvent(env, 'warn', 'self_request.budget', { platform, accounts: chunk.length, budget: parentBudget });
+        recordMetric(env, 'self_request', [platform, 'budget'], [chunk.length]);
+        return chunk.map((meta) => ({
+          id: meta.id,
+          label: (meta.metadata && meta.metadata.label) || meta.id,
+          state: 'busy',
+          msg: '本次运行的子请求预算已到，留到下一轮',
+        }));
+      }
+      const ids = chunk.map((meta) => meta.id);
+      dispatched++;
+      try {
+        const got = await selfRunBatch(origin, env, ids, force);
+        const byId = new Map(got.map((r) => [String(r && r.id), r]));
+        return chunk.map((meta) => byId.get(meta.id) || {
+          id: meta.id,
+          label: (meta.metadata && meta.metadata.label) || meta.id,
+          state: 'error',
+          msg: '自请求没有返回这个账号的结果',
+        });
+      } catch (e) {
+        if (fallbackUsed) {
+          // 已经本地跑过一个分片：继续兜底会把父调用的子请求配额吃光，
+          // 剩余分片明确标记为待处理，留到下一轮。
+          logEvent(env, 'warn', 'self_request.skipped', {
+            platform,
+            accounts: chunk.length,
+            error: friendlyError(e),
+          });
+          recordMetric(env, 'self_request', [platform, 'skipped'], [chunk.length]);
+          return chunk.map((meta) => ({
+            id: meta.id,
+            label: (meta.metadata && meta.metadata.label) || meta.id,
+            state: 'busy',
+            msg: '自请求不可用，本次未执行：' + friendlyError(e),
+          }));
+        }
+        fallbackUsed = true;
+        logEvent(env, 'warn', 'self_request.fallback', {
+          platform,
+          accounts: chunk.length,
+          error: friendlyError(e),
+        });
+        recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
+        return await runIdsLocally(env, ids, force, deadline);
+      }
+    });
+
+    const results = grouped.flat();
+    await recordStats(env, results);
+    return json({
+      at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
+      accounts: results.length,
+      count: results.length,
+      checked: results.filter((r) => r.state === 'checked').length,
+      already: results.filter((r) => r.state === 'already' || r.state === 'skipped').length,
+      failed: results.filter((r) => FAIL_STATES.has(String(r.state || ''))).length,
+      cooling: results.filter((r) => ['rate', 'cooldown', 'pending'].includes(r.state)).length,
+      skipped: results.filter((r) => r.state === 'busy').length,
+      results,
+    });
+  }
+
+  /** 单账号签到：控制台每一行的「签到 / 重签」按钮走这里 */
+  async function handleRunOne(request, env) {
+    const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+    const id = String(body.id ?? '').trim();
+    const force = body.force === true || body.force === 1 || body.force === '1';
+    // 批量签到由外层 handleRun 统一记统计，自请求带 stats:false，别把同一次运行记两遍
+    const withStats = body.stats !== false;
+    if (!id) return json({ error: '缺少 id' }, 400);
+
+    let acct;
+    try {
+      acct = await getAccount(env, id);
+    } catch (e) {
+      logEvent(env, 'error', 'account.decrypt_failed', { platform, account: id, error: String((e && e.message) || e) });
+      recordMetric(env, 'account_error', [platform, 'decrypt'], [1]);
+      // 解密失败（记录损坏 / 换了 MASTER_KEY）不该让接口 500，给个能指导用户处理的提示
+      return json({ error: '账号记录损坏，请删除后重新添加' }, 400);
+    }
+    if (!acct) return json({ error: '账号不存在' }, 404);
+
+    let r;
+    try {
+      r = await runSigninLocked(env, acct, { force });
+    } catch (e) {
+      logEvent(env, 'error', 'signin.exception', { platform, account: id, error: String((e && e.message) || e) });
+      acct.lastState = 'error';
+      acct.lastMsg = friendlyError(e) || String(e);
+      acct.lastRun = Date.now();
+      await trackFailStreak(env, acct, 'error', true, {
+        lastState: acct.lastState,
+        lastMsg: acct.lastMsg,
+        lastRun: acct.lastRun,
+      });
+      r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
+    }
+    if (r.failStreak == null) r.failStreak = Number(acct.failStreak) || 0;
+    if (withStats) await recordStats(env, [r]);
+    return json(r);
+  }
+
+  async function handleList(request, env) {
+    const list = await listAccounts(env);
+    const now = Date.now();
+    const today = bjDay(now);
+
+    // 优先用 KV 里的 metadata：多数情况下整个列表一次解密都不用做。
+    // 没带 metadata、或 metadata 是旧版本（缺新字段）的老记录才真读一遍密文，
+    // 且单条失败只标记出来，不让整个列表 500。
+    const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object' || m.metadata.v !== META_VER);
+    // 单次只解密前 LIST_DECRYPT_CAP 条：其余的这次先不显示，等渐进迁移把它们
+    // 带到新 metadata 之后自然就出现在列表里，避免一次性全量解密触发 1102。
+    const needHead = need.slice(0, LIST_DECRYPT_CAP);
+    const pendingIds = need.slice(LIST_DECRYPT_CAP).map((m) => m.id);
+    const loaded = new Map();
+    const brokenIds = [];
+    const needMigrate = [];
+    if (needHead.length) {
+      const settled = await Promise.allSettled(needHead.map((m) => getAccount(env, m.id)));
+      settled.forEach((s, i) => {
+        if (s.status === 'fulfilled' && s.value) {
+          loaded.set(needHead[i].id, publicAccount(s.value, now, today));
+          needMigrate.push(needHead[i].id);
+        } else {
+          brokenIds.push(needHead[i].id);
+        }
+      });
+    }
+
+    // 渐进迁移旧记录：旧 metadata 补全 + v1 密文重写为带 AAD 的 v2。
+    // 必须在账号锁内重读后再写，避免列表快照覆盖并发签到刚更新的令牌；
+    // 每次最多处理 10 条，剩下的下次打开列表继续。
+    if (needMigrate.length) {
+      await Promise.allSettled(needMigrate.slice(0, 10).map((id) =>
+        withAccountLock(env, id, async (fresh) => {
+          if (fresh) await putAccount(env, fresh);
+        })
+      ));
+    }
+
+    const extra = listHooks && listHooks.extra ? await listHooks.extra(env, { now, today }) : null;
+    // 连签来自本地统计键，读 3 个月足够；失败就当没有，不影响列表
+    const streaks = await statStreaks(env, now).catch(() => new Map());
+    const accounts = [];
+    for (const m of list) {
+      // 旧版本 metadata 可能缺新字段，这种情况用刚解密出来的那份，别为了省一次解密让页面少显示
+      const metaOk = m.metadata && typeof m.metadata === 'object' && m.metadata.v === META_VER;
+      const a = metaOk ? m.metadata : loaded.get(m.id);
+      if (!a) {
+        // 还没轮到解密的旧记录不算损坏，别把它们误报成「无法解密」
+        if (!pendingIds.includes(m.id) && !brokenIds.includes(m.id)) brokenIds.push(m.id);
+        continue;
+      }
+      // today / signedToday / ranToday 跨天会过期，按当前时间重新判定
+      const item = {
+        ...a,
+        enabled: a.enabled !== false,
+        today,
+        signedToday: a.lastOkDate === today,
+        ranToday: !!a.lastRun && String(a.lastRun).slice(0, 10) === today,
+        cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
+        // 令牌与私钥永不下发
+      };
+      if (streaks.has(m.id)) item.statStreak = streaks.get(m.id);
+      if (listHooks && listHooks.patch) Object.assign(item, listHooks.patch(item, { now, today }, extra));
+      accounts.push(item);
+    }
+    return json({
+      count: accounts.length,
+      today,
+      accounts,
+      ...(extra || {}),
+      broken: brokenIds.length,
+      brokenIds: brokenIds.slice(0, 20),
+      // 旧记录超过单次解密上限：这次先不显示，刷新几次后随渐进迁移出现
+      pending: pendingIds.length,
+      pendingIds: pendingIds.slice(0, 20),
+    });
+  }
+
+  async function handleRemove(request, env) {
+    const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+    const id = String(body.id ?? '').trim();
+    if (!id) return json({ error: '缺少 id' }, 400);
+    // 删除必须与签到共用账号锁：否则在途签到会在 tombstone 读与写回之间把记录复活。
+    const locked = await withAccountLock(env, id, async (old) => {
+      // 删除前先读旧记录：去重索引要靠它清理，否则下次用同一 uid 添加会被索引误导。
+      // 解不开或损坏也照常删除，清索引失败只是旁路。
+      // 先写短 TTL tombstone，再删记录；正在跑的签到写回时会被 putAccount 拒绝。
+      await kv(env).put(deletedKey(id), '1', { expirationTtl: 86400 });
+      await kv(env).delete(acctKey(id));
+      if (indexOf && old) {
+        for (const it of indexOf(old) || []) await indexDelete(env, it.kind, it.value);
+      }
+      return true;
+    });
+    if (locked.busy) return json({ error: '账号正在处理中，请稍后重试' }, 409);
+    logEvent(env, 'info', 'accounts.remove', { platform, account: id });
+    return json({ ok: true, removed: id });
+  }
+
+  /** 批量删除：一次请求删多条，逐条独立 try/catch，单条失败不影响其它条 */
+  async function handleBulkRemove(request, env) {
+    const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+    const ids = (Array.isArray(body.ids) ? body.ids : [])
+      .map((x) => String(x ?? '').trim())
+      .filter(Boolean)
+      .slice(0, 100);
+    if (!ids.length) return json({ error: '缺少 ids' }, 400);
+    const removed = [];
+    const failed = [];
+    for (const id of ids) {
+      try {
+        const locked = await withAccountLock(env, id, async (old) => {
+          await kv(env).put(deletedKey(id), '1', { expirationTtl: 86400 });
+          await kv(env).delete(acctKey(id));
+          if (indexOf && old) {
+            for (const it of indexOf(old) || []) await indexDelete(env, it.kind, it.value);
+          }
+          return true;
+        });
+        if (locked.busy) failed.push(id);
+        else removed.push(id);
+      } catch {
+        failed.push(id);
+      }
+    }
+    logEvent(env, 'info', 'accounts.bulk_remove', { platform, removed: removed.length, failed: failed.length });
+    return json({ ok: true, removed, failed });
+  }
+
+  /** 改备注：昵称取不到时就靠这个，改成什么由用户定 */
+  async function handleRename(request, env) {
+    const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+    const id = String(body.id ?? '').trim();
+    const label = String(body.label ?? '').trim().slice(0, 40);
+    if (!id) return json({ error: '缺少 id' }, 400);
+    if (!label) return json({ error: '备注不能为空' }, 400);
+
+    const locked = await withAccountLock(env, id, async (acct) => {
+      if (!acct) return null;
+      acct.label = label;
+      await putAccount(env, acct);
+      return acct;
+    });
+    if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
+    if (!locked.value) return json({ error: '账号不存在' }, 404);
+    return json({ ok: true, id, label });
+  }
+
+  /**
+   * 启停账号：
+   *   { id, enabled }     只改一个账号
+   *   { all: true, enabled } 改这个平台的全部账号
+   * 停用只影响后续批量/Cron 签到；手动单账号签到也会被跳过。
+   */
+  async function handleEnable(request, env) {
+    const body = await readBody(request);
+    if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+    if (typeof body.enabled !== 'boolean') return json({ error: '缺少 enabled（true/false）' }, 400);
+    const enabled = body.enabled;
+
+    if (body.all === true) {
+      const list = await listAccounts(env);
+      let updated = 0;
+      let unchanged = 0;
+      let busy = 0;
+      for (const m of list) {
+        // metadata 里已有 enabled：状态没变的账号直接跳过，省掉整把锁的 KV 开销
+        const meta = m.metadata && typeof m.metadata === 'object' ? m.metadata : null;
+        if (meta && (meta.enabled !== false) === enabled) { unchanged++; continue; }
+        const r = await withAccountLock(env, m.id, async (acct) => {
+          if (!acct) return 'gone';
+          if ((acct.enabled !== false) === enabled) return 'unchanged';
+          acct.enabled = enabled;
+          await putAccount(env, acct);
+          return 'updated';
+        });
+        if (r.busy) busy++;
+        else if (r.value === 'updated') updated++;
+        else unchanged++;
+      }
+      return json({ ok: true, all: true, enabled, total: list.length, updated, unchanged, busy });
+    }
+
+    const id = String(body.id ?? '').trim();
+    if (!id) return json({ error: '缺少 id' }, 400);
+    const locked = await withAccountLock(env, id, async (acct) => {
+      if (!acct) return null;
+      acct.enabled = enabled;
+      await putAccount(env, acct);
+      return acct;
+    });
+    if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
+    if (!locked.value) return json({ error: '账号不存在' }, 404);
+    return json({ ok: true, id, enabled });
+  }
+
+  /** 原生 Cron Trigger 没有 request、拿不到自己的域名，域名由外壳缓存在 env.SELF_ORIGIN */
+  return {
+    acctKey,
+    sealRecord,
+    openRecord,
+    listAccounts,
+    listEnabledAccounts,
+    getAccount,
+    putAccount,
+    findByIndex,
+    publicAccount,
+    recordStats,
+    statStreaks,
+    trackFailStreak,
+    withAccountLock,
+    runSigninLocked,
+    reloadIfRotated,
+    selfRunBatch,
+    handleRun,
+    handleRunOne,
+    handleRunBatch,
+    handleList,
+    handleRemove,
+    handleBulkRemove,
+    handleRename,
+    handleEnable,
+  };
+}
+
+/**
+ * 模块入口：统一处理路径归一、/api/* 管理员鉴权与异常兜底，
+ * 各平台只交一张「方法 + 路径 → 处理函数」的路由表。
+ */
+function makeModuleFetch({ routes }) {
+  return async function fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const method = request.method.toUpperCase();
+    try {
+      if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
+      const a = requireAdmin(request, env);
+      if (!a.ok) return a.res;
+      const hit = routes[method + ' ' + path];
+      if (!hit) return json({ error: 'not found' }, 404);
+      return await hit(request, env, url);
+    } catch (e) {
+      // 与顶层 500 保持一致：不把内部错误回显给调用方，详细原因只写进结构化日志
+      logEvent(env, 'error', 'module.exception', { path, method, error: String(e && e.message || e) });
+      return json({ error: '服务器内部错误' }, 500);
+    }
+  };
+}
+
+export { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit };

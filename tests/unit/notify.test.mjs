@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 test('isEmailAddress 只接受单个规范邮箱地址', () => {
   assert.equal(__test.isEmailAddress('a@example.com'), true);

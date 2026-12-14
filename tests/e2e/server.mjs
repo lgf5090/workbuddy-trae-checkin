@@ -1,9 +1,9 @@
 import http from 'node:http';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 /**
  * 纯前端 E2E 用的静态服务器：
- * 直接把 worker.js 里的 PAGE_HTML / PAGE_CSS / PAGE_JS 端出来，
+ * 直接把 src/ui/page.js 里的 PAGE_HTML / PAGE_CSS / PAGE_JS 端出来，
  * 不启动 wrangler、不碰 KV；/api/* 全部由 Playwright 拦截并 mock。
  */
 const { html, css, js } = __test.pageAssets();

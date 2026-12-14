@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHarness, cookieHeader, INFO } from './helpers.mjs';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 const NEW_KEY = Buffer.from(Array.from({ length: 32 }, (_, i) => 99 - i)).toString('base64');
 const PASS = 'backup-pass-123';

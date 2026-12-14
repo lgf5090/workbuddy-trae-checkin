@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ADMIN_TOKEN, INFO, MASTER_KEY, createHarness, cookieHeader, jsonResponse } from './helpers.mjs';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 const LIST = { trae: '/trae/api/list', wb: '/wb/api/list', qoder: '/qoder/api/list', doubao: '/doubao/api/list' };
 const RENAME = { trae: '/trae/api/rename', wb: '/wb/api/rename', qoder: '/qoder/api/rename', doubao: '/doubao/api/rename' };

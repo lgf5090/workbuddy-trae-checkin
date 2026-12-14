@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHarness, cookieHeader, INFO, MASTER_KEY } from './helpers.mjs';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 // 新的当前密钥（与 helpers.MASTER_KEY 不同）
 const NEW_KEY = Buffer.from(Array.from({ length: 32 }, (_, i) => 255 - i)).toString('base64');

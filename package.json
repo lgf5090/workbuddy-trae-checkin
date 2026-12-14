@@ -6,7 +6,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "lint": "eslint worker.js tests && node scripts/lint-page.mjs",
+    "lint": "eslint src tests && node scripts/lint-page.mjs",
     "test": "npm run test:unit && npm run test:integration",
     "test:unit": "node --test tests/unit/*.test.mjs",
     "test:integration": "node --test --test-concurrency=1 tests/integration/*.test.mjs",

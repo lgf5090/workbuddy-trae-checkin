@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { __test } from '../../worker.js';
+import { __test } from '../../src/index.js';
 
 test('pageAssets 把 style/script 拆成 /app.css 和 /app.js', () => {
   const a = __test.pageAssets();

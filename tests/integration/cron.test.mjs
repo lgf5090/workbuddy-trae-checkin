@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import worker from '../../worker.js';
+import worker from '../../src/index.js';
 import { CRON_SECRET, createHarness } from './helpers.mjs';
 
 test('/cron 只接受 X-Cron-Secret，缺少配置返回 500', async (t) => {

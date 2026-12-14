@@ -5,11 +5,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const SRC = fs.readFileSync(path.join(ROOT, 'worker.js'), 'utf8');
+const SRC = fs
+  .readdirSync(path.join(ROOT, 'src'), { recursive: true })
+  .filter((f) => f.endsWith('.js'))
+  .sort()
+  .map((f) => fs.readFileSync(path.join(ROOT, 'src', f), 'utf8'))
+  .join('\n');
 
 function readLabelMap(name) {
   const m = SRC.match(new RegExp('const ' + name + ' = \\{([\\s\\S]*?)\\n\\};'));
-  assert.ok(m, 'worker.js 里应能找到 ' + name);
+  assert.ok(m, 'src/ 里应能找到 ' + name);
   const map = {};
   for (const kv of m[1].matchAll(/([a-z_]+)\s*:\s*'([^']*)'/g)) map[kv[1]] = kv[2];
   return map;
