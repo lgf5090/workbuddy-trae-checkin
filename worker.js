@@ -6048,15 +6048,42 @@ const LOGIN_WINDOW_SEC = 600;
 const LOGIN_GLOBAL_MAX = 50;
 const LOGIN_GLOBAL_WINDOW_SEC = 3600;
 
+/** 把 IPv6 文本展开成 8 组（处理 '::' 压缩、%zone 与尾部内嵌 IPv4），解析失败返回 null */
+function expandIpv6(s) {
+  let text = String(s || '').trim().toLowerCase();
+  const zone = text.indexOf('%');
+  if (zone >= 0) text = text.slice(0, zone);
+  if (!text) return null;
+  // 尾部内嵌 IPv4（::ffff:1.2.3.4 / 2001:db8::1.2.3.4）先换成两个 16 位组
+  const lastColon = text.lastIndexOf(':');
+  if (lastColon >= 0 && text.slice(lastColon + 1).includes('.')) {
+    const v4 = text.slice(lastColon + 1).split('.');
+    if (v4.length !== 4) return null;
+    const nums = v4.map((x) => Number(x));
+    if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    text = text.slice(0, lastColon + 1) +
+      ((nums[0] << 8) | nums[1]).toString(16) + ':' +
+      ((nums[2] << 8) | nums[3]).toString(16);
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...Array(missing).fill('0'), ...right];
+}
+
 /** 限流按 IP 聚合：IPv6 收拢到 /64，避免轮换地址后缀绕过登录失败计数 */
 function rateLimitIp(ip) {
   const s = String(ip || '').trim();
   if (!s) return '';
-  if (s.includes(':')) {
-    const heads = s.split(':').filter(Boolean).slice(0, 4);
-    return (heads.join(':') || s) + '::/64';
-  }
-  return s;
+  if (!s.includes(':')) return s;
+  const groups = expandIpv6(s);
+  // 解析失败时按原值兜底，避免把不同来源错误合并到同一个键
+  if (!groups) return s + '::/64';
+  return groups.slice(0, 4).map((g) => g || '0').join(':') + '::/64';
 }
 
 async function checkLoginRate(env, ip) {

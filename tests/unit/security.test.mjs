@@ -91,6 +91,24 @@ test('rateLimitIp 把 IPv6 收拢到 /64，IPv4 保持不变', () => {
   assert.equal(__test.rateLimitIp(''), '');
 });
 
+test('rateLimitIp 对压缩在低位的 IPv6 也按 /64 聚合', () => {
+  // '::' 落在前四组时不能把主机位当前缀：同一 /64 内换地址必须落到同一个键
+  const a = __test.rateLimitIp('2606:4700:4700::1111');
+  const b = __test.rateLimitIp('2606:4700:4700::2222');
+  assert.equal(a, b);
+  assert.equal(a, '2606:4700:4700:0::/64');
+  // 尾部内嵌 IPv4 也按 /64 归一
+  assert.equal(
+    __test.rateLimitIp('::ffff:198.51.100.7'),
+    __test.rateLimitIp('::ffff:198.51.100.8')
+  );
+  // 不同 /64 不能合并
+  assert.notEqual(
+    __test.rateLimitIp('2001:db8:1:2::1'),
+    __test.rateLimitIp('2001:db8:1:3::1')
+  );
+});
+
 test('通知配置 v2 加密带 AAD，换用途解不开', async () => {
   const env = { MASTER_KEY: MASTER };
   const sealed = await __test.nvSeal(env, { token: 'x' }, 'notify/v1/config');
