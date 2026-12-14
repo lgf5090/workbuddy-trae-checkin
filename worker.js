@@ -6156,10 +6156,12 @@ async function recordLoginFailure(env, ip) {
 
   // 全局计数：分布式尝试能绕开单 IP 限制，但绕不开总数。
   // 只告警不冻结——冻结等于给未鉴权攻击者一个「一键把管理员锁在门外」的开关。
+  // 按小时分桶：之前单键每次失败都续期 TTL，持续攻击时 alerted 永远为 true，只会告警一次。
   let globalAlert = false;
   let globalCount = 0;
   try {
-    const gKey = 'ratelimit:login:__global__';
+    const hourBucket = Math.floor(Date.now() / (LOGIN_GLOBAL_WINDOW_SEC * 1000));
+    const gKey = 'ratelimit:login:__global__:' + hourBucket;
     const raw = await env.KV.get(gKey);
     const data = raw ? JSON.parse(raw) : { count: 0, alerted: false };
     data.count = (data.count || 0) + 1;
@@ -6180,13 +6182,40 @@ async function sendAdminAlert(env, title, text) {
   const ch = await notifyChannels(env);
   const jobs = [];
   if (ch.telegram) jobs.push(sendTelegram(ch.telegram, text));
-  if (ch.qq) jobs.push(sendQQ(env, ch.qq, text));
+  if (ch.qq) jobs.push(sendQQ(env, ch.qq, text, { alert: true }));
   if (ch.bark) jobs.push(sendBark(ch.bark, title, text));
   if (ch.email) jobs.push(sendCloudflareEmail(ch.email, title, text));
   if (!jobs.length) return { skipped: true };
   const out = await Promise.allSettled(jobs);
   const errors = out.filter((r) => r.status === 'rejected').map((r) => redactNotifyError(env, String(r.reason && r.reason.message || r.reason)));
   return errors.length ? { errors } : { ok: true };
+}
+
+/**
+ * 登录异常告警（带节流）：未认证请求可以随意触发密码失败，不能让它无限刷通知、
+ * 也不能让它吃掉共享的 QQ 签到通知配额。
+ * - 全局告警由「每小时一次」的 alerted 标志保证；
+ * - 单 IP 锁定告警每 IP 每小时最多一次。
+ */
+async function sendLoginAlertThrottled(env, ctx, ip, rec) {
+  if (!rec || (!rec.ipLocked && !rec.globalAlert)) return;
+  let allow = !!rec.globalAlert;
+  if (!allow && rec.ipLocked) {
+    const k = 'alert:login:' + (rateLimitIp(ip) || 'unknown');
+    if (!env.KV) return;
+    try {
+      if (await env.KV.get(k)) return;
+      await env.KV.put(k, '1', { expirationTtl: 3600 });
+    } catch {
+      return; // 读写字失败就不发，宁可少发也不刷屏
+    }
+    allow = true;
+  }
+  if (!allow) return;
+  const lines = ['控制台登录异常'];
+  if (rec.ipLocked) lines.push('来源 IP 已被锁定 10 分钟：' + (ip || '未知'));
+  if (rec.globalAlert) lines.push('最近 1 小时全局登录失败 ' + rec.globalCount + ' 次（阈值 ' + LOGIN_GLOBAL_MAX + '）');
+  ctx.waitUntil(sendAdminAlert(env, '⚠️ 控制台登录异常', lines.join('\n')).catch(() => {}));
 }
 
 async function clearLoginRate(env, ip) {
@@ -7264,11 +7293,12 @@ async function qqAccessToken(env, cfg) {
   return token;
 }
 
-async function sendQQ(env, cfg, text) {
+async function sendQQ(env, cfg, text, { alert = false } = {}) {
   // QQ 官方机器人：HTTP 主动消息（WebSocket 只用于接收事件，发消息用不上）
   // 官方对主动消息有严格频次限制：默认每天最多 3 条，可用 QQ_DAILY_LIMIT 调整
   text = clipNotifyText(text, 1500);
-  const capKey = 'notify:qq_sent:' + bjDay();
+  // 告警使用独立计数：未认证的登录失败不能吃掉真实签到通知的每日配额
+  const capKey = (alert ? 'notify:qq_alert_sent:' : 'notify:qq_sent:') + bjDay();
   const cap = Math.max(1, Number(env?.QQ_DAILY_LIMIT) || 3);
   const send = async () => {
     let sent = 0;
@@ -7286,7 +7316,7 @@ async function sendQQ(env, cfg, text) {
     try { await env.KV.put(capKey, String(sent + 1), { expirationTtl: 172800 }); } catch { /* 计数失败不影响发送 */ }
   };
   // 计数 + 发送 + 自增放在同一把锁里，避免并发时突破每日上限
-  const locked = await withKvLock(env?.KV, 'qq-cap:' + bjDay(), send, 30000);
+  const locked = await withKvLock(env?.KV, (alert ? 'qq-alert-cap:' : 'qq-cap:') + bjDay(), send, 30000);
   if (locked.busy) throw new Error('QQ 推送正在发送，已跳过本次');
 }
 
@@ -12455,14 +12485,7 @@ export default {
             if (triedPassword) {
               logEvent(env, 'warn', 'login.failed', { ip: rateLimitIp(ip) });
               const rec = await recordLoginFailure(env, ip);
-              if (rec.ipLocked || rec.globalAlert) {
-                const lines = ['控制台登录异常'];
-                if (rec.ipLocked) lines.push('来源 IP 已被锁定 10 分钟：' + (ip || '未知'));
-                if (rec.globalAlert) lines.push('最近 1 小时全局登录失败 ' + rec.globalCount + ' 次（阈值 ' + LOGIN_GLOBAL_MAX + '）');
-                ctx.waitUntil(
-                  sendAdminAlert(env, '⚠️ 控制台登录异常', lines.join('\n')).catch(() => {}),
-                );
-              }
+              await sendLoginAlertThrottled(env, ctx, ip, rec);
             }
             return json({ error: triedPassword ? '登录密码不正确' : '请输入登录密码' }, 401);
           }
