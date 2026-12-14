@@ -88,6 +88,25 @@ test('run-one 只接受绑定路径与请求体的短时 HMAC 令牌，明文 IN
   assert.ok(['error', 'token_dead'].includes(data.state), 'state=' + data.state);
 });
 
+test('无效内部令牌计入登录失败桶，超过阈值后返回 429', async (t) => {
+  const h = await createHarness();
+  t.after(() => h.dispose());
+  const body = JSON.stringify({ id: 'anything' });
+  const bad = 'v1.' + (Date.now() + 60000) + '.AAAA';
+  const post = () => h.fetch('/trae/api/run-one', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'X-Internal-Token': bad,
+      'CF-Connecting-IP': '203.0.113.9',
+    },
+    body,
+  });
+  for (let i = 0; i < 5; i++) assert.equal((await post()).status, 401);
+  // 第 5 次失败已经把该 /32 锁 10 分钟，第 6 次在鉴权前就被限流挡下
+  assert.equal((await post()).status, 429);
+});
+
 test('超限请求体被流式截断，不会先读进内存再丢弃', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());

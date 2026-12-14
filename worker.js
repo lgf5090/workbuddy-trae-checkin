@@ -6222,11 +6222,25 @@ async function guardAdmin(request, env, { allowInternal = false } = {}) {
   const a = await checkAdmin(request, env, { allowInternal });
   if (a.ok) return a;
   const ip = request.headers.get('CF-Connecting-IP') || '';
+  const internalToken = String(request.headers.get('X-Internal-Token') || '').trim();
+  const sessionToken = authToken(request);
+  // 完全没有提交凭据的匿名请求没有可猜的口令：直接 401，不做 KV 限流查询，
+  // 避免每个未认证请求都消耗一次 KV 读（审计第 7 条）。
+  if (!internalToken && !sessionToken) {
+    return { ok: false, res: json({ error: '登录已失效，请重新登录' }, 401) };
+  }
+  // 内部令牌校验的是与登录相同的秘密：失败必须进入同一个失败桶并消耗边缘限流，
+  // 否则 run-one / run-batch 这 8 个入口就是不计数的爆破通道（审计第 6 条）。
+  if (internalToken) {
+    const edge = await edgeLoginLimit(env, ip);
+    if (edge.blocked) return { ok: false, res: json({ error: '登录尝试过多，请稍后重试' }, 429) };
+  }
   const rl = await checkLoginRate(env, ip);
   if (rl.blocked) {
     return { ok: false, res: json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429) };
   }
-  // 会话/内部密钥失败不计入密码错误桶，避免过期标签页或跨站请求锁死管理员。
+  if (internalToken) await recordLoginFailure(env, ip);
+  // 过期标签页/跨站请求带来的无效会话不计入密码错误桶，避免把管理员自己锁在门外。
   return { ok: false, res: json({ error: '登录已失效，请重新登录' }, 401) };
 }
 
