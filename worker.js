@@ -6490,6 +6490,49 @@ async function migrateMasterKey(env, { dryRun = true } = {}) {
     out.platforms[platform] = st;
   }
 
+  // Qoder 控制台保存的设备身份 machine:<region> 也用同一把主密钥封装，
+  // 但不在 acct: 前缀下；不一起迁移的话，换 MASTER_KEY 后设备身份会解密失败并静默回退。
+  {
+    const kv = kvFor(env, 'qoder:');
+    const info = 'qoder-signin/v1/account';
+    const st = { scanned: 0, migrated: 0, skipped: 0, busy: 0, failed: 0 };
+    let cursor;
+    do {
+      const page = await kv.list({ prefix: 'machine:', cursor });
+      for (const k of page.keys) {
+        const name = String(k.name || '');
+        if (!name) continue;
+        st.scanned++;
+        try {
+          if (dryRun) {
+            const raw = await kv.get(name);
+            if (!raw) { st.skipped++; continue; }
+            const opened = await _openRecordWithKeys(keys, info, raw, name);
+            if (opened.key === current) st.skipped++;
+            else st.migrated++;
+            continue;
+          }
+          const locked = await withKvLock(kv, name, async () => {
+            const raw = await kv.get(name);
+            if (!raw) return 'skipped';
+            const opened = await _openRecordWithKeys(keys, info, raw, name);
+            if (opened.key === current) return 'skipped';
+            await kv.put(name, await _sealRecord(current, info, opened.obj, name));
+            return 'migrated';
+          }, 60000);
+          if (locked.busy) st.busy++;
+          else if (locked.value === 'migrated') st.migrated++;
+          else st.skipped++;
+        } catch (e) {
+          st.failed++;
+          out.errors.push({ platform: 'qoder-machine', id: name, error: String((e && e.message) || e).slice(0, 200) });
+        }
+      }
+      cursor = page.list_complete ? null : page.cursor;
+    } while (cursor);
+    out.platforms['qoder-machine'] = st;
+  }
+
   for (const [key, info] of [['config', 'notify/v1/config'], ['qq_token', 'notify/v1/qq-token']]) {
     const raw = await env.KV.get('notify:' + key).catch(() => null);
     if (!raw) continue;
