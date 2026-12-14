@@ -4108,12 +4108,23 @@ async function handleLoginPoll(request, env) {
     if (r.status === 404) {
       sess.poll404 = (Number(sess.poll404) || 0) + 1;
       const key = loginKey(nonce);
+      const expired = sess.poll404 >= 20;
       try {
-        await env.QODER_KV.put(key, await sealRecord(env, sess, key), { expirationTtl: LOGIN_TTL });
+        // 加锁并在写前确认会话还在：并发的成功 poll 可能已删除它，
+        // 不能让 404 分支把已消费的授权会话重新写回来（审计第 18 条）。
+        await withKvLock(env.QODER_KV, 'login:' + nonce, async () => {
+          const latestRaw = await env.QODER_KV.get(key).catch(() => null);
+          if (!latestRaw) return;
+          if (expired) {
+            await env.QODER_KV.delete(key);
+            return;
+          }
+          await env.QODER_KV.put(key, await sealRecord(env, sess, key), { expirationTtl: LOGIN_TTL });
+        }, 15000);
       } catch {
         /* 计数写失败不影响本次轮询 */
       }
-      if (sess.poll404 >= 20) {
+      if (expired) {
         return json({ status: 'expired', error: '授权会话不存在或已过期，请重新添加账号' });
       }
     }
