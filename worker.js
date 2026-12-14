@@ -846,7 +846,8 @@ function makePlatformKit(spec) {
   async function putAccount(env, acct) {
     const key = acctKey(acct.id);
     // 删除后的短 TTL tombstone：正在跑的签到不能把已删除账号重新写回来。
-    const deleted = await kv(env).get(deletedKey(acct.id)).catch(() => null);
+    // 读失败按「已删除」处理：宁可这次不写，也不复活一个刚删掉的账号。
+    const deleted = await kv(env).get(deletedKey(acct.id)).catch(() => '1');
     if (deleted) return false;
     const text = await sealRecord(env, acct, key);
     // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，按 UTF-8 字节数判断，
@@ -855,6 +856,10 @@ function makePlatformKit(spec) {
     const size = () => _enc.encode(JSON.stringify(meta)).length;
     if (size() > 1000) meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
     if (size() > 1000) meta = { ...meta, lastMsg: '' };
+    // 封印（HKDF + AES-GCM）期间可能有人删了这个账号：写回前再确认一次，
+    // 把「读 tombstone → 封印 → 写回」的窗口收窄到最后一次读。
+    const deletedNow = await kv(env).get(deletedKey(acct.id)).catch(() => '1');
+    if (deletedNow) return false;
     await kv(env).put(key, text, { metadata: meta });
     // 维护去重索引：令牌轮换不影响稳定 uid / sessionid；失败不影响账号本身
     if (indexOf) {
@@ -1295,15 +1300,19 @@ function makePlatformKit(spec) {
     if (!body) return json({ error: '请求体JSON格式错误' }, 400);
     const id = String(body.id ?? '').trim();
     if (!id) return json({ error: '缺少 id' }, 400);
-    // 删除前先读旧记录：去重索引要靠它清理，否则下次用同一 uid 添加会被索引误导。
-    // 解不开或损坏也照常删除，清索引失败只是旁路。
-    const old = await getAccount(env, id).catch(() => null);
-    // 先写短 TTL tombstone，再删记录；正在跑的签到写回时会被 putAccount 拒绝。
-    await kv(env).put(deletedKey(id), '1', { expirationTtl: 86400 });
-    await kv(env).delete(acctKey(id));
-    if (indexOf && old) {
-      for (const it of indexOf(old) || []) await indexDelete(env, it.kind, it.value);
-    }
+    // 删除必须与签到共用账号锁：否则在途签到会在 tombstone 读与写回之间把记录复活。
+    const locked = await withAccountLock(env, id, async (old) => {
+      // 删除前先读旧记录：去重索引要靠它清理，否则下次用同一 uid 添加会被索引误导。
+      // 解不开或损坏也照常删除，清索引失败只是旁路。
+      // 先写短 TTL tombstone，再删记录；正在跑的签到写回时会被 putAccount 拒绝。
+      await kv(env).put(deletedKey(id), '1', { expirationTtl: 86400 });
+      await kv(env).delete(acctKey(id));
+      if (indexOf && old) {
+        for (const it of indexOf(old) || []) await indexDelete(env, it.kind, it.value);
+      }
+      return true;
+    });
+    if (locked.busy) return json({ error: '账号正在处理中，请稍后重试' }, 409);
     logEvent(env, 'info', 'accounts.remove', { platform, account: id });
     return json({ ok: true, removed: id });
   }
@@ -1321,13 +1330,16 @@ function makePlatformKit(spec) {
     const failed = [];
     for (const id of ids) {
       try {
-        const old = await getAccount(env, id).catch(() => null);
-        await kv(env).put(deletedKey(id), '1', { expirationTtl: 86400 });
-        await kv(env).delete(acctKey(id));
-        if (indexOf && old) {
-          for (const it of indexOf(old) || []) await indexDelete(env, it.kind, it.value);
-        }
-        removed.push(id);
+        const locked = await withAccountLock(env, id, async (old) => {
+          await kv(env).put(deletedKey(id), '1', { expirationTtl: 86400 });
+          await kv(env).delete(acctKey(id));
+          if (indexOf && old) {
+            for (const it of indexOf(old) || []) await indexDelete(env, it.kind, it.value);
+          }
+          return true;
+        });
+        if (locked.busy) failed.push(id);
+        else removed.push(id);
       } catch {
         failed.push(id);
       }
@@ -6398,6 +6410,9 @@ async function migrateMasterKey(env, { dryRun = true } = {}) {
             const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
             if (opened.key === current) return 'skipped';
             const sealed = await _sealRecord(current, info, opened.obj, 'acct:' + id);
+            // rekey 直接 kv.put，不经过 putAccount：这里必须自己尊重删除 tombstone，
+            // 否则并发删除会被迁移写回复活（审计第 23 条）。读失败按已删除处理。
+            if (await kv.get('deleted:' + id).catch(() => '1')) return 'skipped';
             // 不写旧 metadata：下一次列表会在锁内重读并重建，避免用列表快照覆盖并发状态
             await kv.put('acct:' + id, sealed);
             return 'migrated';
