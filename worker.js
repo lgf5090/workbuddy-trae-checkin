@@ -8986,6 +8986,9 @@ function logout(msg, notifyServer){
   if(notifyServer !== false){
     fetch('/api/logout', { method: 'POST', credentials: 'same-origin' }).catch(function(){});
   }
+  // 退出时顺手清掉旧版本可能残留在 localStorage / sessionStorage 里的管理密码
+  try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
+  try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
   state.tok = '';
   state.tab = 'trae';
   state.data = { trae:null, wb:null, qoder:null, doubao:null, stats:null };
@@ -11481,7 +11484,10 @@ fetch('/api/session', { credentials: 'same-origin' }).then(function(res){
   });
 }).catch(function(){});
 // 旧版本可能把 ADMIN_TOKEN 存在这里，升级后清掉
+// 旧版用 localStorage 持久保存（关掉标签页也不会消失），只删 sessionStorage 会漏掉它，
+// 任何同源脚本仍能读到历史密码；两处都清（审计基础弱点 X-9e7bcc34ad）。
 try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
+try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
 `,
 `
 /* 通知弹窗的绑定放这里：它必须等上面的弹窗 DOM 解析完 */
