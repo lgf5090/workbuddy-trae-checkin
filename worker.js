@@ -5868,13 +5868,28 @@ async function bodyDigest(text) {
 }
 
 async function signSelfToken(env, method, path, bodyText = '', ttlMs = 60000) {
-  const secret = internalSecret(env);
-  if (!secret) return '';
+  const key = await _internalKey(env);
+  if (!key) return '';
   const exp = Date.now() + Math.max(5000, Math.min(Number(ttlMs) || 60000, 300000));
   const msg = 'v1|' + exp + '|' + String(method).toUpperCase() + '|' + String(path) + '|' + (await bodyDigest(bodyText));
-  const key = await crypto.subtle.importKey('raw', _enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, _enc.encode(msg)));
   return 'v1.' + exp + '.' + b64urlEncode(sig);
+}
+
+/** 内部令牌密钥：专用秘密直接用作 HMAC 密钥；回退到人类口令时用 PBKDF2 抬高离线爆破成本 */
+async function _internalKey(env) {
+  const secret = internalSecret(env);
+  if (!secret) return null;
+  const dedicated = String(env.INTERNAL_SECRET || env.SESSION_SECRET || '');
+  const cacheKey = (dedicated ? 'd:' : 'p:') + secret;
+  const cached = _internalKeyCache.get(cacheKey);
+  if (cached) return cached;
+  const key = dedicated
+    ? await crypto.subtle.importKey('raw', _enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
+    : await pbkdf2HmacKey(secret, 'signin-internal-v1', ['sign', 'verify']);
+  if (_internalKeyCache.size > 8) _internalKeyCache.clear();
+  _internalKeyCache.set(cacheKey, key);
+  return key;
 }
 
 async function verifySelfToken(env, request) {
@@ -5892,7 +5907,8 @@ async function verifySelfToken(env, request) {
   const bodyText = await readRawBounded(request.clone(), MAX_BODY_BYTES);
   if (bodyText === null) return false;
   const msg = 'v1|' + parts[1] + '|' + String(request.method || 'GET').toUpperCase() + '|' + url.pathname + '|' + (await bodyDigest(bodyText));
-  const key = await crypto.subtle.importKey('raw', _enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const key = await _internalKey(env);
+  if (!key) return false;
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, _enc.encode(msg)));
   if (!safeEqual(b64urlEncode(sig), parts[2])) return false;
   // 一次性使用：60 秒内同一签名只接受一次，截获的令牌不能重复触发签到。
@@ -5910,6 +5926,18 @@ async function verifySelfToken(env, request) {
 /* ---------------- 短期会话令牌 ---------------- */
 const SESSION_TTL = 12 * 3600; // 12 小时
 const _sessionKeyCache = new Map();
+const _internalKeyCache = new Map();
+
+/** 把人类口令派生成 HMAC 密钥：PBKDF2 抬高离线爆破成本（每 isolate 只算一次） */
+async function pbkdf2HmacKey(secret, salt, usage) {
+  const base = await crypto.subtle.importKey('raw', _enc.encode(secret), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: _enc.encode(salt), iterations: 100000, hash: 'SHA-256' },
+    base,
+    256
+  );
+  return crypto.subtle.importKey('raw', new Uint8Array(bits), { name: 'HMAC', hash: 'SHA-256' }, false, usage);
+}
 
 function authToken(request) {
   let secure = true;
@@ -5955,15 +5983,31 @@ function sessionCookie(token, { maxAge = SESSION_TTL, secure = true, clear = fal
 }
 
 async function _sessionKey(env) {
-  // 换 ADMIN_TOKEN 即可让所有旧会话失效；SESSION_SECRET 可单独轮换
-  const raw = String(env.SESSION_SECRET || env.ADMIN_TOKEN || env.MASTER_KEY || '');
-  if (!raw) throw new Error('未配置 SESSION_SECRET / ADMIN_TOKEN / MASTER_KEY，无法签发或校验会话');
-  const cached = _sessionKeyCache.get(raw);
+  // 会话密钥绑定当前登录口令：换 ADMIN_TOKEN 或 SESSION_SECRET 都会让旧会话立即失效。
+  // 只有 SESSION_SECRET 时把 ADMIN_TOKEN 一起绑定；只剩人类口令时用 PBKDF2 派生，
+  // 避免拿到一枚 Cookie 就能离线快速枚举控制台密码。
+  const sessionSecret = String(env.SESSION_SECRET || '');
+  const adminToken = String(env.ADMIN_TOKEN || '');
+  const masterKey = String(env.MASTER_KEY || '');
+  const material = sessionSecret
+    ? 's1:' + sessionSecret + '\u0000' + adminToken
+    : adminToken
+      ? 'p1:' + adminToken
+      : masterKey
+        ? 'm1:' + masterKey
+        : '';
+  if (!material) throw new Error('未配置 SESSION_SECRET / ADMIN_TOKEN / MASTER_KEY，无法签发或校验会话');
+  const cached = _sessionKeyCache.get(material);
   if (cached) return cached;
-  const digest = await crypto.subtle.digest('SHA-256', _enc.encode(raw));
-  const key = await crypto.subtle.importKey('raw', digest, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  let key;
+  if (material.startsWith('p1:')) {
+    key = await pbkdf2HmacKey(adminToken, 'signin-session-v1', ['sign', 'verify']);
+  } else {
+    const digest = await crypto.subtle.digest('SHA-256', _enc.encode(material));
+    key = await crypto.subtle.importKey('raw', digest, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  }
   if (_sessionKeyCache.size > 8) _sessionKeyCache.clear();
-  _sessionKeyCache.set(raw, key);
+  _sessionKeyCache.set(material, key);
   return key;
 }
 

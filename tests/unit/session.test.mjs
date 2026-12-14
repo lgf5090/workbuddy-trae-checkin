@@ -34,3 +34,18 @@ test('登出水位让旧会话失效，新会话仍有效', async () => {
   const fresh = await __test.signSession(env, 60);
   assert.equal(await __test.verifySession(env, fresh.token), true);
 });
+
+test('轮换 ADMIN_TOKEN 让已签发会话立即失效（配置了 SESSION_SECRET）', async () => {
+  const before = { SESSION_SECRET: 'session-secret', ADMIN_TOKEN: 'password-one' };
+  const s = await __test.signSession(before, 60);
+  assert.equal(await __test.verifySession(before, s.token), true);
+  const after = { SESSION_SECRET: 'session-secret', ADMIN_TOKEN: 'password-two' };
+  assert.equal(await __test.verifySession(after, s.token), false);
+});
+
+test('只有 ADMIN_TOKEN 时会话密钥随口令轮换失效', async () => {
+  const env = { ADMIN_TOKEN: 'only-password-a' };
+  const s = await __test.signSession(env, 60);
+  assert.equal(await __test.verifySession(env, s.token), true);
+  assert.equal(await __test.verifySession({ ADMIN_TOKEN: 'only-password-b' }, s.token), false);
+});
