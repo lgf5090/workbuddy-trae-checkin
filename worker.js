@@ -8450,8 +8450,8 @@ const PAGE_CSS = `
   .auth-platforms{display:flex;flex-wrap:wrap;gap:8px;margin-top:28px}
   .plat-chip{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 10px;border:1px solid var(--line);
     border-radius:999px;background:var(--surface);font-size:12px;font-weight:500;color:var(--dim)}
-  .plat-chip .plat-icon{margin:0;width:18px;height:18px;border-radius:5px}
-  .plat-chip .plat-icon svg{width:12px;height:12px}
+  .plat-chip .plat-icon{margin:0;width:20px;height:20px;border-radius:5px}
+  .plat-chip .plat-icon svg{width:100%;height:100%}
   .login-card{width:100%;max-width:400px;justify-self:end;padding:28px;background:var(--surface);
     border:1px solid var(--line);border-radius:14px;box-shadow:var(--sh-2)}
   .auth-card-title{margin:0;font-size:18px;font-weight:650;letter-spacing:-.02em}
@@ -8600,8 +8600,8 @@ const PAGE_CSS = `
     stroke-linecap:round;stroke-linejoin:round}
   .bottom-item .bi-ico{display:grid;place-items:center;height:26px;width:44px;border-radius:999px;
     transition:background .15s}
-  .bottom-item .plat-icon{width:22px;height:22px;border-radius:7px;margin:0}
-  .bottom-item .plat-icon svg{width:14px;height:14px}
+  .bottom-item .plat-icon{width:24px;height:24px;border-radius:7px;margin:0}
+  .bottom-item .plat-icon svg{width:100%;height:100%}
   .bottom-item:hover{background:transparent;border-color:transparent;color:var(--dim);transform:none;box-shadow:none}
   .bottom-item.on{color:var(--txt);font-weight:600}
   .bottom-item.on .bi-ico{background:var(--muted)}
@@ -9110,19 +9110,11 @@ const PAGE_CSS = `
   }
 
   /* 平台图标 */
+  /* 平台图标：彩色 SVG，容器只负责尺寸与圆角 */
   .plat-icon{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;
-    border-radius:5px;flex:0 0 auto;vertical-align:-4px;margin-right:2px}
-  .plat-icon svg{width:13px;height:13px}
-  .plat-icon.pi-trae{background:color-mix(in srgb,var(--c-trae) 12%,transparent)}
-  .plat-icon.pi-trae svg{stroke:var(--c-trae);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-  .plat-icon.pi-wb{background:color-mix(in srgb,var(--c-wb) 12%,transparent)}
-  .plat-icon.pi-wb svg{stroke:var(--c-wb);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-  .plat-icon.pi-qoder{background:color-mix(in srgb,var(--c-qoder) 12%,transparent)}
-  .plat-icon.pi-qoder svg{stroke:var(--c-qoder);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-  .plat-icon.pi-doubao{background:color-mix(in srgb,var(--c-doubao) 12%,transparent)}
-  .plat-icon.pi-doubao svg{stroke:var(--c-doubao);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-  .tab .plat-icon{width:17px;height:17px;border-radius:4px;margin-right:3px}
-  .tab .plat-icon svg{width:11px;height:11px}
+    border-radius:5px;flex:0 0 auto;vertical-align:-4px;overflow:hidden}
+  .plat-icon svg{display:block;width:100%;height:100%}
+  .tab .plat-icon{width:19px;height:19px;border-radius:5px;margin-right:3px}
 
   /* 右键菜单 */
   .ctx-menu{position:fixed;z-index:150;min-width:184px;padding:5px;background:var(--popover);
@@ -12470,6 +12462,34 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
 `,
 ].join('\n');
 
+/* 平台图标：按截图重绘的近似版本，viewBox 0 0 120 120，可无损缩放。
+   豆包图标的 clipPath 需要唯一 id，三个使用位置各传一个 uid，避免重复 id。 */
+const PLATFORM_ICON_SVGS = {
+  trae: '<svg viewBox="0 0 120 120"><rect x="4" y="4" width="112" height="112" rx="26" fill="#FFFFFF" stroke="#D5D8DD" stroke-width="1"/><rect x="24" y="34" width="72" height="52" rx="11" fill="#111111"/><rect x="33" y="43" width="54" height="34" rx="6" fill="none" stroke="#FFFFFF" stroke-width="3"/><circle cx="49" cy="60" r="4.5" fill="#FFFFFF"/><circle cx="71" cy="60" r="4.5" fill="#FFFFFF"/></svg>',
+  wb: '<svg viewBox="0 0 120 120"><path d="M16 42 Q14 18 32 22 L48 33 Q60 30 72 33 L88 22 Q106 18 104 42 L104 78 Q104 104 78 104 L42 104 Q16 104 16 78 Z" fill="#1FC98F"/><rect x="28" y="50" width="64" height="44" rx="22" fill="#0E9F6E"/><ellipse cx="46" cy="70" rx="6" ry="9" fill="#FFFFFF"/><ellipse cx="74" cy="70" rx="6" ry="9" fill="#FFFFFF"/><ellipse cx="60" cy="84" rx="5" ry="3" fill="#FFFFFF"/></svg>',
+  qoder: '<svg viewBox="0 0 120 120"><rect x="4" y="4" width="112" height="112" rx="26" fill="#FFFFFF" stroke="#D5D8DD" stroke-width="1"/><rect x="30" y="32" width="44" height="54" rx="22" transform="rotate(-22 52 59)" fill="none" stroke="#111111" stroke-width="6"/><circle cx="68" cy="64" r="22" fill="none" stroke="#111111" stroke-width="6"/></svg>'
+};
+
+function platformIconSvg(key, uid) {
+  if (key !== 'doubao') return PLATFORM_ICON_SVGS[key] || '';
+  const clip = 'dbclip-' + (uid || 'default');
+  return '<svg viewBox="0 0 120 120">'
+    + '<defs><clipPath id="' + clip + '"><circle cx="60" cy="60" r="56"/></clipPath></defs>'
+    + '<circle cx="60" cy="60" r="56" fill="#CDE4FA"/>'
+    + '<g clip-path="url(#' + clip + ')">'
+    + '<ellipse cx="60" cy="54" rx="32" ry="34" fill="#2B2326"/>'
+    + '<rect x="28" y="54" width="12" height="40" rx="6" fill="#2B2326"/>'
+    + '<rect x="80" y="54" width="12" height="40" rx="6" fill="#2B2326"/>'
+    + '<path d="M22 124 Q24 90 60 88 Q96 90 98 124 Z" fill="#1C1C1E"/>'
+    + '<rect x="53" y="76" width="14" height="14" fill="#F6D9C8"/>'
+    + '<ellipse cx="60" cy="58" rx="23" ry="26" fill="#F6D9C8"/>'
+    + '<path d="M36 54 Q38 30 62 30 Q84 32 84 54 Q72 40 54 44 Q42 46 36 54 Z" fill="#2B2326"/>'
+    + '<circle cx="51" cy="62" r="2.6" fill="#2B2326"/>'
+    + '<circle cx="69" cy="62" r="2.6" fill="#2B2326"/>'
+    + '<path d="M54 72 Q60 77 66 72" fill="none" stroke="#B5655A" stroke-width="2" stroke-linecap="round"/>'
+    + '</g></svg>';
+}
+
 const PAGE_HTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -12504,10 +12524,10 @@ const PAGE_HTML = `<!DOCTYPE html>
           <li><svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>凭据加密存储，数据只留在你自己的 Cloudflare KV</li>
         </ul>
         <div class="auth-platforms" aria-label="支持的平台">
-          <span class="plat-chip"><i class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></i>Trae</span>
-          <span class="plat-chip"><i class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></i>WorkBuddy</span>
-          <span class="plat-chip"><i class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></i>Qoder</span>
-          <span class="plat-chip"><i class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></i>豆包</span>
+          <span class="plat-chip"><i class="plat-icon">${platformIconSvg('trae', 'login')}</i>Trae</span>
+          <span class="plat-chip"><i class="plat-icon">${platformIconSvg('wb', 'login')}</i>WorkBuddy</span>
+          <span class="plat-chip"><i class="plat-icon">${platformIconSvg('qoder', 'login')}</i>Qoder</span>
+          <span class="plat-chip"><i class="plat-icon">${platformIconSvg('doubao', 'login')}</i>豆包</span>
         </div>
       </section>
 
@@ -12545,19 +12565,19 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="nav-group">
             <p class="nav-label">平台</p>
             <button class="tab nav-item on" data-tab="trae" title="Trae" aria-controls="panel-trae">
-              <span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span>
+              <span class="plat-icon">${platformIconSvg('trae', 'side')}</span>
               <span class="nav-text">Trae</span><b class="nav-count" id="cntTrae" aria-label="已签数量">0</b>
             </button>
             <button class="tab nav-item" data-tab="wb" title="WorkBuddy" aria-controls="panel-wb">
-              <span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+              <span class="plat-icon">${platformIconSvg('wb', 'side')}</span>
               <span class="nav-text">WorkBuddy</span><b class="nav-count" id="cntWb" aria-label="已签数量">0</b>
             </button>
             <button class="tab nav-item" data-tab="qoder" title="Qoder" aria-controls="panel-qoder">
-              <span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>
+              <span class="plat-icon">${platformIconSvg('qoder', 'side')}</span>
               <span class="nav-text">Qoder</span><b class="nav-count" id="cntQoder" aria-label="已签数量">0</b>
             </button>
             <button class="tab nav-item" data-tab="doubao" title="豆包" aria-controls="panel-doubao">
-              <span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>
+              <span class="plat-icon">${platformIconSvg('doubao', 'side')}</span>
               <span class="nav-text">豆包</span><b class="nav-count" id="cntDoubao" aria-label="已签数量">0</b>
             </button>
             <button class="tab nav-item" data-tab="stats" title="积分统计" aria-controls="panel-stats">
@@ -12885,19 +12905,19 @@ const PAGE_HTML = `<!DOCTYPE html>
 
     <nav class="bottom-nav" aria-label="平台快捷导航">
       <button class="bottom-item on" data-tab="trae" title="Trae" aria-controls="panel-trae">
-        <span class="bi-ico"><span class="plat-icon pi-trae"><svg viewBox="0 0 24 24"><path d="M8 3L4 7l4 4"/><path d="M16 3l4 4-4 4"/><path d="M14 3l-4 18"/></svg></span></span>
+        <span class="bi-ico"><span class="plat-icon">${platformIconSvg('trae', 'bottom')}</span></span>
         <span>Trae</span>
       </button>
       <button class="bottom-item" data-tab="wb" title="WorkBuddy" aria-controls="panel-wb">
-        <span class="bi-ico"><span class="plat-icon pi-wb"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span></span>
+        <span class="bi-ico"><span class="plat-icon">${platformIconSvg('wb', 'bottom')}</span></span>
         <span>WorkBuddy</span>
       </button>
       <button class="bottom-item" data-tab="qoder" title="Qoder" aria-controls="panel-qoder">
-        <span class="bi-ico"><span class="plat-icon pi-qoder"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span></span>
+        <span class="bi-ico"><span class="plat-icon">${platformIconSvg('qoder', 'bottom')}</span></span>
         <span>Qoder</span>
       </button>
       <button class="bottom-item" data-tab="doubao" title="豆包" aria-controls="panel-doubao">
-        <span class="bi-ico"><span class="plat-icon pi-doubao"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span></span>
+        <span class="bi-ico"><span class="plat-icon">${platformIconSvg('doubao', 'bottom')}</span></span>
         <span>豆包</span>
       </button>
       <button class="bottom-item" data-tab="stats" title="积分统计" aria-controls="panel-stats">
