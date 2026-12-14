@@ -8637,29 +8637,55 @@ const PAGE_CSS = `
   }
 
   /* ==========================================================================
-     布局与卡片
+     页面标题、面板与卡片
      ========================================================================== */
-  .grid{display:grid;gap:20px;grid-template-columns:minmax(0,1fr) clamp(320px,30vw,400px);align-items:start}
-  .col{display:grid;gap:20px;min-width:0}
+  .panel{min-width:0}
+  .page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px}
+  .page-head-text{min-width:0}
+  .page-head-text h2{margin:0;font-size:20px;line-height:1.3;font-weight:650;letter-spacing:-.02em}
+  .page-head-text p{margin:4px 0 0;font-size:12.5px;color:var(--dim);max-width:72ch}
+  .page-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+  .page-actions button{height:34px;font-size:12.5px;padding:0 12px}
+  .page-err{margin:0 0 14px}
+  .page-err:empty{display:none}
+  .panel-grid{display:grid;gap:20px;grid-template-columns:minmax(0,1fr) 340px;align-items:start}
+  .side-col{display:grid;gap:20px;min-width:0}
   .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:20px;
         box-shadow:var(--sh-1);min-width:0}
-  .card.actions{gap:10px;padding:14px 16px}
   .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+  .card-head h3{margin:0;font-size:14px;letter-spacing:-.005em;color:var(--txt);font-weight:600}
   .card-head h2{margin:0;font-size:14px;letter-spacing:-.005em;color:var(--txt);font-weight:600}
   .card-head .meta{font-family:var(--mono);font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums}
-  .actions{display:flex;flex-wrap:wrap;align-items:center;gap:9px}
-  .actions .err{flex:1 1 100%;margin-top:2px}
+  .table-card{padding:0;overflow:hidden}
+  .table-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px 18px 0}
+  .table-title{min-width:0}
+  .table-title h3{margin:0;font-size:14px;font-weight:600;letter-spacing:-.005em}
+  .table-title p{margin:3px 0 0;font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums}
+  .table-tools{display:flex;align-items:center;gap:10px;padding:12px 18px 14px}
+  .table-tools .list-count{margin-left:auto}
+  .search-field{position:relative;flex:1;min-width:0;max-width:360px}
+  .search-field svg{position:absolute;left:10px;top:50%;transform:translateY(-50%);width:14px;height:14px;
+    fill:none;stroke:var(--dim);stroke-width:2;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+  .search-field input{height:34px;padding-left:32px;font-size:13px}
+  .side-card{padding:18px}
+  .side-card .card-head{margin-bottom:12px}
+  .side-card .hint{margin-top:10px}
+  .badge-soft{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;
+    background:var(--muted);color:var(--dim);font-size:10.5px;font-weight:500;border:1px solid var(--line)}
+  .block{width:100%}
+  .side-note{margin-top:12px;padding-top:12px;border-top:1px dashed var(--line);
+    font-size:11.5px;line-height:1.65;color:var(--dim)}
+  .side-note + .side-note{margin-top:8px;padding-top:0;border-top:0}
+  .side-sep{height:1px;background:var(--line);margin:14px 0}
 
   /* ==========================================================================
      数据表（shadcn data-table 风格，第三批继续重构结构）
      ========================================================================== */
-  .list{min-width:0;overflow-x:auto;border-radius:8px}
+  .list{min-width:0;overflow-x:auto}
   .list table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}
   .list thead th{background:var(--muted);color:var(--dim);text-align:left;padding:9px 10px;
     font-size:12px;font-weight:500;letter-spacing:0;text-transform:none;white-space:nowrap;
     border-bottom:1px solid var(--line);user-select:none;position:relative}
-  .list thead th:first-child{border-radius:8px 0 0 8px}
-  .list thead th:last-child{border-radius:0 8px 8px 0}
   .list th.sortable{cursor:pointer;transition:color .15s,background .15s}
   .list th.sortable:hover{color:var(--txt);background:var(--accent)}
   .list th .sort-icon{display:inline-block;width:13px;height:13px;vertical-align:-2px;margin-left:3px;
@@ -8690,17 +8716,17 @@ const PAGE_CSS = `
   .list .lab-edit{font:inherit;font-weight:550;font-size:13px;padding:4px 8px;width:auto;min-width:130px;
                   max-width:210px;border:1px solid var(--txt);border-radius:6px;background:var(--surface);
                   color:var(--txt);box-shadow:0 0 0 3px var(--ring);outline:none}
-  .list .thint{color:var(--dim);font-size:11.5px;margin:10px 2px 0}
-  .list-tools{display:flex;gap:8px;align-items:center;margin:0 0 12px}
-  .list-tools input{flex:1;min-width:0;height:34px;font-size:13px}
+  .list .thint{color:var(--dim);font-size:11.5px;margin:0;padding:0 18px 16px}
   .sort-sel{display:none;flex:0 0 auto;height:34px;font-size:12.5px;max-width:46%}
-  @media (max-width:640px){ .sort-sel{display:inline-block} }
   .list-count{color:var(--dim);font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
-  .pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:12px;font-size:12px;color:var(--dim)}
+  .pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;font-size:12px;color:var(--dim)}
+  .list .pager{margin:0;padding:12px 18px 16px;border-top:1px solid var(--line)}
   .pager button{height:30px;padding:0 11px;font-size:12.5px;font-weight:500;box-shadow:none}
   tr.off td{opacity:.6}
-  .bulk-bar{display:flex;align-items:center;gap:9px;padding:8px 10px;margin:0 0 10px;
+  .bulk-bar{display:flex;align-items:center;gap:9px;padding:8px 10px;
             background:var(--muted);border:1px solid var(--line);border-radius:8px;font-size:12.5px}
+  .list .bulk-bar{margin:0 18px 12px}
+  .list > .err{margin:0 18px 12px;max-height:none}
   .bulk-bar[hidden]{display:none}
   .bulk-bar .cnt{color:var(--txt);flex:1;font-weight:500}
   .bulk-bar button{height:30px;font-size:12.5px;box-shadow:none}
@@ -8732,6 +8758,20 @@ const PAGE_CSS = `
   .list td.ops{white-space:nowrap}
   .list td.ops button{padding:0 8px}
   .list td.ops button + button{margin-left:2px}
+  .op-t{display:inline}
+  @media (max-width:1600px) and (min-width:1101px){
+    /* 桌面窄屏：次要行操作收成纯图标，避免表格被撑出横向滚动 */
+    .list td.ops button[data-bal] .op-t,
+    .list td.ops button[data-info] .op-t,
+    .list td.ops button[data-machine] .op-t,
+    .list td.ops button[data-cookie] .op-t,
+    .list td.ops button[data-mode] .op-t{display:none}
+    .list td.ops button[data-bal],
+    .list td.ops button[data-info],
+    .list td.ops button[data-machine],
+    .list td.ops button[data-cookie],
+    .list td.ops button[data-mode]{padding:0 7px}
+  }
   .list table button.go{background:var(--pri);border-color:var(--pri);color:var(--pri-ink)}
   .list table button.go:hover{background:var(--pri);border-color:var(--pri);color:var(--pri-ink);opacity:.88}
   .list table button.go:disabled{background:var(--muted);border-color:transparent;color:var(--dim);opacity:1;cursor:not-allowed}
@@ -8847,14 +8887,18 @@ const PAGE_CSS = `
     .list th,.list td{padding-left:8px;padding-right:8px}
     .list td.ops button{padding:0 7px;font-size:11.5px}
   }
-  @media (max-width:1360px){
-    .grid{grid-template-columns:minmax(0,1fr)}
+  @media (max-width:1500px){
+    .panel-grid{grid-template-columns:minmax(0,1fr)}
+    .side-col{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
   }
-  @media (max-width:640px){
-    #loginView{min-height:auto;padding:40px 0}
+  @media (max-width:1180px){
+    .header-actions .chip{display:none}
+  }
+  @media (max-width:1100px){
+    .sort-sel{display:inline-block}
     .list table,.list tbody,.list tr,.list td{display:block}
     .list thead{display:none}
-    .list tbody{display:grid;gap:10px}
+    .list tbody{display:grid;gap:10px;padding:0 18px 16px}
     .list tr{position:relative;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
     .list tr:hover{background:var(--surface)}
     .list td{display:flex;align-items:center;justify-content:space-between;gap:14px;
@@ -8868,6 +8912,17 @@ const PAGE_CSS = `
     .list td.st>div{flex:1 1 100%;text-align:right;margin-top:4px}
     .list td.ops{flex-wrap:wrap;justify-content:flex-end;gap:6px;padding-top:10px}
     .list td.ops button + button{margin-left:0}
+    .list > .err,.list .bulk-bar{margin-left:18px;margin-right:18px}
+    .list .pager{border-top:0;padding-top:0}
+  }
+  @media (max-width:640px){
+    #loginView{min-height:auto;padding:40px 0}
+    .page-head-text h2{font-size:18px}
+    .page-actions{width:100%}
+    .page-actions button{flex:1 1 auto}
+    .table-head,.table-tools{padding-left:14px;padding-right:14px}
+    .list tbody{padding-left:14px;padding-right:14px}
+    .list .thint{padding-left:14px;padding-right:14px}
   }
 
   /* ==========================================================================
@@ -9146,15 +9201,15 @@ function opsHtmlDoubao(a){
   const off = a.enabled === false;
   return '<button class="go" data-one="doubao|' + id + '|0"'
     + (signed || off ? ' disabled title="' + (off ? '账号已停用，请先启用' : '今日已完成，点「重签」可强制再查一次') + '"' : '')
-    + '>' + ICON_CHECK + (a.autoClaim ? (off ? '停用' : signed ? '已签' : '签到') : (off ? '停用' : '查询')) + '</button>'
+    + '>' + ICON_CHECK + '<span class="op-t">' + (a.autoClaim ? (off ? '停用' : signed ? '已签' : '签到') : (off ? '停用' : '查询')) + '</span></button>'
     + (a.autoClaim ? '<button class="re" data-one="doubao|' + id + '|1"'
       + (off ? ' disabled title="账号已停用，请先启用"' : ' title="忽略今日已签重新查询；今天已尝试领取则不会重复提交"')
-      + '>' + ICON_REFRESH + '重签</button>' : '')
-    + '<button data-cookie="' + id + '" title="更新 Cookie">' + ICON_COOKIE + 'Cookie</button>'
+      + '>' + ICON_REFRESH + '<span class="op-t">重签</span></button>' : '')
+    + '<button data-cookie="' + id + '" title="更新 Cookie">' + ICON_COOKIE + '<span class="op-t">Cookie</span></button>'
     + '<button data-mode="' + id + '" data-on="' + (a.autoClaim ? '1' : '0') + '" title="切换自动领取">'
-      + ICON_TOGGLE + (a.autoClaim ? '自动：开' : '自动：关') + '</button>'
-    + '<button data-bal="doubao|' + id + '" title="查询活动里带的最新余额（只读，不会领取）">' + ICON_BAL + '查余额</button>'
-    + '<button data-info="doubao|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
+      + ICON_TOGGLE + '<span class="op-t">' + (a.autoClaim ? '自动：开' : '自动：关') + '</span></button>'
+    + '<button data-bal="doubao|' + id + '" title="查询活动里带的最新余额（只读，不会领取）">' + ICON_BAL + '<span class="op-t">查余额</span></button>'
+    + '<button data-info="doubao|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '<span class="op-t">信息</span></button>'
     + '<button data-more="doubao|' + id + '" title="更多操作（含删除，触屏/键盘可用）" aria-label="更多操作">⋯</button>';
 }
 
@@ -9311,7 +9366,7 @@ function opsHtml(p, a){
         : a.machine && a.machine.configured
           ? '这个账号正在共用本地区的默认设备身份，国际版同一天只会有一个账号领到；点这里单独配一份'
           : '这个账号还没有设备身份，点这里单独配一份（国际版必需）') + '">'
-      + ICON_MACHINE + '设备身份</button>'
+      + ICON_MACHINE + '<span class="op-t">设备身份</span></button>'
     : '';
   const balText = (p === 'wb' || p === 'qoder') ? '刷新' : '查余额';
   const balTitle = p === 'wb'
@@ -9321,12 +9376,12 @@ function opsHtml(p, a){
       : '查询平台最新余额（只读，不会签到）';
   return '<button class="go" data-one="' + p + '|' + id + '|0"'
     + (signed || off ? ' disabled title="' + (off ? '账号已停用，请先启用' : '今日已签，点「重签」可强制再提交一次') + '"' : ' title="只签这个账号，已签会跳过"')
-    + '>' + ICON_CHECK + (off ? '停用' : signed ? '已签' : '签到') + '</button>'
+    + '>' + ICON_CHECK + '<span class="op-t">' + (off ? '停用' : signed ? '已签' : '签到') + '</span></button>'
     + '<button class="re" data-one="' + p + '|' + id + '|1"'
-    + (off ? ' disabled title="账号已停用，请先启用"' : ' title="忽略今日已签，重新提交一次"') + '>' + ICON_REFRESH + '重签</button>'
+    + (off ? ' disabled title="账号已停用，请先启用"' : ' title="忽略今日已签，重新提交一次"') + '>' + ICON_REFRESH + '<span class="op-t">重签</span></button>'
     + machine
-    + '<button data-bal="' + p + '|' + id + '" title="' + balTitle + '">' + ICON_BAL + balText + '</button>'
-    + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '信息</button>'
+    + '<button data-bal="' + p + '|' + id + '" title="' + balTitle + '">' + ICON_BAL + '<span class="op-t">' + balText + '</span></button>'
+    + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '<span class="op-t">信息</span></button>'
     + '<button data-more="' + p + '|' + id + '" title="更多操作（含删除，触屏/键盘可用）" aria-label="更多操作">⋯</button>';
 }
 
@@ -12172,7 +12227,7 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   let mode = '';
   try { mode = String(localStorage.getItem(KEY) || ''); } catch(e){}
   if(mode !== 'icon' && mode !== 'expanded'){
-    mode = (mq && !mq.matches) ? 'expanded' : (window.innerWidth < 1200 ? 'icon' : 'expanded');
+    mode = (mq && !mq.matches) ? 'expanded' : (window.innerWidth < 1360 ? 'icon' : 'expanded');
   }
   app.setAttribute('data-sidebar', mode);
 
@@ -12470,130 +12525,203 @@ const PAGE_HTML = `<!DOCTYPE html>
         <div class="content">
 
     <section class="panel" id="panel-trae">
-      <div class="grid">
-        <div class="col">
-          <div class="card actions">
-            <button class="pri" data-run="trae" title="已签的账号会自动跳过">立即签到</button>
-            <button data-run-force="trae" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
-            <button data-refresh="trae">刷新</button>
-            <button data-enable-all="trae" data-on="1" title="启用 Trae 全部账号">全部启用</button>
-            <button data-enable-all="trae" data-on="0" title="停用 Trae 全部账号（下次签到跳过）">全部停用</button>
-            <div class="err" id="err-trae"></div>
-          </div>
-          <div class="card">
-            <div class="card-head"><h2>Trae 账号</h2><span class="meta" id="lastRun-trae">—</span></div>
-            <div class="list-tools"><input data-search="trae" placeholder="搜索备注 / ID / 状态" aria-label="搜索 Trae 账号"><span class="list-count" id="cntFilter-trae"></span><select data-sortsel="trae" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select></div>
-            <div class="list" id="list-trae"><div class="empty">加载中…</div></div>
-          </div>
+      <div class="page-head">
+        <div class="page-head-text">
+          <h2>Trae</h2>
+          <p>抖音扫码添加账号，每日自动签到领取积分；失败的账号会保留上一次错误信息。</p>
         </div>
-        <div class="col">
-          <div class="card">
-            <div class="card-head"><h2>扫码登录 · Trae</h2></div>
-            <div class="row">
-              <button class="pri" id="traeQr">添加账号</button>
+        <div class="page-actions">
+          <button class="ghost" data-refresh="trae" title="重新加载账号列表">刷新</button>
+          <button class="ghost" data-enable-all="trae" data-on="1" title="启用 Trae 全部账号">全部启用</button>
+          <button class="ghost" data-enable-all="trae" data-on="0" title="停用 Trae 全部账号（下次签到跳过）">全部停用</button>
+          <button data-run-force="trae" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
+          <button class="pri" data-run="trae" title="已签的账号会自动跳过">
+            <svg class="ico-lg" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>立即签到
+          </button>
+        </div>
+      </div>
+      <div class="err page-err" id="err-trae"></div>
+
+      <div class="panel-grid">
+        <div class="card table-card">
+          <div class="table-head">
+            <div class="table-title">
+              <h3>账号列表</h3>
+              <p>最近运行 <span id="lastRun-trae">—</span></p>
             </div>
+          </div>
+          <div class="table-tools">
+            <div class="search-field">
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+              <input data-search="trae" placeholder="搜索备注 / ID / 状态" aria-label="搜索 Trae 账号">
+            </div>
+            <span class="list-count" id="cntFilter-trae"></span>
+            <select data-sortsel="trae" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select>
+          </div>
+          <div class="list" id="list-trae"><div class="empty">加载中…</div></div>
+        </div>
+
+        <aside class="side-col">
+          <div class="card side-card">
+            <div class="card-head"><h3>扫码登录</h3><span class="badge-soft">国内版</span></div>
+            <button class="pri block" id="traeQr">添加账号</button>
             <div class="hint" id="traeQrStatus">点按钮打开官方登录页，用抖音扫码。登录完成后浏览器会停在一个打不开的本地页面，把地址栏里的整段链接复制过来即可。</div>
             <div id="traeQrFallback" class="mt10">
               <input id="traeQrUrl" aria-label="Trae 回调地址" placeholder="粘贴登录后地址栏的整段链接（127.0.0.1:17388/…）">
-              <div class="row" class="mt8">
-                <button id="traeQrClaim">绑定账号</button>
-              </div>
+              <button class="block mt8" id="traeQrClaim">绑定账号</button>
               <div class="err" id="traeQrErr"></div>
             </div>
-            <div class="hint">扫码走官网抖音授权，设备密钥由本服务现场生成并加密保存。全程无需在本机安装或运行任何东西。</div>
-            <div class="hint">只支持国内版：Trae 国际版（trae.ai）目前没有每日签到领积分活动，接进来也没有可领的东西。</div>
+            <div class="side-note">扫码走官网抖音授权，设备密钥由本服务现场生成并加密保存，全程无需在本机安装任何东西。</div>
+            <div class="side-note">只支持国内版：Trae 国际版（trae.ai）目前没有每日签到领积分活动。</div>
           </div>
-        </div>
+        </aside>
       </div>
     </section>
 
     <section class="panel" id="panel-wb" hidden>
-      <div class="grid">
-        <div class="col">
-          <div class="card actions">
-            <button class="pri" data-run="wb" title="已签的账号会自动跳过">立即签到</button>
-            <button data-run-force="wb" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
-            <button data-refresh="wb">刷新</button>
-            <button data-enable-all="wb" data-on="1" title="启用 WorkBuddy 全部账号">全部启用</button>
-            <button data-enable-all="wb" data-on="0" title="停用 WorkBuddy 全部账号（下次签到跳过）">全部停用</button>
-            <div class="err" id="err-wb"></div>
-          </div>
-          <div class="card">
-            <div class="card-head"><h2>WorkBuddy 账号</h2><span class="meta" id="lastRun-wb">—</span></div>
-            <div class="list-tools"><input data-search="wb" placeholder="搜索备注 / ID / 状态" aria-label="搜索 WorkBuddy 账号"><span class="list-count" id="cntFilter-wb"></span><select data-sortsel="wb" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select></div>
-            <div class="list" id="list-wb"><div class="empty">加载中…</div></div>
-          </div>
+      <div class="page-head">
+        <div class="page-head-text">
+          <h2>WorkBuddy</h2>
+          <p>国内版微信扫码、国际版账号登录；两个版本账号独立，签到接口同构。</p>
         </div>
-        <div class="col">
-          <div class="card">
-            <div class="card-head"><h2>扫码登录 · WorkBuddy</h2></div>
-            <div class="row">
-              <select class="sel" id="wbRegion" aria-label="WorkBuddy 版本">
-                <option value="cn">国内版</option>
-                <option value="intl">国际版</option>
-              </select>
-              <button class="pri" id="wbQr">添加账号</button>
+        <div class="page-actions">
+          <button class="ghost" data-refresh="wb" title="重新加载账号列表">刷新</button>
+          <button class="ghost" data-enable-all="wb" data-on="1" title="启用 WorkBuddy 全部账号">全部启用</button>
+          <button class="ghost" data-enable-all="wb" data-on="0" title="停用 WorkBuddy 全部账号（下次签到跳过）">全部停用</button>
+          <button data-run-force="wb" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
+          <button class="pri" data-run="wb" title="已签的账号会自动跳过">
+            <svg class="ico-lg" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>立即签到
+          </button>
+        </div>
+      </div>
+      <div class="err page-err" id="err-wb"></div>
+
+      <div class="panel-grid">
+        <div class="card table-card">
+          <div class="table-head">
+            <div class="table-title">
+              <h3>账号列表</h3>
+              <p>最近运行 <span id="lastRun-wb">—</span></p>
             </div>
-            <div class="hint" id="wbQrStatus">点按钮在新窗口打开官方登录页，扫码并确认，账号会自动保存。</div>
-            <div class="hint">两个版本接口同构、账号互不相通：国内版用微信扫码，国际版用对应账号登录。国际版有没有可领活动由服务端决定，接口不认会在下方提示。</div>
           </div>
+          <div class="table-tools">
+            <div class="search-field">
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+              <input data-search="wb" placeholder="搜索备注 / ID / 状态" aria-label="搜索 WorkBuddy 账号">
+            </div>
+            <span class="list-count" id="cntFilter-wb"></span>
+            <select data-sortsel="wb" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select>
+          </div>
+          <div class="list" id="list-wb"><div class="empty">加载中…</div></div>
         </div>
+
+        <aside class="side-col">
+          <div class="card side-card">
+            <div class="card-head"><h3>扫码登录</h3></div>
+            <label class="db-lab" for="wbRegion">版本</label>
+            <select class="sel db-sel-full" id="wbRegion" aria-label="WorkBuddy 版本">
+              <option value="cn">国内版（copilot.tencent.com）</option>
+              <option value="intl">国际版（workbuddy.ai）</option>
+            </select>
+            <button class="pri block mt8" id="wbQr">添加账号</button>
+            <div class="hint" id="wbQrStatus">点按钮在新窗口打开官方登录页，扫码并确认，账号会自动保存。</div>
+            <div class="side-note">国内版用微信扫码，国际版用对应账号登录，账号互不相通。国际版有没有可领活动由服务端决定，接口不认会在列表上方提示。</div>
+          </div>
+        </aside>
       </div>
     </section>
 
     <section class="panel" id="panel-qoder" hidden>
-      <div class="grid">
-        <div class="col">
-          <div class="card actions">
-            <button class="pri" data-run="qoder" title="已签的账号会自动跳过">立即签到</button>
-            <button data-run-force="qoder" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
-            <button data-refresh="qoder">刷新</button>
-            <button id="qoderMachine" title="配置国际版设备身份（Cosy-MachineToken / Type）">设备身份</button>
-            <button data-enable-all="qoder" data-on="1" title="启用 Qoder 全部账号">全部启用</button>
-            <button data-enable-all="qoder" data-on="0" title="停用 Qoder 全部账号（下次签到跳过）">全部停用</button>
-            <div class="err" id="err-qoder"></div>
-          </div>
-          <div class="card">
-            <div class="card-head"><h2>Qoder 账号</h2><span class="meta" id="lastRun-qoder">—</span></div>
-            <div class="list-tools"><input data-search="qoder" placeholder="搜索备注 / ID / 地区 / 状态" aria-label="搜索 Qoder 账号"><span class="list-count" id="cntFilter-qoder"></span><select data-sortsel="qoder" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select></div>
-            <div class="list" id="list-qoder"><div class="empty">加载中…</div></div>
-          </div>
+      <div class="page-head">
+        <div class="page-head-text">
+          <h2>Qoder</h2>
+          <p>国内版与国际版独立授权；国际版需要设备身份，否则只能领到营销活动。</p>
         </div>
-        <div class="col">
-          <div class="card">
-            <div class="card-head"><h2>添加账号 · Qoder</h2></div>
-            <div class="row">
-              <button class="pri" id="qoderAddCn">添加账号（国内版）</button>
-              <button id="qoderAddIntl">添加账号（国际版）</button>
+        <div class="page-actions">
+          <button class="ghost" data-refresh="qoder" title="重新加载账号列表">刷新</button>
+          <button class="ghost" data-enable-all="qoder" data-on="1" title="启用 Qoder 全部账号">全部启用</button>
+          <button class="ghost" data-enable-all="qoder" data-on="0" title="停用 Qoder 全部账号（下次签到跳过）">全部停用</button>
+          <button data-run-force="qoder" title="忽略今日已签，全部账号重新提交一次">强制重签</button>
+          <button class="pri" data-run="qoder" title="已签的账号会自动跳过">
+            <svg class="ico-lg" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>立即签到
+          </button>
+        </div>
+      </div>
+      <div class="err page-err" id="err-qoder"></div>
+
+      <div class="panel-grid">
+        <div class="card table-card">
+          <div class="table-head">
+            <div class="table-title">
+              <h3>账号列表</h3>
+              <p>最近运行 <span id="lastRun-qoder">—</span></p>
             </div>
-            <div class="hint" id="qoderQrStatus">点按钮在新窗口打开官方授权页，用要签到的账号确认一次，账号会自动保存。</div>
-            <div class="hint">国内版（qoder.com.cn）与国际版（qoder.com）是两套独立账号，各自授权、各自签到。国际版为实验性支持，授权页打不开时请先用国内版。</div>
-
           </div>
-
+          <div class="table-tools">
+            <div class="search-field">
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+              <input data-search="qoder" placeholder="搜索备注 / ID / 地区 / 状态" aria-label="搜索 Qoder 账号">
+            </div>
+            <span class="list-count" id="cntFilter-qoder"></span>
+            <select data-sortsel="qoder" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select>
+          </div>
+          <div class="list" id="list-qoder"><div class="empty">加载中…</div></div>
         </div>
+
+        <aside class="side-col">
+          <div class="card side-card">
+            <div class="card-head"><h3>添加账号</h3></div>
+            <button class="pri block" id="qoderAddCn">添加账号（国内版）</button>
+            <button class="block mt8" id="qoderAddIntl">添加账号（国际版）</button>
+            <div class="hint" id="qoderQrStatus">点按钮在新窗口打开官方授权页，用要签到的账号确认一次，账号会自动保存。</div>
+            <div class="side-note">国内版（qoder.com.cn）与国际版（qoder.com）是两套独立账号，各自授权、各自签到。国际版为实验性支持，授权页打不开时请先用国内版。</div>
+            <div class="side-sep"></div>
+            <button class="block" id="qoderMachine" title="配置国际版设备身份（Cosy-MachineToken / Type）">配置设备身份</button>
+            <div class="side-note">国际版同一天只有一个设备身份能领到；给每个账号单独配一份设备身份可以分别领取。</div>
+          </div>
+        </aside>
       </div>
     </section>
 
     <section class="panel" id="panel-doubao" hidden>
-      <div class="grid">
-        <div class="col">
-          <div class="card actions">
-            <button class="pri" data-run="doubao" title="只查询；只有账号开启自动领取才会提交 claim">立即运行</button>
-            <button data-refresh="doubao">刷新</button>
-            <button data-enable-all="doubao" data-on="1" title="启用豆包全部账号">全部启用</button>
-            <button data-enable-all="doubao" data-on="0" title="停用豆包全部账号（下次签到跳过）">全部停用</button>
-            <div class="err" id="err-doubao"></div>
-          </div>
-          <div class="card">
-            <div class="card-head"><h2>豆包账号</h2><span class="meta" id="lastRun-doubao">—</span></div>
-            <div class="list-tools"><input data-search="doubao" placeholder="搜索备注 / ID / 类型 / 状态" aria-label="搜索豆包账号"><span class="list-count" id="cntFilter-doubao"></span><select data-sortsel="doubao" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select></div>
-            <div class="list" id="list-doubao"><div class="empty">加载中…</div></div>
-          </div>
+      <div class="page-head">
+        <div class="page-head-text">
+          <h2>豆包</h2>
+          <p>粘贴网页 Cookie 添加账号；默认只查询不领取，自动领取有额度作废风险。</p>
         </div>
-        <div class="col">
-          <div class="card">
-            <div class="card-head"><h2>添加账号 · 豆包</h2></div>
+        <div class="page-actions">
+          <button class="ghost" data-refresh="doubao" title="重新加载账号列表">刷新</button>
+          <button class="ghost" data-enable-all="doubao" data-on="1" title="启用豆包全部账号">全部启用</button>
+          <button class="ghost" data-enable-all="doubao" data-on="0" title="停用豆包全部账号（下次签到跳过）">全部停用</button>
+          <button class="pri" data-run="doubao" title="只查询；只有账号开启自动领取才会提交 claim">
+            <svg class="ico-lg" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>立即运行
+          </button>
+        </div>
+      </div>
+      <div class="err page-err" id="err-doubao"></div>
+
+      <div class="panel-grid">
+        <div class="card table-card">
+          <div class="table-head">
+            <div class="table-title">
+              <h3>账号列表</h3>
+              <p>最近运行 <span id="lastRun-doubao">—</span></p>
+            </div>
+          </div>
+          <div class="table-tools">
+            <div class="search-field">
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+              <input data-search="doubao" placeholder="搜索备注 / ID / 类型 / 状态" aria-label="搜索豆包账号">
+            </div>
+            <span class="list-count" id="cntFilter-doubao"></span>
+            <select data-sortsel="doubao" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select>
+          </div>
+          <div class="list" id="list-doubao"><div class="empty">加载中…</div></div>
+        </div>
+
+        <aside class="side-col">
+          <div class="card side-card">
+            <div class="card-head"><h3>添加账号</h3></div>
             <label class="db-lab" for="dbLabel">备注</label>
             <input class="db-inp" id="dbLabel" maxlength="40" placeholder="留空自动生成">
             <label class="db-lab" for="dbKind">类型</label>
@@ -12606,13 +12734,11 @@ const PAGE_HTML = `<!DOCTYPE html>
             <label class="db-lab db-lab-flex">
               <input type="checkbox" id="dbAuto"> 允许自动领取（有风险）
             </label>
-            <div class="row" class="mt10">
-              <button class="pri" id="dbAdd">添加账号</button>
-            </div>
+            <button class="pri block mt8" id="dbAdd">添加账号</button>
             <div class="err" id="dbAddMsg"></div>
-            <div class="hint">默认只查询不领取。网页端领取可能返回 710010702，并可能作废当天额度；建议先在豆包电脑版里领取。豆包工作/企业号通常没有每日签到。</div>
+            <div class="side-note">网页端领取可能返回 710010702，并可能作废当天额度；建议先在豆包电脑版里领取。豆包工作/企业号通常没有每日签到。</div>
           </div>
-        </div>
+        </aside>
       </div>
     </section>
 
