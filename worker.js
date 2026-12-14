@@ -2647,22 +2647,29 @@ async function saveScannedAccountInner(env, { label, refreshToken, accessToken, 
     }
   }
   if (target) {
-    const old = target;
-    old.refreshToken = rt;
-    if (at) old.accessToken = at;
-    old.uid = uid || old.uid || '';
-    old.deviceId = String(device.deviceId || '');
-    old.machineId = String(device.machineId || '');
-    old.privateKeyPem = String(device.privateKeyPem || '');
-    old.publicKeyPem = String(device.publicKeyPem || '');
-    old.clientId = String(clientId || old.clientId || '');
-    old.platformCode = String(platform || old.platformCode || '');
-    old.lastState = 'new';
-    old.failStreak = 0;
-    old.cooldownUntil = 0;
-    old.lastMsg = '重新扫码登录，已更新令牌';
-    await putAccount(env, old);
-    return old;
+    // 与签到共用账号锁：重扫写整条记录，不能覆盖并发签到刚轮换的令牌。
+    const locked = await kit.withAccountLock(env, target.id, async (fresh) => {
+      if (!fresh) return null;
+      const old = fresh;
+      old.refreshToken = rt;
+      if (at) old.accessToken = at;
+      old.uid = uid || old.uid || '';
+      old.deviceId = String(device.deviceId || '');
+      old.machineId = String(device.machineId || '');
+      old.privateKeyPem = String(device.privateKeyPem || '');
+      old.publicKeyPem = String(device.publicKeyPem || '');
+      old.clientId = String(clientId || old.clientId || '');
+      old.platformCode = String(platform || old.platformCode || '');
+      old.lastState = 'new';
+      old.failStreak = 0;
+      old.cooldownUntil = 0;
+      old.lastMsg = '重新扫码登录，已更新令牌';
+      await putAccount(env, old);
+      return old;
+    });
+    if (locked.busy) throw new Error('该账号正在签到，请稍后重试');
+    if (!locked.value) throw new Error('该账号已被删除，请重新扫码');
+    return locked.value;
   }
 
   const acct = {
@@ -3208,19 +3215,26 @@ async function persistAccountInner(env, { refreshToken, label, accessToken, regi
     }
   }
   if (target) {
-    const old = target;
-    old.refreshToken = refreshToken;
-    if (accessToken) old.accessToken = accessToken;
-    if (uid) old.uid = uid;
-    old.region = reg.key;
-    old.tokenRefreshedAt = Date.now();
-    old.lastState = 'new';
-    old.failStreak = 0;
-    old.cooldownUntil = 0;
-    old.lastMsg = '重新扫码登录，已更新令牌';
-    if (!old.label) old.label = name;
-    await putAccount(env, old);
-    return old;
+    // 与签到共用账号锁：重扫写整条记录，不能覆盖并发签到刚轮换的令牌。
+    const locked = await kit.withAccountLock(env, target.id, async (fresh) => {
+      if (!fresh) return null;
+      const old = fresh;
+      old.refreshToken = refreshToken;
+      if (accessToken) old.accessToken = accessToken;
+      if (uid) old.uid = uid;
+      old.region = reg.key;
+      old.tokenRefreshedAt = Date.now();
+      old.lastState = 'new';
+      old.failStreak = 0;
+      old.cooldownUntil = 0;
+      old.lastMsg = '重新扫码登录，已更新令牌';
+      if (!old.label) old.label = name;
+      await putAccount(env, old);
+      return old;
+    });
+    if (locked.busy) throw new Error('该账号正在签到，请稍后重试');
+    if (!locked.value) throw new Error('该账号已被删除，请重新扫码');
+    return locked.value;
   }
 
   const acct = {
@@ -4160,18 +4174,25 @@ async function persistAccountInner(env, { accessToken, refreshToken, userId, ema
       }
     }
     if (target) {
-      const old = target;
-      old.accessToken = String(accessToken || '');
-      if (refreshToken) old.refreshToken = String(refreshToken || '');
-      if (machineId) old.machineId = String(machineId || '');
-      if (uid) old.userId = uid;
-      old.tokenRefreshedAt = Date.now();
-      old.lastState = 'new';
-      old.failStreak = 0;
-      old.cooldownUntil = 0;
-      old.lastMsg = '重新授权，已更新令牌';
-      await putAccount(env, old);
-      return old;
+      // 与签到共用账号锁：重新授权写整条记录，不能覆盖并发签到刚轮换的令牌。
+      const locked = await kit.withAccountLock(env, target.id, async (fresh) => {
+        if (!fresh) return null;
+        const old = fresh;
+        old.accessToken = String(accessToken || '');
+        if (refreshToken) old.refreshToken = String(refreshToken || '');
+        if (machineId) old.machineId = String(machineId || '');
+        if (uid) old.userId = uid;
+        old.tokenRefreshedAt = Date.now();
+        old.lastState = 'new';
+        old.failStreak = 0;
+        old.cooldownUntil = 0;
+        old.lastMsg = '重新授权，已更新令牌';
+        await putAccount(env, old);
+        return old;
+      });
+      if (locked.busy) throw new Error('该账号正在签到，请稍后重试');
+      if (!locked.value) throw new Error('该账号已被删除，请重新授权');
+      return locked.value;
     }
   }
 
@@ -5308,44 +5329,53 @@ async function handleAddInner(env, body, cookie, pairs) {
     }
   }
   if (same) {
-    // 先在一份副本上验证新 Cookie：校验失败（token_dead）不能覆盖掉原本有效的登录态，
-    // 否则一次误粘贴就会让账号直接变成失效，旧 Cookie 还找不回来。
-    const candidate = {
-      ...same,
-      cookie,
-      deviceId: String(pairs.device_id || pairs.deviceId || same.deviceId || ''),
-      webId: String(pairs.web_id || pairs.webId || same.webId || ''),
-      fingerprint: String(pairs.fp || pairs.s_v_web_id || same.fingerprint || ''),
-      noClaimDate: '',
-      noClaimState: '',
-      noClaimMsg: '',
-      lastRun: Date.now(),
-    };
-    // 重复提交同一登录态时，本次显式提供的备注/类型/自动领取也要生效，
-    // 否则用户改完设置再粘贴 Cookie 会以为保存了、实际还是旧值。
-    const labelIn = String(body.label || '').trim().slice(0, 40);
-    if (labelIn) candidate.label = labelIn;
-    if (body.kind === 'work' || body.kind === 'doubao') candidate.kind = body.kind;
-    if (body.autoClaim !== undefined) candidate.autoClaim = body.autoClaim === true;
-    try {
-      const p = await probeAccount(candidate);
-      candidate.lastState = p.state;
-      candidate.lastMsg = p.msg;
-      if (p.state === 'already') candidate.lastOkDate = bjDay();
-      if (p.task) {
-        candidate.lastCredit = p.task.points;
-        candidate.lastStreak = p.task.streak;
+    // 与签到共用账号锁：合并分支会写整条记录，不能在探测/写入期间覆盖并发签到或禁用状态。
+    const locked = await kit.withAccountLock(env, same.id, async (fresh) => {
+      if (!fresh) return { gone: true };
+      // 先在一份副本上验证新 Cookie：校验失败（token_dead）不能覆盖掉原本有效的登录态，
+      // 否则一次误粘贴就会让账号直接变成失效，旧 Cookie 还找不回来。
+      const candidate = {
+        ...fresh,
+        cookie,
+        deviceId: String(pairs.device_id || pairs.deviceId || fresh.deviceId || ''),
+        webId: String(pairs.web_id || pairs.webId || fresh.webId || ''),
+        fingerprint: String(pairs.fp || pairs.s_v_web_id || fresh.fingerprint || ''),
+        noClaimDate: '',
+        noClaimState: '',
+        noClaimMsg: '',
+        lastRun: Date.now(),
+      };
+      // 重复提交同一登录态时，本次显式提供的备注/类型/自动领取也要生效，
+      // 否则用户改完设置再粘贴 Cookie 会以为保存了、实际还是旧值。
+      const labelIn = String(body.label || '').trim().slice(0, 40);
+      if (labelIn) candidate.label = labelIn;
+      if (body.kind === 'work' || body.kind === 'doubao') candidate.kind = body.kind;
+      if (body.autoClaim !== undefined) candidate.autoClaim = body.autoClaim === true;
+      try {
+        const p = await probeAccount(candidate);
+        candidate.lastState = p.state;
+        candidate.lastMsg = p.msg;
+        if (p.state === 'already') candidate.lastOkDate = bjDay();
+        if (p.task) {
+          candidate.lastCredit = p.task.points;
+          candidate.lastStreak = p.task.streak;
+        }
+      } catch (e) {
+        if (e.state === 'token_dead') {
+          // 不写回：保留旧 Cookie 与旧状态，只把错误告诉用户
+          return { dead: true, error: friendlyError(e) };
+        }
+        candidate.lastState = e.state || 'error';
+        candidate.lastMsg = friendlyError(e);
       }
-    } catch (e) {
-      if (e.state === 'token_dead') {
-        // 不写回：保留旧 Cookie 与旧状态，只把错误告诉用户
-        return json({ error: '新的 Cookie 已失效，已保留原登录态：' + friendlyError(e), code: 'COOKIE_DEAD' }, 422);
-      }
-      candidate.lastState = e.state || 'error';
-      candidate.lastMsg = friendlyError(e);
-    }
-    await putAccount(env, candidate);
-    return json({ ok: true, account: publicAccount(candidate, Date.now(), bjDay()) });
+      await putAccount(env, candidate);
+      return { candidate };
+    });
+    if (locked.busy) return json({ error: '该账号正在签到，请稍后重试' }, 409);
+    const out = locked.value || {};
+    if (out.gone) return json({ error: '账号已被删除' }, 404);
+    if (out.dead) return json({ error: '新的 Cookie 已失效，已保留原登录态：' + out.error, code: 'COOKIE_DEAD' }, 422);
+    return json({ ok: true, account: publicAccount(out.candidate, Date.now(), bjDay()) });
   }
 
   const acct = {
