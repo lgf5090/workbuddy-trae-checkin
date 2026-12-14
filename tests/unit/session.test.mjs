@@ -49,3 +49,15 @@ test('只有 ADMIN_TOKEN 时会话密钥随口令轮换失效', async () => {
   assert.equal(await __test.verifySession(env, s.token), true);
   assert.equal(await __test.verifySession({ ADMIN_TOKEN: 'only-password-b' }, s.token), false);
 });
+
+test('注销写 KV 失败时抛错，不假装吊销成功', async () => {
+  const env = {
+    MASTER_KEY: MASTER,
+    KV: {
+      async get() { return null; },
+      async put() { throw new Error('kv down'); },
+      async delete() {},
+    },
+  };
+  await assert.rejects(() => __test.revokeSessions(env));
+});

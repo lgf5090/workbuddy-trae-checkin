@@ -6053,10 +6053,10 @@ async function sessionFloor(env) {
 
 async function revokeSessions(env) {
   const now = Date.now();
-  if (env.KV) {
-    try { await env.KV.put('session:floor', String(now)); } catch { /* 写失败也不阻塞登出 */ }
-  }
-  _sessionFloor = { at: Date.now(), value: now };
+  // 先更新本 isolate 的水位，再写 KV；KV 写失败由调用方返回 5xx 让操作者重试，
+  // 不能把「吊销失败」当成功返回（审计第 12 条）。
+  _sessionFloor = { at: now, value: now };
+  if (env.KV) await env.KV.put('session:floor', String(now));
   return now;
 }
 
@@ -12609,7 +12609,15 @@ export default {
       if (path === '/api/logout' && method === 'POST') {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
-        await revokeSessions(env);
+        try {
+          await revokeSessions(env);
+        } catch (e) {
+          logEvent(env, 'error', 'session.logout_failed', {
+            error: String((e && e.message) || e).slice(0, 200),
+          });
+          // 吊销没有真正落盘：不返回成功、也不清 Cookie，操作者可以立即重试
+          return json({ error: '注销未完成，请重试' }, 503);
+        }
         return json({ ok: true }, 200, {
           'Set-Cookie': sessionCookie('', { secure: url.protocol === 'https:', clear: true }),
         });
@@ -12655,7 +12663,18 @@ export default {
         if (!body) return json({ error: '请求体JSON格式错误' }, 400);
         const sid = String(body.sid || '').trim();
         if (!sid) return json({ error: '缺少 sid' }, 400);
-        if (env.KV) await env.KV.delete('session:dev:' + sid).catch(() => {});
+        if (env.KV) {
+          try {
+            await env.KV.delete('session:dev:' + sid);
+          } catch (e) {
+            logEvent(env, 'error', 'session.revoke_failed', {
+              sid,
+              error: String((e && e.message) || e).slice(0, 200),
+            });
+            // 删除失败时不能假装已踢掉：返回 5xx，操作者可重试
+            return json({ error: '吊销未完成，请重试' }, 503);
+          }
+        }
         logEvent(env, 'info', 'session.revoke', { sid });
         return json({ ok: true, revoked: sid });
       }
