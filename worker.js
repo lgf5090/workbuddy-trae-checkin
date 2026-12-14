@@ -5731,13 +5731,22 @@ function json(data, status = 200, extraHeaders) {
 const MAX_BODY_BYTES = 1024 * 1024;
 
 async function readBody(request, limit = MAX_BODY_BYTES) {
+  const raw = await readRawBounded(request, limit);
+  if (raw === null) return null;
   try {
-    // 流式读取并在超限时立刻中止：不能先 request.text() 把整个 body 读进内存再判断，
-    // 否则未鉴权的 chunked 请求（/api/ping 在鉴权前就读 body）可以把 isolate 内存撑高。
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return null;
+  }
+}
+
+/** 流式读取原始请求体：超过 limit 立刻中止并返回 null（验签前先算摘要也走这里） */
+async function readRawBounded(request, limit = MAX_BODY_BYTES) {
+  try {
     const stream = request.body;
     if (!stream || typeof stream.getReader !== 'function') {
       const raw = await request.text();
-      return raw ? JSON.parse(raw) : {};
+      return raw.length > limit ? null : raw;
     }
     const reader = stream.getReader();
     const chunks = [];
@@ -5758,8 +5767,7 @@ async function readBody(request, limit = MAX_BODY_BYTES) {
       buf.set(c, off);
       off += c.byteLength;
     }
-    const raw = _dec.decode(buf);
-    return raw ? JSON.parse(raw) : {};
+    return _dec.decode(buf);
   } catch {
     return null;
   }
@@ -5876,19 +5884,27 @@ async function verifySelfToken(env, request) {
   const parts = raw.split('.');
   if (parts.length !== 3 || parts[0] !== 'v1') return false;
   const exp = Number(parts[1]);
-  if (!Number.isFinite(exp) || exp <= Date.now() - 5000 || exp > Date.now() + 300000) return false;
+  // 严格按 exp 判定，不再给 5 秒过期宽限：宽限只会放大截获令牌的重放窗口。
+  if (!Number.isFinite(exp) || exp <= Date.now() || exp > Date.now() + 300000) return false;
   const url = new URL(request.url);
-  // 令牌绑定请求体：用 clone 读一份，不影响后续 handler 自己 readBody
-  let bodyText = '';
-  try {
-    bodyText = await request.clone().text();
-  } catch {
-    return false;
-  }
+  // 验签前用流式读取并限长：clone().text() 会把整个 chunked body 读进内存再校验签名，
+  // 未认证客户端可以用超大请求体把 isolate 内存撑高。
+  const bodyText = await readRawBounded(request.clone(), MAX_BODY_BYTES);
+  if (bodyText === null) return false;
   const msg = 'v1|' + parts[1] + '|' + String(request.method || 'GET').toUpperCase() + '|' + url.pathname + '|' + (await bodyDigest(bodyText));
   const key = await crypto.subtle.importKey('raw', _enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, _enc.encode(msg)));
-  return safeEqual(b64urlEncode(sig), parts[2]);
+  if (!safeEqual(b64urlEncode(sig), parts[2])) return false;
+  // 一次性使用：60 秒内同一签名只接受一次，截获的令牌不能重复触发签到。
+  // best-effort（KV 最终一致），读失败不阻塞自请求。
+  if (env && env.KV) {
+    const usedKey = 'self:used:' + parts[1] + ':' + String(parts[2]).slice(0, 32);
+    try {
+      if (await env.KV.get(usedKey)) return false;
+      await env.KV.put(usedKey, '1', { expirationTtl: 120 });
+    } catch { /* KV 异常时保持可用 */ }
+  }
+  return true;
 }
 
 /* ---------------- 短期会话令牌 ---------------- */
@@ -12895,6 +12911,7 @@ export const __test = {
   mergeStatState,
   redactNotifyError,
   rateLimitIp,
+  readRawBounded,
   nvSeal,
   nvOpen,
   nvOpenDetailed,

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ReadableStream } from 'node:stream/web';
 import { __test } from '../../worker.js';
 import { MASTER } from './helpers.mjs';
 
@@ -80,6 +81,22 @@ test('redactNotifyError 不泄露 Telegram Token 与密钥', () => {
   assert.equal(out.includes('cron-secret-123'), false);
   assert.match(out, /bot<redacted>/);
   assert.match(out, /token=<redacted>/);
+});
+
+test('readRawBounded 对超限请求体流式截断，不整包读入', async () => {
+  const chunk = new Uint8Array(64 * 1024).fill(0x61);
+  const body = new ReadableStream({
+    start(controller) {
+      for (let i = 0; i < 20; i++) controller.enqueue(chunk); // 1.25 MB
+      controller.close();
+    },
+  });
+  const req = new Request('https://worker.test/trae/api/run-batch', {
+    method: 'POST',
+    body,
+    duplex: 'half',
+  });
+  assert.equal(await __test.readRawBounded(req, 1024 * 1024), null);
 });
 
 test('rateLimitIp 把 IPv6 收拢到 /64，IPv4 保持不变', () => {
