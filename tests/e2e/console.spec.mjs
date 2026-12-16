@@ -50,6 +50,7 @@ function statsPayload() {
       wb: 0,
       qoder: 0,
       doubao: 0,
+      mm: 0,
       trae_ok: total ? 1 : 0,
       trae_fail: 0,
       wb_ok: 0,
@@ -58,6 +59,8 @@ function statsPayload() {
       qoder_fail: 0,
       doubao_ok: 0,
       doubao_fail: 0,
+      mm_ok: 0,
+      mm_fail: 0,
     });
   }
   return {
@@ -82,6 +85,7 @@ function statsPayload() {
       { key: 'wb', name: 'WorkBuddy', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
       { key: 'qoder', name: 'Qoder', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
       { key: 'doubao', name: '豆包', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
+      { key: 'mm', name: 'MiniMax Code', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
     ],
     days,
     accounts: [
@@ -105,6 +109,11 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     lastRename: null,
     lastRemove: null,
     lastRunOne: null,
+    lastWbImport: null,
+    wbAccounts: [],
+    wbLoginPollCalls: 0,
+    mmAccounts: [],
+    mmLoginPollCalls: 0,
     runCalls: 0,
   };
 
@@ -134,11 +143,105 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     if (path === '/api/notify/test') return json({ ok: true });
 
     if (path === '/trae/api/list') return json(listPayload(state.accounts));
-    if (path === '/wb/api/list' || path === '/qoder/api/list' || path === '/doubao/api/list') {
+    if (path === '/wb/api/list') return json(listPayload(state.wbAccounts));
+    if (path === '/mm/api/list') return json(listPayload(state.mmAccounts || []));
+    if (path === '/qoder/api/list' || path === '/doubao/api/list') {
       const extra = path.startsWith('/qoder')
         ? { machine: { cn: { configured: false, source: 'none' }, intl: { configured: false, source: 'none' } }, envKeys: [] }
         : {};
       return json({ ...listPayload([]), ...extra });
+    }
+
+    if (path === '/wb/api/login/start') {
+      return json({ ok: true, state: 'st-e2e', authUrl: 'about:blank', region: 'intl', regionName: '国际版' });
+    }
+    if (path === '/wb/api/login/poll') {
+      state.wbLoginPollCalls++;
+      return json({
+        status: 'ok',
+        id: 'wb-login-1',
+        label: '扫码新号',
+        region: 'intl',
+        account: {
+          id: 'wb-login-1',
+          label: '扫码新号',
+          region: 'intl',
+          regionName: '国际版',
+          lastState: 'new',
+          lastMsg: '尚未运行',
+          lastRun: null,
+          lastOkDate: null,
+          totalSigned: 0,
+          enabled: true,
+          cooldownUntil: 0,
+          failStreak: 0,
+          today: TODAY,
+          signedToday: false,
+          ranToday: false,
+          streak: null,
+          total: null,
+          lastCredit: null,
+          credits: null,
+          creditsExpiring: null,
+          creditsExpireDate: null,
+        },
+      });
+    }
+
+    if (path === '/mm/api/login/start') {
+      return json({
+        ok: true,
+        nonce: 'mm-nonce-e2e',
+        region: 'cn',
+        regionName: '国内版',
+        authUrl: 'about:blank',
+        userCode: 'ABCD-EFGH',
+        expiresIn: 600,
+        interval: 5,
+      });
+    }
+    if (path === '/mm/api/login/poll') {
+      state.mmLoginPollCalls++;
+      return json({
+        status: 'ok',
+        id: 'mm-login-1',
+        label: 'MiniMax 新号',
+        region: 'cn',
+        account: {
+          id: 'mm-login-1',
+          label: 'MiniMax 新号',
+          region: 'cn',
+          regionName: '国内版',
+          lastState: 'new',
+          lastMsg: '授权完成，尚未运行',
+          lastRun: null,
+          lastOkDate: null,
+          totalSigned: 0,
+          enabled: true,
+          cooldownUntil: 0,
+          failStreak: 0,
+          today: TODAY,
+          signedToday: false,
+          ranToday: false,
+          streak: null,
+          dayNo: null,
+          lastCredit: null,
+          totalCredit: 0,
+          tokenExpiresAt: 0,
+        },
+      });
+    }
+
+    if (path === '/wb/api/import') {
+      state.lastWbImport = body;
+      return json({
+        ok: true,
+        id: 'wb-new',
+        label: body.label || '导入号',
+        region: 'intl',
+        regionName: '国际版',
+        domain: body.domain || 'www.workbuddy.ai',
+      });
     }
 
     if (path === '/trae/api/enable') {
@@ -426,6 +529,74 @@ test('桌面侧边栏可收起为图标栏，并在刷新后保持选择', async
 
   await page.click('#sidebarCollapse');
   await expect(page.locator('#app')).toHaveAttribute('data-sidebar', 'expanded');
+  expect(errors).toEqual([]);
+});
+
+test('WorkBuddy 扫码成功后列表立即显示新账号，不受 KV 列表缓存延迟影响', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('popup', (p) => p.close().catch(() => {}));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="wb"]');
+  await expect(page.locator('#list-wb .empty')).toBeVisible();
+
+  // 模拟扫码登录成功，但 KV 列表随后仍旧返回空数组（最终一致延迟）
+  await page.click('#wbQr');
+  await expect(page.locator('#list-wb tbody tr')).toHaveCount(1, { timeout: 8000 });
+  await expect(page.locator('#list-wb')).toContainText('扫码新号');
+  await expect(page.locator('#list-wb')).toContainText('国际版');
+  expect(state.wbLoginPollCalls).toBeGreaterThan(0);
+  expect(state.wbAccounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
+  expect(errors).toEqual([]);
+});
+
+test('WorkBuddy 国际版令牌导入表单可提交并清空', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="wb"]');
+  await expect(page.locator('#panel-wb')).toBeVisible();
+
+  await page.fill('#wbImpLabel', '导入测试');
+  await page.fill('#wbImpUid', 'uid-e2e');
+  await page.fill('#wbImpToken', 'rt-e2e');
+  await page.fill('#wbImpDomain', 'www.workbuddy.ai');
+  await page.click('#wbImport');
+
+  await expect.poll(() => state.lastWbImport).toEqual({
+    label: '导入测试',
+    uid: 'uid-e2e',
+    refreshToken: 'rt-e2e',
+    domain: 'www.workbuddy.ai',
+  });
+  await expect(page.locator('#wbImpUid')).toHaveValue('');
+  await expect(page.locator('#wbImpToken')).toHaveValue('');
+  await expect(page.locator('#wbImport')).toHaveText('导入国际版账号');
+  expect(errors).toEqual([]);
+});
+
+test('MiniMax Code 设备码授权成功后列表立即显示账号', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('popup', (p) => p.close().catch(() => {}));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="mm"]');
+  await expect(page.locator('#panel-mm')).toBeVisible();
+  await expect(page.locator('#list-mm .empty')).toBeVisible();
+
+  await page.click('#mmAdd');
+  await expect(page.locator('#mmQrStatus')).toContainText('ABCD-EFGH');
+  await expect(page.locator('#list-mm tbody tr')).toHaveCount(1, { timeout: 10000 });
+  await expect(page.locator('#list-mm')).toContainText('MiniMax 新号');
+  await expect(page.locator('#list-mm')).toContainText('国内版');
+  expect(state.mmLoginPollCalls).toBeGreaterThan(0);
+  expect(state.mmAccounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
   expect(errors).toEqual([]);
 });
 

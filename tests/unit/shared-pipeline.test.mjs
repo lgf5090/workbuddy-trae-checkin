@@ -39,11 +39,11 @@ test('共享管道：列表读密文、改名后走 metadata、删除后清空',
   assert.equal(data.count, 0);
 });
 
-test('共享管道：四个平台的路由都挂上了，坏记录标记为 broken', async () => {
+test('共享管道：五个平台的路由都挂上了，坏记录标记为 broken', async () => {
   const env = makeEnv();
   await env.KV.put('trae:acct:bad', '{"v":2,"s":"x","i":"y","d":"z"}');
 
-  for (const p of ['trae', 'wb', 'qoder', 'doubao']) {
+  for (const p of ['trae', 'wb', 'qoder', 'doubao', 'mm']) {
     const res = await call(env, `/${p}/api/list`);
     assert.equal(res.status, 200, p + ' 列表应可用');
     const data = await res.json();

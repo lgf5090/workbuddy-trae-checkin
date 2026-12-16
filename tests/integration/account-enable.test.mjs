@@ -68,23 +68,23 @@ test('平台级全部启停只影响本平台', async (t) => {
   assert.deepEqual(trae2.accounts.map((a) => a.enabled), [true, true]);
 });
 
-test('全局全部启停覆盖四个平台', async (t) => {
+test('全局全部启停覆盖五个平台', async (t) => {
   const h = await createHarness({ outbound: unexpected });
   t.after(() => h.dispose());
   const { cookie } = await h.login();
   const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
-  for (const p of ['trae', 'wb', 'qoder', 'doubao']) await seed(h, p, p + '-g');
+  for (const p of ['trae', 'wb', 'qoder', 'doubao', 'mm']) await seed(h, p, p + '-g');
 
   const off = await h.fetch('/api/accounts/enable', {
     method: 'POST', headers, body: JSON.stringify({ enabled: false }),
   });
   assert.equal(off.status, 200);
   const data = await off.json();
-  for (const p of ['trae', 'wb', 'qoder', 'doubao']) {
+  for (const p of ['trae', 'wb', 'qoder', 'doubao', 'mm']) {
     assert.equal(data.platforms[p].updated, 1, p);
   }
 
-  for (const p of ['trae', 'wb', 'qoder', 'doubao']) {
+  for (const p of ['trae', 'wb', 'qoder', 'doubao', 'mm']) {
     const list = await (await h.fetch(`/${p}/api/list`, { headers: cookieHeader(cookie) })).json();
     assert.equal(list.accounts[0].enabled, false, p);
   }

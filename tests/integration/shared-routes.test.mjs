@@ -3,21 +3,22 @@ import assert from 'node:assert/strict';
 import { ADMIN_TOKEN, INFO, MASTER_KEY, createHarness, cookieHeader, jsonResponse } from './helpers.mjs';
 import { __test } from '../../worker.js';
 
-const LIST = { trae: '/trae/api/list', wb: '/wb/api/list', qoder: '/qoder/api/list', doubao: '/doubao/api/list' };
-const RENAME = { trae: '/trae/api/rename', wb: '/wb/api/rename', qoder: '/qoder/api/rename', doubao: '/doubao/api/rename' };
+const LIST = { trae: '/trae/api/list', wb: '/wb/api/list', qoder: '/qoder/api/list', doubao: '/doubao/api/list', mm: '/mm/api/list' };
+const RENAME = { trae: '/trae/api/rename', wb: '/wb/api/rename', qoder: '/qoder/api/rename', doubao: '/doubao/api/rename', mm: '/mm/api/rename' };
 const REMOVE = {
   trae: '/trae/api/accounts/remove',
   wb: '/wb/api/remove',
   qoder: '/qoder/api/remove',
   doubao: '/doubao/api/remove',
+  mm: '/mm/api/remove',
 };
 
-test('四个平台的 list/rename/remove 走真实 KV', async (t) => {
+test('五个平台的 list/rename/remove 走真实 KV', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());
   const { cookie } = await h.login();
 
-  for (const platform of ['trae', 'wb', 'qoder', 'doubao']) {
+  for (const platform of ['trae', 'wb', 'qoder', 'doubao', 'mm']) {
     const id = platform + '-1';
     await h.seedAccount(platform, {
       id,

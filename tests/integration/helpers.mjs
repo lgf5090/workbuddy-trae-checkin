@@ -14,8 +14,9 @@ export const INFO = {
   wb: 'wb-signin/v1/account',
   qoder: 'qoder-signin/v1/account',
   doubao: 'doubao-signin/v1/account',
+  mm: 'minimax-signin/v1/account',
 };
-const PREFIX = { trae: 'trae:', wb: 'wb:', qoder: 'qoder:', doubao: 'doubao:' };
+const PREFIX = { trae: 'trae:', wb: 'wb:', qoder: 'qoder:', doubao: 'doubao:', mm: 'mm:' };
 
 const DEFAULT_BINDINGS = {
   ADMIN_TOKEN,
