@@ -116,6 +116,12 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     mmLoginPollCalls: 0,
     dbQrStartBody: null,
     dbQrPollCalls: 0,
+    dbSmsSendBody: null,
+    dbSmsVerifyBody: null,
+    dbAddBody: null,
+    dbAccounts: [],
+    dbModeBody: null,
+    lastDbRename: null,
     runCalls: 0,
   };
 
@@ -151,7 +157,8 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
       const extra = path.startsWith('/qoder')
         ? { machine: { cn: { configured: false, source: 'none' }, intl: { configured: false, source: 'none' } }, envKeys: [] }
         : {};
-      return json({ ...listPayload([]), ...extra });
+      const accounts = path === '/doubao/api/list' ? (state.dbAccounts || []) : [];
+      return json({ ...listPayload(accounts), ...extra });
     }
 
     if (path === '/wb/api/login/start') {
@@ -232,6 +239,89 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
           tokenExpiresAt: 0,
         },
       });
+    }
+
+    if (path === '/doubao/api/rename') {
+      state.lastDbRename = body;
+      // 故意不更新 dbAccounts，模拟 KV 列表最终一致：改名后立刻拉列表仍是旧备注
+      return json({ ok: true, id: body.id, label: body.label });
+    }
+    if (path === '/doubao/api/mode') {
+      state.dbModeBody = body;
+      const acct = (state.dbAccounts || []).find((a) => a.id === body.id);
+      if (acct) acct.autoClaim = body.autoClaim === true;
+      return json({ ok: true, id: body.id, autoClaim: body.autoClaim === true });
+    }
+    if (path === '/doubao/api/add') {
+      state.dbAddBody = body;
+      const label = (body && body.label) || '豆包 Cookie 新号';
+      const account = {
+        id: 'db-cookie-1',
+        label,
+        kind: (body && body.kind) || 'doubao',
+        kindName: '豆包工作',
+        autoClaim: false,
+        lastState: 'new',
+        lastMsg: '已添加，尚未运行',
+        lastRun: null,
+        lastOkDate: null,
+        totalSigned: 0,
+        enabled: true,
+        cooldownUntil: 0,
+        failStreak: 0,
+        today: TODAY,
+        signedToday: false,
+        ranToday: false,
+        streak: null,
+        total: null,
+        lastCredit: null,
+        totalCredit: 0,
+        credits: null,
+        creditsExpiring: null,
+        creditsExpireDate: null,
+      };
+      return json({ ok: true, account });
+    }
+    if (path === '/doubao/api/login/sms/send') {
+      state.dbSmsSendBody = body;
+      return json({
+        ok: true,
+        nonce: 'db-sms-nonce-e2e',
+        retryAfter: 60,
+        mobileMasked: '186****6392',
+        expiresIn: 600,
+        message: '验证码已发送，请查收短信',
+      });
+    }
+    if (path === '/doubao/api/login/sms/verify') {
+      state.dbSmsVerifyBody = body;
+      const label = (state.dbSmsSendBody && state.dbSmsSendBody.label) || '豆包短信新号';
+      const account = {
+        id: 'db-sms-1',
+        label,
+        kind: (state.dbSmsSendBody && state.dbSmsSendBody.kind) || 'doubao',
+        kindName: '豆包工作',
+        autoClaim: false,
+        lastState: 'new',
+        lastMsg: '已添加，尚未运行',
+        lastRun: null,
+        lastOkDate: null,
+        totalSigned: 0,
+        enabled: true,
+        cooldownUntil: 0,
+        failStreak: 0,
+        today: TODAY,
+        signedToday: false,
+        ranToday: false,
+        streak: null,
+        total: null,
+        lastCredit: null,
+        totalCredit: 0,
+        credits: null,
+        creditsExpiring: null,
+        creditsExpireDate: null,
+      };
+      return json({ ok: true, id: account.id, label: account.label, kind: account.kind, account });
     }
 
     if (path === '/doubao/api/login/qr/start') {
@@ -644,6 +734,146 @@ test('MiniMax Code 设备码授权成功后列表立即显示账号', async ({ p
   await expect(page.locator('#list-mm')).toContainText('国内版');
   expect(state.mmLoginPollCalls).toBeGreaterThan(0);
   expect(state.mmAccounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
+  expect(errors).toEqual([]);
+});
+
+test('豆包修改备注实时生效，且编辑中后台刷新不打断输入', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.dbAccounts = [{
+    id: 'db-rename-1',
+    label: '旧备注',
+    kind: 'work',
+    kindName: '豆包工作',
+    autoClaim: false,
+    lastState: 'new',
+    lastMsg: '已添加，尚未运行',
+    lastRun: null,
+    lastOkDate: null,
+    totalSigned: 0,
+    enabled: true,
+    cooldownUntil: 0,
+    failStreak: 0,
+    today: TODAY,
+    signedToday: false,
+    ranToday: false,
+    streak: null,
+    total: null,
+    lastCredit: null,
+    totalCredit: 0,
+    credits: null,
+  }];
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="doubao"]');
+  await expect(page.locator('#list-doubao')).toContainText('旧备注');
+
+  await page.click('.pen[data-rename="doubao|db-rename-1"]');
+  await expect(page.locator('#list-doubao .lab-edit')).toBeVisible();
+  // 模拟后台定时刷新：编辑中的输入框不能被列表重绘冲掉
+  await page.evaluate(() => globalThis.load('doubao'));
+  await expect(page.locator('#list-doubao .lab-edit')).toBeVisible();
+
+  await page.fill('#list-doubao .lab-edit', '新备注');
+  await page.press('#list-doubao .lab-edit', 'Enter');
+  await expect.poll(() => state.lastDbRename).toEqual({ id: 'db-rename-1', label: '新备注' });
+  // 列表接口仍返回旧备注（KV 延迟），本地要立即显示新备注
+  await expect(page.locator('#list-doubao')).toContainText('新备注');
+  await expect(page.locator('#list-doubao')).not.toContainText('旧备注');
+
+  // 再次手动刷新列表，服务端仍是旧值，本地覆盖仍要保住新备注
+  await page.click('[data-refresh="doubao"]');
+  await expect(page.locator('#list-doubao')).toContainText('新备注');
+  expect(errors).toEqual([]);
+});
+
+test('豆包账号菜单可以开启自动领取', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.dbAccounts = [{
+    id: 'db-1',
+    label: '豆包自动',
+    kind: 'work',
+    kindName: '豆包工作',
+    autoClaim: false,
+    lastState: 'available',
+    lastMsg: '今日可领取 +200 额度；该账号未开启自动领取',
+    lastRun: `${TODAY}T08:00:00 +08:00`,
+    lastOkDate: null,
+    totalSigned: 0,
+    enabled: true,
+    cooldownUntil: 0,
+    failStreak: 0,
+    today: TODAY,
+    signedToday: false,
+    ranToday: true,
+    lastCredit: 200,
+    totalCredit: 0,
+    credits: null,
+  }];
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="doubao"]');
+  await expect(page.locator('#list-doubao')).toContainText('豆包自动');
+  const toggleIcon = await page.locator('[data-mode="db-1"] svg').boundingBox();
+  expect(toggleIcon.width).toBeLessThanOrEqual(14);
+  expect(toggleIcon.height).toBeLessThanOrEqual(14);
+  await page.click('[data-more="doubao|db-1"]');
+  await expect(page.locator('#ctxMenu')).toBeVisible();
+  await expect(page.locator('#ctxAuto')).toBeVisible();
+  await expect(page.locator('#ctxAutoText')).toHaveText('开启自动领取');
+  await page.click('#ctxAuto');
+  await expect(page.locator('#uiModal')).toBeVisible();
+  await page.click('#uiModalOk');
+  await expect.poll(() => state.dbModeBody).toEqual({ id: 'db-1', autoClaim: true });
+  await expect(page.locator('[data-one="doubao|db-1|0"]')).toContainText('签到');
+  expect(errors).toEqual([]);
+});
+
+test('豆包粘贴 Cookie 添加成功后列表立即显示新账号', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="doubao"]');
+  await expect(page.locator('#panel-doubao')).toBeVisible();
+  await page.fill('#dbLabel', 'Cookie 测试');
+  await page.selectOption('#dbKind', 'work');
+  await page.fill('#dbCookie', 'sessionid=sid-cookie-e2e; sessionid_ss=sid-cookie-e2e');
+  await page.click('#dbAdd');
+  await expect(page.locator('#list-doubao')).toContainText('Cookie 测试', { timeout: 10000 });
+  expect(state.dbAddBody).toEqual({
+    label: 'Cookie 测试',
+    kind: 'work',
+    cookie: 'sessionid=sid-cookie-e2e; sessionid_ss=sid-cookie-e2e',
+    autoClaim: false,
+  });
+  expect(errors).toEqual([]);
+});
+
+test('豆包短信验证码登录发送验证码并立即保存账号', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="doubao"]');
+  await expect(page.locator('#panel-doubao')).toBeVisible();
+  await page.fill('#dbLabel', '短信测试');
+  await page.selectOption('#dbKind', 'work');
+  await page.fill('#dbPhone', '13800138000');
+  await page.click('#dbSmsSend');
+  await expect(page.locator('#dbSmsBox')).toBeVisible();
+  await expect(page.locator('#dbSmsStatus')).toContainText('验证码已发送');
+  await page.fill('#dbSmsCode', '123456');
+  await page.click('#dbSmsVerify');
+  await expect(page.locator('#list-doubao')).toContainText('短信测试', { timeout: 10000 });
+  await expect(page.locator('#dbSmsStatus')).toContainText('登录成功');
+  expect(state.dbSmsSendBody).toEqual({ mobile: '13800138000', kind: 'work', label: '短信测试', autoClaim: false });
+  expect(state.dbSmsVerifyBody).toEqual({ nonce: 'db-sms-nonce-e2e', code: '123456' });
   expect(errors).toEqual([]);
 });
 

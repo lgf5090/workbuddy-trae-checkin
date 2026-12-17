@@ -6116,6 +6116,293 @@ async function handleQrPoll(request, env) {
   return json({ status: 'ok', id: acct.id, label: acct.label, kind: acct.kind, account: acct });
 }
 
+/* ---------------- 短信登录：passport 协议（纯 HTTP） ---------------- */
+
+const SMS_ORIGIN = 'https://accounts.doubao.com';
+const SMS_AID = QR_AID;
+const SMS_APP_KEY = '2094abfcccefaeaffd24c622475fba10';
+const SMS_TTL = 600; // 验证码登录会话 10 分钟
+
+function xorMix(raw) {
+  const bytes = _enc.encode(String(raw));
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += (bytes[i] ^ 0x05).toString(16).padStart(2, '0');
+  return out;
+}
+
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest('SHA-256', _enc.encode(String(text)));
+  let out = '';
+  for (const b of new Uint8Array(buf)) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+/** 归一化手机号：11 位大陆手机号或带 +区号，返回 "+86 13800138000" 这种给 passport 的形态 */
+function normalizeSmsMobile(raw) {
+  const cleaned = String(raw || '').trim().replace(/[\s\-()\t]/g, '');
+  if (cleaned.startsWith('+')) {
+    const rest = cleaned.slice(1);
+    if (!/^\d{6,18}$/.test(rest)) return '';
+    if (rest.startsWith('86') && rest.length === 13) return '+86 ' + rest.slice(2);
+    return '+' + rest;
+  }
+  if (/^1\d{10}$/.test(cleaned)) return '+86 ' + cleaned;
+  return '';
+}
+
+function maskSmsMobile(mobile) {
+  const digits = String(mobile || '').replace(/\D/g, '').slice(-11);
+  if (digits.length < 7) return '';
+  return digits.slice(0, 3) + '****' + digits.slice(-4);
+}
+
+function smsBaseQuery() {
+  return [
+    ['account_app_language', 'zh-CN'],
+    ['account_sdk_source', 'web'],
+    ['aid', SMS_AID],
+    ['is_from_ttaccountsdk', '1'],
+    ['language', 'zh'],
+    ['passport_jssdk_type', 'lite'],
+    ['passport_jssdk_version', '5.1.4'],
+  ];
+}
+
+async function smsFetch(url, jar, { method = 'GET', headers = {}, body = null } = {}) {
+  const h = {
+    'user-agent': QR_UA,
+    accept: 'application/json, text/javascript',
+    origin: SMS_ORIGIN,
+    referer: SMS_ORIGIN + '/',
+    ...headers,
+  };
+  const cookie = jarHeader(jar);
+  if (cookie) h.cookie = cookie;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+    const res = await fetch(url, { method, headers: h, body, redirect: 'manual', signal: ctrl.signal });
+    absorbSetCookies(res.headers, jar);
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function smsBootstrapCsrf(jar) {
+  let csrf = jar.passport_csrf_token || jar.passport_csrf_token_default || '';
+  if (csrf) return csrf;
+  try {
+    const res = await smsFetch(
+      SMS_ORIGIN + QR_CSRF + '?aid=' + SMS_AID + '&account_sdk_source=web',
+      jar,
+      { headers: { accept: 'application/json, text/javascript' } },
+    );
+    const parsed = await qrReadJson(res);
+    csrf = String(parsed.json?.data?.passport_csrf_token || '');
+  } catch { /* 下面回退 Cookie */ }
+  return csrf || jar.passport_csrf_token || jar.passport_csrf_token_default || '';
+}
+
+async function smsSignedRequest(pathname, bodyPairs, jar, csrf) {
+  const query = smsBaseQuery().slice().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const body = bodyPairs.slice().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const qStr = query.map(([k, v]) => k + '=' + v).join('&');
+  const bStr = body.map(([k, v]) => k + '=' + v).join('&');
+  const sign = await sha256Hex(qStr + '&' + bStr + '&app_key=' + SMS_APP_KEY);
+  const qs = xorMix(query.map(([k]) => k).join(','));
+  const fullQuery = query.concat([['qs', qs], ['sign', sign]]);
+  const url = SMS_ORIGIN + pathname + '?' + new URLSearchParams(fullQuery).toString();
+  return smsFetch(url, jar, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'x-tt-passport-csrf-token': csrf,
+    },
+    body: new URLSearchParams(body).toString(),
+  });
+}
+
+function smsErrorInfo(data, rawText, fallback) {
+  const errCode = data && data.error_code != null ? Number(data.error_code) : -1;
+  const captcha = String((data && data.captcha) || '').trim();
+  const raw = String(rawText || '');
+  if ([1104, 1105, 1402, 4037, 4038].includes(errCode) || captcha || raw.includes('verify_decision')) {
+    return { message: '触发豆包安全校验（风控/图形滑块），请改用扫码登录', code: 'SMS_RISK' };
+  }
+  if (errCode === 2156) return { message: '触发豆包零信任安全环境校验 (2156)，请改用扫码登录', code: 'SMS_RISK' };
+  if (errCode === 2191) return { message: '当前账号要求强制扫码验证，请改用扫码登录', code: 'SMS_RISK' };
+  if (errCode === 1454) return { message: '该手机号关联多个豆包子账号，暂不支持短信选号，请改用扫码登录', code: 'SMS_MULTI_ACCOUNT' };
+  if (errCode === 7) return { message: '豆包短信登录请求过于频繁，请稍后再试', code: 'SMS_RATE' };
+  if (errCode === 1203) return { message: '验证码错误或已过期，请检查后重试', code: 'SMS_CODE_INVALID' };
+  if (errCode === 1003) return { message: '手机号格式错误，请检查后重试', code: 'SMS_BAD_MOBILE' };
+  const desc = String((data && data.description) || fallback || '短信登录失败').trim();
+  if (Number.isFinite(errCode) && errCode > 0) return { message: desc + ' (' + errCode + ')', code: 'SMS_UPSTREAM' };
+  return { message: desc, code: 'SMS_UPSTREAM' };
+}
+
+function smsIsPassportHost(host) {
+  const h = String(host || '').toLowerCase();
+  return h === 'doubao.com' || h.endsWith('.doubao.com') ||
+    h === 'bytedance.com' || h.endsWith('.bytedance.com') ||
+    h === 'snssdk.com' || h.endsWith('.snssdk.com');
+}
+
+/** 短信登录成功后的 redirect_url 多跳跟随，逐跳收集会话 Cookie（sessionid 常挂在中间跳） */
+async function followLoginRedirects(rawUrl, jar, maxHops = 6) {
+  let cur = String(rawUrl || '').trim();
+  for (let i = 0; i < maxHops && cur; i++) {
+    let u;
+    try { u = new URL(cur); } catch { break; }
+    if (u.protocol !== 'https:' || !smsIsPassportHost(u.hostname)) break;
+    let res;
+    try {
+      res = await smsFetch(u.toString(), jar, {
+        headers: {
+          accept: 'text/html,application/xhtml+xml,*/*',
+          origin: BASE,
+          referer: BASE + '/',
+        },
+      });
+    } catch { break; }
+    const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : '';
+    await res.arrayBuffer().catch(() => null);
+    if (!loc) break;
+    try { cur = new URL(loc, u).toString(); } catch { break; }
+  }
+}
+
+async function handleSmsSend(request, env) {
+  const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+  const mobile = normalizeSmsMobile(body.mobile);
+  if (!mobile) return json({ error: '请输入有效的手机号（11 位大陆手机号或带 + 区号）' }, 400);
+  const jar = {};
+  try {
+    const csrf = await smsBootstrapCsrf(jar);
+    if (!csrf) return json({ error: '获取豆包登录 CSRF 失败，请稍后重试' }, 502);
+    const res = await smsSignedRequest('/passport/web/send_code/', [
+      ['fixed_mix_mode', '1'],
+      ['is6Digits', '1'],
+      ['mix_mode', '1'],
+      ['mobile', xorMix(mobile)],
+      ['type', xorMix('24')],
+    ], jar, csrf);
+    const parsed = await qrReadJson(res);
+    const val = parsed.json || {};
+    const data = val.data && typeof val.data === 'object' ? val.data : {};
+    const msg = String(val.message || '');
+    const errCode = data.error_code != null ? Number(data.error_code) : -1;
+    if (!(msg.toLowerCase() === 'success' || errCode === 0)) {
+      const mapped = smsErrorInfo(data, parsed.text, '发送验证码失败');
+      return json({ error: mapped.message, code: mapped.code }, 400);
+    }
+    const retryRaw = Number(data.retry_time);
+    const retryAfter = Number.isFinite(retryRaw) && retryRaw > 0
+      ? Math.min(180, Math.max(30, Math.round(retryRaw)))
+      : 60;
+    const nonce = randomHex(16);
+    const key = 'login:sms:' + nonce;
+    const sess = {
+      mobile,
+      jar,
+      csrf,
+      kind: body.kind === 'work' ? 'work' : 'doubao',
+      label: String(body.label || '').trim().slice(0, 40),
+      autoClaim: body.autoClaim === true,
+      createdAt: Date.now(),
+    };
+    await env.DOUBAO_KV.put(key, await kit.sealRecord(env, sess, key), { expirationTtl: SMS_TTL });
+    return json({
+      ok: true,
+      nonce,
+      retryAfter,
+      mobileMasked: maskSmsMobile(mobile),
+      expiresIn: SMS_TTL,
+      message: '验证码已发送，请查收短信',
+    });
+  } catch (e) {
+    return json({ error: '发送验证码失败：' + (e.message || String(e)) }, 502);
+  }
+}
+
+async function handleSmsVerify(request, env) {
+  const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+  const nonce = String(body.nonce || '').trim();
+  const code = String(body.code || '').trim().replace(/\s+/g, '');
+  if (!nonce) return json({ error: '缺少登录会话，请先发送验证码' }, 400);
+  if (!/^\d{4,8}$/.test(code)) return json({ error: '请输入 4-8 位短信验证码' }, 400);
+  const key = 'login:sms:' + nonce;
+  const raw = await env.DOUBAO_KV.get(key);
+  if (!raw) {
+    return json({ error: '验证码会话已过期，请重新发送验证码', code: 'SMS_SESSION_EXPIRED' }, 400);
+  }
+  let sess;
+  try {
+    sess = await kit.openRecord(env, raw, key);
+  } catch {
+    return json({ error: '验证码会话损坏，请重新发送验证码' }, 400);
+  }
+  if (!sess || !sess.mobile) {
+    await env.DOUBAO_KV.delete(key).catch(() => null);
+    return json({ error: '验证码会话不完整，请重新发送验证码' }, 400);
+  }
+  const jar = sess.jar && typeof sess.jar === 'object' ? sess.jar : {};
+  try {
+    const csrf = sess.csrf || await smsBootstrapCsrf(jar);
+    if (!csrf) return json({ error: '获取豆包登录 CSRF 失败，请重新发送验证码' }, 502);
+    const res = await smsSignedRequest('/passport/web/sms_login/', [
+      ['code', xorMix(code)],
+      ['fixed_mix_mode', '1'],
+      ['login_only', 'false'],
+      ['mix_mode', '1'],
+      ['mobile', xorMix(sess.mobile)],
+    ], jar, csrf);
+    const parsed = await qrReadJson(res);
+    const val = parsed.json || {};
+    const data = val.data && typeof val.data === 'object' ? val.data : {};
+    const msg = String(val.message || '');
+    const errCode = data.error_code != null ? Number(data.error_code) : -1;
+    if (!(msg.toLowerCase() === 'success' || errCode === 0)) {
+      await env.DOUBAO_KV.put(key, await kit.sealRecord(env, { ...sess, jar }, key), { expirationTtl: SMS_TTL }).catch(() => null);
+      const mapped = smsErrorInfo(data, parsed.text, '短信验证码登录失败');
+      return json({ error: mapped.message, code: mapped.code }, 400);
+    }
+    const redirect = String(data.redirect_url || data.next_url || '');
+    if (redirect) await followLoginRedirects(redirect, jar);
+    const cookie = jarHeader(jar);
+    const pairs = parseCookie(cookie).pairs;
+    if (!hasSession(pairs)) {
+      await env.DOUBAO_KV.put(key, await kit.sealRecord(env, { ...sess, jar }, key), { expirationTtl: SMS_TTL }).catch(() => null);
+      return json({ error: '短信验证通过，但未获取到豆包会话 Cookie，请重试或改用扫码登录' }, 502);
+    }
+    const addReq = new Request('https://internal.local/doubao/api/add', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        label: sess.label || '',
+        kind: sess.kind === 'work' ? 'work' : 'doubao',
+        autoClaim: sess.autoClaim === true,
+        cookie,
+      }),
+    });
+    const addRes = await handleAdd(addReq, env);
+    const addData = await addRes.json().catch(() => null);
+    if (!addRes.ok || !addData || !addData.ok) {
+      return json(
+        { error: (addData && addData.error) || '登录成功但保存账号失败' },
+        addRes.status >= 400 ? addRes.status : 502,
+      );
+    }
+    await env.DOUBAO_KV.delete(key).catch(() => null);
+    const acct = addData.account;
+    return json({ ok: true, id: acct.id, label: acct.label, kind: acct.kind, account: acct });
+  } catch (e) {
+    return json({ error: '验证码登录失败：' + (e.message || String(e)) }, 502);
+  }
+}
+
 async function handleAdd(request, env) {
   const body = await readBody(request);
   if (!body) return json({ error: '请求体JSON格式错误' }, 400);
@@ -6420,6 +6707,8 @@ const __mod = {
       'POST /api/add': handleAdd,
       'POST /api/login/qr/start': handleQrStart,
       'GET /api/login/qr/poll': handleQrPoll,
+      'POST /api/login/sms/send': handleSmsSend,
+      'POST /api/login/sms/verify': handleSmsVerify,
       'POST /api/cookie': handleCookie,
       'POST /api/mode': handleMode,
       'POST /api/remove': handleRemove,
@@ -10564,7 +10853,8 @@ const PAGE_CSS = `
   .list table button.go:hover{background:var(--pri);border-color:var(--pri);color:var(--pri-ink);opacity:.88}
   .list table button.go:disabled{background:var(--muted);border-color:transparent;color:var(--dim);opacity:1;cursor:not-allowed}
   .list table button.go svg,.list table button.re svg,.list table button[data-info] svg,
-  .list table button[data-del] svg,.list table button[data-bal] svg,.list table button[data-machine] svg{
+  .list table button[data-del] svg,.list table button[data-bal] svg,.list table button[data-machine] svg,
+  .list table button[data-cookie] svg,.list table button[data-mode] svg{
     width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   .list table button.re{color:var(--warn)}
   .list table button.re:hover{background:var(--warn-bg);border-color:transparent;color:var(--warn)}
@@ -10654,6 +10944,7 @@ const PAGE_CSS = `
   .qr-box{margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:12px;text-align:center;background:var(--bg)}
   .qr-img{display:block;width:200px;height:200px;margin:0 auto 8px;padding:6px;box-sizing:border-box;border-radius:10px;background:#fff}
   .qr-box .hint{margin:0}
+  .qr-box .db-lab{margin-top:0}
   .nv-show-secrets{display:flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;color:var(--dim)}
   .ui-textarea{display:none;width:100%;min-height:120px;padding:10px;border:1px solid var(--input);
                border-radius:8px;background:var(--surface-2);color:var(--txt);
@@ -11138,7 +11429,7 @@ function logout(msg, notifyServer){
   try { if(qoderWin && !qoderWin.closed) qoderWin.close(); } catch(e){}
   try { if(mmWin && !mmWin.closed) mmWin.close(); } catch(e){}
   wbWin = null; qoderWin = null; mmWin = null;
-  stopWbQr(); stopQoderQr(); stopMmQr(); stopDbQr();
+  stopWbQr(); stopQoderQr(); stopMmQr(); stopDbQr(); stopDbSms();
   document.querySelectorAll('.nv-mask').forEach(function(m){ m.hidden = true; });
   if(uiModalCleanup){ try{ uiModalCleanup(); }catch(e){} }
   const ctx = document.getElementById('ctxMenu');
@@ -11631,7 +11922,7 @@ function startRename(el){
     input.disabled = true;
     const url = API_URL.rename[p];
     api(url, { method:'POST', body: JSON.stringify({ id:id, label:v }) })
-      .then(function(){ return load(p); })
+      .then(function(){ applyRenameLocal(p, id, v); })
       .catch(function(e){ showErr(p, e); restore(); });
   }
   input.addEventListener('keydown', function(ev){
@@ -12742,6 +13033,43 @@ function backfillTraeRows(d){
    立即拉 /list 可能仍是旧列表。服务端响应会带回账号快照，先合入本地列表，
    随后定时重拉，等 KV 追上后自动移除。 */
 const pendingAdded = { trae:new Map(), wb:new Map(), qoder:new Map(), doubao:new Map(), mm:new Map() };
+/* 改名后的本地覆盖：KV 列表读有延迟，刚改名立刻拉 /list 可能还是旧备注。
+   先在本机记住新备注并覆盖到列表，等服务端回传一致后自动撤掉。 */
+const pendingRenames = { trae:new Map(), wb:new Map(), qoder:new Map(), doubao:new Map(), mm:new Map() };
+function rememberRename(p, id, label){
+  if(!pendingRenames[p]) pendingRenames[p] = new Map();
+  pendingRenames[p].set(String(id), { label:String(label), at:Date.now() });
+  if(pendingAdded[p] && pendingAdded[p].has(String(id))){
+    const item = pendingAdded[p].get(String(id));
+    if(item && item.account) item.account.label = String(label);
+  }
+}
+function mergePendingRenames(p, d){
+  const map = pendingRenames[p];
+  if(!map || !d || !Array.isArray(d.accounts)) return;
+  const now = Date.now();
+  map.forEach(function(v, id){
+    if(!v || now - Number(v.at || 0) > 5*60e3){ map.delete(id); return; }
+    const a = d.accounts.find(function(x){ return x && String(x.id) === id; });
+    if(!a) return;
+    if(String(a.label) === v.label){ map.delete(id); return; }
+    a.label = v.label;
+  });
+}
+function applyRenameLocal(p, id, label){
+  rememberRename(p, id, label);
+  const d = state.data[p];
+  if(d && Array.isArray(d.accounts)){
+    const a = d.accounts.find(function(x){ return x && String(x.id) === String(id); });
+    if(a) a.label = label;
+    renderPlatform(p, d);
+    renderStat();
+  }
+}
+function hasActiveRename(p){
+  const box = document.getElementById('list-' + p);
+  return !!(box && box.querySelector('.lab-edit'));
+}
 function addPendingAccount(p, acct){
   if(!acct || !acct.id) return false;
   if(!pendingAdded[p]) pendingAdded[p] = new Map();
@@ -12788,8 +13116,11 @@ function load(p){
   return api(API_URL.list[p])
     .then(function(d){
       if(seq !== loadSeq[p]) return;
+      // 正在编辑备注时不要重绘列表，否则后台刷新会把输入框冲掉，看起来像自动退出编辑
+      if(hasActiveRename(p)) return;
       if(d && d.today) serverToday = d.today;
       mergePendingAccounts(p, d);
+      mergePendingRenames(p, d);
       mergeRecentSigns(p, d);
       renderPlatform(p, d);
       renderStat();
@@ -13491,11 +13822,109 @@ $('#mmAdd').onclick = function(){
 };
 
 let dbQrTimer = null, dbQrNonce = '';
+let dbSmsTimer = null, dbSmsNonce = '';
 function stopDbQr(){ if(dbQrTimer){ clearInterval(dbQrTimer); dbQrTimer = null; } }
+function stopDbSms(){ if(dbSmsTimer){ clearInterval(dbSmsTimer); dbSmsTimer = null; } }
 
 function bindDoubaoAdd(){
   const btn = $('#dbAdd');
   if(!btn) return;
+
+  const smsSendBtn = $('#dbSmsSend');
+  const smsVerifyBtn = $('#dbSmsVerify');
+  if(smsSendBtn) smsSendBtn.onclick = function(){
+    stopDbSms();
+    const phone = $('#dbPhone').value.trim();
+    if(!phone){ $('#dbSmsMsg').textContent = '请先输入手机号'; return; }
+    const kind = $('#dbKind').value;
+    const label = $('#dbLabel').value.trim();
+    const autoClaim = $('#dbAuto').checked;
+    const start = function(){
+      stopDbQr();
+      $('#dbQrBox').hidden = true;
+      smsSendBtn.disabled = true;
+      smsSendBtn.textContent = '发送中…';
+      $('#dbSmsMsg').textContent = '';
+      $('#dbSmsBox').hidden = true;
+      $('#dbSmsStatus').textContent = '';
+      api('/doubao/api/login/sms/send', {
+        method:'POST',
+        body: JSON.stringify({ mobile: phone, kind: kind, label: label, autoClaim: autoClaim }),
+      })
+        .then(function(d){
+          dbSmsNonce = d.nonce;
+          $('#dbSmsCode').value = '';
+          $('#dbSmsBox').hidden = false;
+          $('#dbSmsStatus').textContent = d.message || '验证码已发送，请查收短信';
+          let left = Number(d.retryAfter || 60);
+          const tick = function(){
+            if(left > 0){
+              smsSendBtn.disabled = true;
+              smsSendBtn.textContent = '重新发送 (' + left + 's)';
+              left--;
+            } else {
+              stopDbSms();
+              smsSendBtn.disabled = false;
+              smsSendBtn.textContent = '重新发送验证码';
+            }
+          };
+          tick();
+          dbSmsTimer = setInterval(tick, 1000);
+        })
+        .catch(function(e){
+          smsSendBtn.disabled = false;
+          smsSendBtn.textContent = '发送验证码';
+          const msg = String(e.message || e);
+          $('#dbSmsMsg').textContent = msg;
+          if(/扫码/.test(msg)) $('#dbSmsMsg').textContent = msg + '（请使用下方扫码登录）';
+        });
+    };
+    if(autoClaim){
+      uiConfirm('开启自动领取后，Worker 会在有可领取任务时直接提交签到请求。\\n若在开放窗口前提交可能返回 710010702 并消耗当天机会，确定短信登录并开启？', start);
+    } else {
+      start();
+    }
+  };
+
+  if(smsVerifyBtn) smsVerifyBtn.onclick = function(){
+    const code = $('#dbSmsCode').value.trim();
+    if(!dbSmsNonce){ $('#dbSmsMsg').textContent = '请先发送验证码'; return; }
+    if(!/^\\d{4,8}$/.test(code)){ $('#dbSmsMsg').textContent = '请输入 4-8 位短信验证码'; return; }
+    smsVerifyBtn.disabled = true;
+    smsVerifyBtn.textContent = '登录中…';
+    $('#dbSmsMsg').textContent = '';
+    api('/doubao/api/login/sms/verify', {
+      method:'POST',
+      body: JSON.stringify({ nonce: dbSmsNonce, code: code }),
+    })
+      .then(function(r){
+        stopDbSms();
+        $('#dbPhone').value = '';
+        $('#dbSmsCode').value = '';
+        $('#dbLabel').value = '';
+        $('#dbCookie').value = '';
+        $('#dbAuto').checked = false;
+        dbSmsNonce = '';
+        $('#dbSmsStatus').textContent = '登录成功，已保存为「' + (r.label || '账号') + '」';
+        if(r.account) addPendingAccount('doubao', r.account);
+        toast('已添加：' + (r.label || '账号'));
+        load('doubao');
+        scheduleAddedReload('doubao');
+        if(smsSendBtn){
+          smsSendBtn.disabled = false;
+          smsSendBtn.textContent = '发送验证码';
+        }
+      })
+      .catch(function(e){
+        const msg = String(e.message || e);
+        $('#dbSmsMsg').textContent = msg;
+        $('#dbSmsStatus').textContent = msg;
+      })
+      .then(function(){
+        smsVerifyBtn.disabled = false;
+        smsVerifyBtn.textContent = '验证码登录添加';
+      });
+  };
   btn.onclick = function(){
     const cookie = $('#dbCookie').value.trim();
     if(!cookie){ $('#dbAddMsg').textContent = '请先粘贴 Cookie'; return; }
@@ -13512,7 +13941,9 @@ function bindDoubaoAdd(){
           $('#dbLabel').value = '';
           $('#dbCookie').value = '';
           $('#dbAuto').checked = false;
+          if(r.account) addPendingAccount('doubao', r.account);
           toast('已添加：' + ((r.account && r.account.label) || '账号'));
+          scheduleAddedReload('doubao');
           return load('doubao');
         })
         .catch(function(e){ $('#dbAddMsg').textContent = String(e.message || e); })
@@ -13528,6 +13959,9 @@ function bindDoubaoAdd(){
   const qrBtn = $('#dbQrAdd');
   if(qrBtn) qrBtn.onclick = function(){
     stopDbQr();
+    stopDbSms();
+    $('#dbSmsBox').hidden = true;
+    $('#dbSmsMsg').textContent = '';
     const kind = $('#dbKind').value;
     const label = $('#dbLabel').value.trim();
     const autoClaim = $('#dbAuto').checked;
@@ -13572,7 +14006,7 @@ function bindDoubaoAdd(){
                 toast('已添加：' + (r.label || '账号'));
                 load('doubao');
                 scheduleAddedReload('doubao');
-                qrBtn.textContent = '扫码登录添加账号';
+                qrBtn.textContent = '扫码登录添加账号（备选）';
               } else if(r.status === 'scanned'){
                 $('#dbQrStatus').textContent = r.message || '已扫码，请在手机上确认登录';
               } else if(r.status === 'waiting'){
@@ -13595,7 +14029,7 @@ function bindDoubaoAdd(){
         })
         .catch(function(e){
           qrBtn.disabled = false;
-          qrBtn.textContent = '扫码登录添加账号';
+          qrBtn.textContent = '扫码登录添加账号（备选）';
           $('#dbAddMsg').textContent = String(e.message || e);
         });
     };
@@ -14315,6 +14749,7 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
     const delBtn = tr.querySelector('[data-del]');
     const infoBtn = tr.querySelector('[data-info]');
     const renameBtn = tr.querySelector('[data-rename]');
+    const modeBtn = tr.querySelector('[data-mode]');
     if(!opsBtn && !delBtn) return;
 
     // 行内已不放删除按钮时，用 data-one 的平台/ID 拼出同样的删除目标
@@ -14325,7 +14760,17 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
       delParts: delBtn ? delBtn.dataset.del.split('|') : (oneParts ? [oneParts[0], oneParts[1]] : null),
       infoParts: infoBtn ? infoBtn.dataset.info.split('|') : null,
       renameEl: renameBtn || null,
+      modeBtn: modeBtn || null,
     };
+    const autoEl = document.getElementById('ctxAuto');
+    if(autoEl){
+      if(modeBtn){
+        autoEl.hidden = false;
+        document.getElementById('ctxAutoText').textContent = modeBtn.dataset.on === '1' ? '关闭自动领取' : '开启自动领取';
+      } else {
+        autoEl.hidden = true;
+      }
+    }
     if(ctxTarget.oneParts) ctxTarget.platform = ctxTarget.oneParts[0];
     if(ctxTarget.oneParts) ctxTarget.id = ctxTarget.oneParts[1];
     const labEl = tr.querySelector('.lab');
@@ -14389,6 +14834,11 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
     const parts = [ctxTarget.oneParts[0], ctxTarget.oneParts[1], '1'];
     const b = document.querySelector('[data-one="' + parts.join('|') + '"]');
     if(b) b.click();
+  };
+  document.getElementById('ctxAuto').onclick = function(){
+    if(!ctxTarget || !ctxTarget.modeBtn) return;
+    hideCtx();
+    ctxTarget.modeBtn.click();
   };
   document.getElementById('ctxInfo').onclick = function(){
     if(!ctxTarget || !ctxTarget.infoParts) return;
@@ -14968,7 +15418,7 @@ const PAGE_HTML = `<!DOCTYPE html>
       <div class="page-head">
         <div class="page-head-text">
           <h2>豆包</h2>
-          <p>扫码登录或粘贴 Cookie 添加豆包 / 豆包工作账号；按桌面客户端参数查询每日签到活动，默认只查询不领取。</p>
+          <p>手机号验证码、扫码或粘贴 Cookie 添加豆包 / 豆包工作账号；按桌面客户端参数查询每日签到活动，默认只查询不领取。</p>
         </div>
         <div class="page-actions">
           <button class="ghost" data-refresh="doubao" title="重新加载账号列表">刷新</button>
@@ -15013,7 +15463,18 @@ const PAGE_HTML = `<!DOCTYPE html>
             <label class="db-lab db-lab-flex">
               <input type="checkbox" id="dbAuto"> 允许自动领取签到
             </label>
-            <button class="pri block mt8" id="dbQrAdd">扫码登录添加账号</button>
+            <label class="db-lab" for="dbPhone">手机号（短信验证码登录）</label>
+            <input class="db-inp" id="dbPhone" type="tel" inputmode="numeric" maxlength="20" placeholder="11 位手机号" autocomplete="tel">
+            <button class="pri block mt8" id="dbSmsSend">发送验证码</button>
+            <div class="err" id="dbSmsMsg"></div>
+            <div class="qr-box" id="dbSmsBox" hidden>
+              <label class="db-lab" for="dbSmsCode">短信验证码</label>
+              <input class="db-inp" id="dbSmsCode" type="text" inputmode="numeric" maxlength="8" placeholder="输入短信验证码" autocomplete="one-time-code">
+              <button class="pri block mt8" id="dbSmsVerify">验证码登录添加</button>
+              <div class="hint" id="dbSmsStatus"></div>
+            </div>
+            <div class="side-sep"></div>
+            <button class="block mt8" id="dbQrAdd">扫码登录添加账号（备选）</button>
             <div class="qr-box" id="dbQrBox" hidden>
               <img class="qr-img" id="dbQrImg" alt="豆包登录二维码" width="200" height="200">
               <div class="hint" id="dbQrStatus"></div>
@@ -15023,7 +15484,7 @@ const PAGE_HTML = `<!DOCTYPE html>
             <textarea class="db-cookie" id="dbCookie" placeholder="从 www.doubao.com/chat/ 的 Network 里复制完整 Cookie；必须包含 sessionid 或 sessionid_ss" spellcheck="false"></textarea>
             <button class="block mt8" id="dbAdd">粘贴 Cookie 添加</button>
             <div class="err" id="dbAddMsg"></div>
-            <div class="side-note">扫码登录走官方 passport 协议：Worker 自动暖会话、取 CSRF、出码并轮询确认，成功后直接保存完整 Cookie。签到请求按豆包电脑版 2.36.x 的 aid / 版本号 / 设备号 / SamanthaDoubao UA 对齐；710010702 多为开放窗口未到或风控，会节流后重试；飞书企业号可能不参与活动。</div>
+            <div class="side-note">手机号验证码登录走官方 passport 协议（纯 HTTP）：Worker 自动取 CSRF、签名并发送验证码，验证后跟随跳转收集完整 Cookie；若触发图形滑块、零信任环境校验或强制扫码，会提示改用下方扫码登录。扫码登录同样是 passport 纯 HTTP 协议，作为短信登录的备选。签到请求按豆包电脑版 2.36.x 的 aid / 版本号 / 设备号 / SamanthaDoubao UA 对齐；710010702 多为开放窗口未到或风控，会节流后重试；飞书企业号可能不参与活动。</div>
           </div>
         </aside>
       </div>
@@ -15412,6 +15873,7 @@ const PAGE_HTML = `<!DOCTYPE html>
   <div class="ctx-label" id="ctxLabel"></div>
   <button class="ctx-item" role="menuitem" id="ctxSign"><svg viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>签到</button>
   <button class="ctx-item" role="menuitem" id="ctxResign"><svg viewBox="0 0 24 24"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>强制重签</button>
+  <button class="ctx-item" role="menuitem" id="ctxAuto" hidden><svg viewBox="0 0 24 24"><rect x="1" y="5" width="22" height="14" rx="7"/><circle cx="16" cy="12" r="3"/></svg><span id="ctxAutoText">开启自动领取</span></button>
   <button class="ctx-item" role="menuitem" id="ctxInfo"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>账户信息</button>
   <button class="ctx-item" role="menuitem" id="ctxRename"><svg viewBox="0 0 24 24"><path d="M4 20h3.6L19 8.6a2.2 2.2 0 0 0-3.1-3.1L4.5 16.9V20z"/></svg>修改备注</button>
   <div class="ctx-sep"></div>
