@@ -109,7 +109,7 @@ test('上游版本核对：/api/version 需要登录，环境变量覆盖能反�
   assert.equal(data.upstream.trae.ide, '1.107.1');
   assert.equal(data.upstream.qoder.cn, '0.4.8');
   assert.equal(data.upstream.qoder.intl, '0.4.8');
-  assert.equal(data.upstream.doubao.client, '2.33.5');
+  assert.equal(data.upstream.doubao.client, '2.36.10');
   assert.equal(JSON.stringify(data).includes(env.MASTER_KEY), false);
   assert.equal(JSON.stringify(data).includes(env.ADMIN_TOKEN), false);
   assert.equal(data.metrics.enabled, false);

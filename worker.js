@@ -186,7 +186,16 @@ const UPSTREAM_VERSIONS = {
     ua: 'workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0',
   },
   qoder: { client: '0.4.8', poll: '1.0.1', pollClientType: '5' },
-  doubao: { client: '2.33.5', runtime: '3.42.2' },
+  // 豆包电脑版 2.36.10 抓包：pc_version / runtime_version / chromium_version / aid
+  // 必须与官方客户端一致；签到活动按 aid=582478 + 完整桌面 query 下发 daily_signin。
+  doubao: {
+    client: '2.36.10',
+    runtime: '3.46.3',
+    chromium: '147.0.7727.149',
+    aid: '582478',
+    channel: 'win',
+    versionCode: '20800',
+  },
   // MiniMax Code：桌面端版本号参与签到请求签名，可用 MINIMAX_DESKTOP_VERSION 覆盖
   minimax: { desktop: '3.1.19' },
 };
@@ -226,6 +235,8 @@ function effectiveVersions(env) {
     doubao: {
       client: UPSTREAM_VERSIONS.doubao.client,
       runtime: UPSTREAM_VERSIONS.doubao.runtime,
+      chromium: UPSTREAM_VERSIONS.doubao.chromium,
+      aid: UPSTREAM_VERSIONS.doubao.aid,
       // 账号记录里的旧 clientVersion 已不再使用，请求统一用上面的全局值。
     },
     minimax: {
@@ -5331,9 +5342,16 @@ const EP = {
 const V3_GROUP = 'pc_incentive_task_mvp_v3';
 const CLIENT_VERSION = UPSTREAM_VERSIONS.doubao.client;
 const RUNTIME_VERSION = UPSTREAM_VERSIONS.doubao.runtime;
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36';
+const CHROMIUM_VERSION = UPSTREAM_VERSIONS.doubao.chromium;
+const DOUBAO_AID = UPSTREAM_VERSIONS.doubao.aid;
+const CHANNEL = UPSTREAM_VERSIONS.doubao.channel;
+const VERSION_CODE = UPSTREAM_VERSIONS.doubao.versionCode;
+// 桌面端活动页按 UA 里是否带 SamanthaDoubao 判定客户端环境；缺了可能被 UI 拦或风控
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/' +
+  CHROMIUM_VERSION + ' Safari/537.36 SamanthaDoubao/' + CLIENT_VERSION;
 const COOLDOWN_MIN = 30;
-const OFFICIAL_CODE = 710010702;   // 需要官方活动页 SDK；继续重试只会浪费当天机会
+const OFFICIAL_CODE = 710010702;   // 每日开放窗口未到 / 请求风控拒绝 / 旧请求缺参，统一视为可重试
+const OFFICIAL_RETRY_MS = 10 * 60 * 1000; // 710010702 最少隔 10 分钟再试，避免反复提交消耗当天机会
 
 /* ---------------- 加密 / 账号存储：委托共享管道 ---------------- */
 
@@ -5407,35 +5425,54 @@ const hasSession = (pairs) => !!(pairs.sessionid || pairs.sessionid_ss);
 
 /* ---------------- HTTP ---------------- */
 
+/**
+ * 每个账号一套稳定的数字设备号。
+ * 官方客户端 query 的 device_id / fp=verify_<device_id> 必须是数字；
+ * 历史记录里可能存过 verify_ 前缀或自定义串，这类值直接忽略，按 sessionid 确定性派生，
+ * 避免多个账号共用同一设备身份。
+ */
+function derivedDeviceId(acct) {
+  const saved = String(acct.deviceId || '').trim();
+  if (/^\d{8,21}$/.test(saved)) return saved;
+  const pairs = parseCookie(acct.cookie).pairs;
+  const seed = pairs.sessionid || pairs.sessionid_ss || String(acct.id || 'doubao-anon');
+  const hex = md5Hex('doubao-device:' + seed);
+  let digits = '';
+  for (const ch of hex) {
+    digits += String(parseInt(ch, 16) % 10);
+    if (digits.length >= 16) break;
+  }
+  return digits.padStart(16, '0');
+}
+
 function queryParams(acct) {
+  const deviceId = derivedDeviceId(acct);
   const p = new URLSearchParams({
-    aid: '1044603',
-    real_aid: '1044603',
+    version_code: VERSION_CODE,
+    language: 'zh',
     device_platform: 'web',
-    version_code: '20800',
-    samantha_web: '1',
-    web_platform: 'desktop',
     doubao_device_platform: 'desktop',
-    client_platform: 'pc_client',
+    aid: DOUBAO_AID,
+    real_aid: DOUBAO_AID,
     pkg_type: 'release_version',
-    runtime: 'web',
-    runtime_version: RUNTIME_VERSION,
+    device_id: deviceId,
     // 版本号统一取当前常量：账号记录里的旧 clientVersion 只是历史残留，
     // 继续沿用会让升级后的 UPSTREAM_VERSIONS 对老账号永远不生效。
     pc_version: CLIENT_VERSION,
     doubao_pc_version: CLIENT_VERSION,
-    'use-olympus-account': '1',
-    language: 'zh',
     region: 'CN',
     sys_region: 'CN',
+    samantha_web: '1',
+    web_platform: 'desktop',
+    'use-olympus-account': '1',
+    runtime: 'web',
+    runtime_version: RUNTIME_VERSION,
+    client_platform: 'pc_client',
+    chromium_version: CHROMIUM_VERSION,
+    channel: CHANNEL,
+    fp: 'verify_' + deviceId,
   });
-  if (acct.deviceId) {
-    p.set('device_id', acct.deviceId);
-    p.set('fp', 'verify_' + acct.deviceId);
-  } else if (acct.fingerprint) {
-    p.set('fp', acct.fingerprint);
-  }
-  if (acct.webId) p.set('web_id', acct.webId);
+  if (acct.webId && /^\d{8,21}$/.test(String(acct.webId).trim())) p.set('web_id', String(acct.webId).trim());
   return p;
 }
 
@@ -5544,15 +5581,21 @@ function collectTasks(value, group, out = [], depth = 0) {
       if (!item) continue;
       const rowGroup = String(row.campaign_group_code || cur || group).trim();
       const info = row.daily_checkin;
-      const daily = !!(info && typeof info === 'object' && typeof info.checked_in_today === 'boolean');
-      const checked = daily && info.checked_in_today === true;
-      const reward = daily && info.reward && typeof info.reward === 'object' ? info.reward : null;
+      const taskKind = String(row.task_kind || '').trim();
+      const isDailySignin = item === 'daily_signin' || taskKind === 'daily_signin';
+      const hasDailyInfo = !!(info && typeof info === 'object' && typeof info.checked_in_today === 'boolean');
+      // 2026-11 起部分返回只带 task_status 不带 daily_checkin；
+      // 两种口径都认，避免把「能签」误判成「没有签到任务」。
+      const daily = hasDailyInfo || (isDailySignin && row.task_status !== undefined && row.task_status !== null);
+      const taskStatus = row.task_status !== undefined && row.task_status !== null ? Number(row.task_status) : null;
+      const checked = daily && (hasDailyInfo ? info.checked_in_today === true : taskStatus === 3);
+      const reward = hasDailyInfo && info.reward && typeof info.reward === 'object' ? info.reward : null;
       const summaries = Array.isArray(row.reward_summaries) ? row.reward_summaries[0] : null;
       const rawPoints = (reward && reward.reward_amount) ?? (summaries && summaries.reward_amount) ?? null;
       const nPoints = Number(rawPoints);
       // 缺字段是「不知道」，0 是「到账 0」，别混成一个数
       const points = rawPoints == null || rawPoints === '' || !Number.isFinite(nPoints) ? null : nPoints;
-      const streak = daily ? Number(info.continuous_days ?? 0) || 0 : 0;
+      const streak = daily ? Number((hasDailyInfo && info.continuous_days) ?? 0) || 0 : 0;
       const task = {
         key: item,
         group: rowGroup,
@@ -5574,19 +5617,31 @@ function collectTasks(value, group, out = [], depth = 0) {
   return out;
 }
 
+/**
+ * 读取签到状态。
+ * 豆包电脑版 2.36.x 的活动页直接调 `/alice/ug/campaign/v3/detail/`；
+ * `/alice/user/launch` 在新版里经常返回空 group 或 710010702，不能作为唯一入口，
+ * 否则会把正常账号误判成「没有活动」。这里先查 v3 详情，失败再回退 launch 发现活动组。
+ */
 async function probeAccount(acct) {
-  const launch = await fetchLaunch(acct);
-  if (!launch.group) {
-    return {
-      ok: false,
-      state: 'inactive',
-      msg: '活动组未下发：可能是 Cloudflare 出口 IP 不在中国大陆，或该账号没有活动',
-      group: '',
-      tasks: [],
-    };
+  let group = V3_GROUP;
+  let detail = null;
+  try {
+    detail = await fetchDetail(acct, group);
+  } catch (e) {
+    if (e && (e.state === 'token_dead' || e.state === 'rate')) throw e;
+    let launch = null;
+    try {
+      launch = await fetchLaunch(acct);
+    } catch (le) {
+      if (le && (le.state === 'token_dead' || le.state === 'rate')) throw le;
+      throw e;
+    }
+    if (!launch.group || launch.group === V3_GROUP) throw e;
+    group = launch.group;
+    detail = await fetchDetail(acct, group);
   }
-  const detail = await fetchDetail(acct, launch.group);
-  const tasks = collectTasks(detail.json?.data || detail.json, launch.group).filter((t) => t.daily);
+  const tasks = collectTasks(detail.json?.data || detail.json, group).filter((t) => t.daily);
   if (!tasks.length) {
     const raw = JSON.stringify(detail.json || {});
     const looksLikeCampaign = /campaign|task|milestone/i.test(raw);
@@ -5595,8 +5650,8 @@ async function probeAccount(acct) {
       state: 'inactive',
       msg: looksLikeCampaign
         ? '活动详情结构未识别：接口返回了 campaign 数据，但没有每日签到字段'
-        : '没有每日签到任务：豆包工作/企业号通常没有，或活动未投放',
-      group: launch.group,
+        : '当前账号没有每日签到任务（活动未投放，或飞书企业号不参与）',
+      group,
       tasks,
     };
   }
@@ -5605,7 +5660,7 @@ async function probeAccount(acct) {
       ok: false,
       state: 'wait',
       msg: '存在多个每日签到任务，已停止自动领取',
-      group: launch.group,
+      group,
       tasks,
     };
   }
@@ -5618,7 +5673,7 @@ async function probeAccount(acct) {
       : (task.points != null
           ? '今日可领取 +' + task.points + ' 额度'
           : '今日可领取（上游未返回到账额度）'),
-    group: launch.group,
+    group,
     task,
     tasks,
   };
@@ -5637,7 +5692,12 @@ async function signinOne(env, acct, { force = false } = {}) {
   if (!force && Number(acct.cooldownUntil || 0) > now) {
     return { ...base, state: 'cooldown', msg: '限流冷却中' };
   }
-  // 710010702 / 待确认 当天不再提交，避免重复领取把当天机会耗掉
+  // 710010702 不再锁死整天：只做 10 分钟节流，窗口开放后还能重试
+  if (!force && acct.lastState === 'official' && Number(acct.lastAttemptAt || 0) > 0
+      && now - Number(acct.lastAttemptAt) < OFFICIAL_RETRY_MS) {
+    return { ...base, state: 'official', msg: acct.lastMsg || '签到暂未开放（710010702），稍后重试' };
+  }
+  // 待确认 / 回执业务错误当天不再提交，避免重复领取把当天机会耗掉
   const burnGuard = acct.noClaimDate === today;
 
   let result;
@@ -5668,7 +5728,7 @@ async function signinOne(env, acct, { force = false } = {}) {
       acct.lastMsg = probe.msg + '；该账号未开启自动领取';
       result = { ...base, state: 'available', msg: acct.lastMsg };
     } else if (burnGuard) {
-      // 保留当天第一次被熔断的真实原因，避免所有情况都显示“需客户端”
+      // 保留当天第一次被熔断的真实原因，避免所有情况都显示「待开放」
       acct.lastState = acct.noClaimState || 'official';
       acct.lastMsg = acct.noClaimMsg || '今天已经提交过领取（或需要电脑版），为避免重复消耗当天机会，不再重试';
       result = { ...base, state: acct.lastState, msg: acct.lastMsg };
@@ -5684,12 +5744,34 @@ async function signinOne(env, acct, { force = false } = {}) {
       if (cb.rate) throw failError('领取被限流（429），稍后重试', 'rate');
 
       if (cb.code === OFFICIAL_CODE || bizCode === OFFICIAL_CODE) {
-        acct.noClaimDate = today;
-        acct.noClaimState = 'official';
-        acct.noClaimMsg = '领取被拒（710010702）：需要豆包电脑版客户端发起；今天不要再重试，避免作废当天额度';
-        acct.lastState = 'official';
-        acct.lastMsg = acct.noClaimMsg;
-        result = { ...base, state: 'official', msg: acct.lastMsg };
+        // 710010702 不能直接当成「需要客户端 / 今天没戏」：实测它可能是每日开放窗口未到、
+        // 通用风控拒绝或请求参数未对齐。先回读详情确认是否已到账；未到账只做 10 分钟节流，
+        // 不再锁死整天（否则 08:10 的定时任务会把一整天机会直接判没）。
+        let landed = null;
+        try {
+          const again = await fetchDetail(acct, probe.task.group);
+          const rows = collectTasks(again.json?.data || again.json, probe.task.group);
+          const t = rows.find((x) => x.daily && x.key === probe.task.key);
+          if (t && t.checked) landed = t;
+        } catch {
+          /* 回读失败按待重试处理 */
+        }
+        acct.lastAttemptAt = now;
+        acct.noClaimDate = '';
+        acct.noClaimState = '';
+        acct.noClaimMsg = '';
+        if (landed) {
+          acct.lastState = 'already';
+          acct.lastOkDate = today;
+          acct.lastStreak = landed.streak;
+          if (acct.lastCredit == null && landed.points != null) acct.lastCredit = landed.points;
+          acct.lastMsg = '今日已签到' + (landed.streak ? '（连续 ' + landed.streak + ' 天）' : '');
+          result = { ...base, state: 'already', msg: acct.lastMsg };
+        } else {
+          acct.lastState = 'official';
+          acct.lastMsg = '签到暂未开放或请求被风控（710010702）：每日开放时间会漂移，稍后可再试';
+          result = { ...base, state: 'official', msg: acct.lastMsg };
+        }
       } else if (bizCode != null && bizCode !== 0) {
         acct.noClaimDate = today;
         acct.noClaimState = 'error';
@@ -5701,6 +5783,17 @@ async function signinOne(env, acct, { force = false } = {}) {
         acct.lastState = 'error';
         acct.lastMsg = '领取失败（HTTP ' + claim.status + '）' + (cb.msg ? ' · ' + cb.msg : '');
         result = { ...base, state: 'error', msg: acct.lastMsg };
+      } else if (receipt.checked_in === true && receipt.idempotent === true) {
+        // 幂等命中：今天已经被其它端/前一次提交签过，不能重复累计到账额度
+        const streak = Number(receipt.continuous_days) > 0 ? Number(receipt.continuous_days) : (probe.task.streak || 0);
+        acct.lastState = 'already';
+        acct.lastOkDate = today;
+        acct.lastStreak = streak;
+        acct.lastMsg = '今日已签到（幂等命中）' + (streak ? '（连续 ' + streak + ' 天）' : '');
+        acct.noClaimDate = '';
+        acct.noClaimState = '';
+        acct.noClaimMsg = '';
+        result = { ...base, state: 'already', msg: acct.lastMsg, points: 0 };
       } else if (receipt.checked_in === true) {
         // 回执只代表动作被接受，必须再用详情确认 checked_in_today
         let confirmed = false;
@@ -6009,22 +6102,35 @@ async function handleInspect(request, env) {
   }
   if (!acct) return json({ error: '没有可诊断的账号' }, 404);
   try {
-    const launch = await fetchLaunch(acct);
-    let detail = null;
-    let tasks = [];
-    if (launch.group) {
-      detail = await fetchDetail(acct, launch.group);
-      tasks = collectTasks(detail.json?.data || detail.json, launch.group);
+    // launch 仅作为诊断信息，失败不影响 v3/detail 只读查询
+    let launch = null;
+    try {
+      launch = await fetchLaunch(acct);
+    } catch (e) {
+      if (e && (e.state === 'token_dead' || e.state === 'rate')) throw e;
     }
+    let group = launch?.group || V3_GROUP;
+    let detail = null;
+    try {
+      detail = await fetchDetail(acct, group);
+    } catch (e) {
+      if (group !== V3_GROUP) {
+        group = V3_GROUP;
+        detail = await fetchDetail(acct, group);
+      } else {
+        throw e;
+      }
+    }
+    const tasks = collectTasks(detail.json?.data || detail.json, group);
     const daily = tasks.filter((t) => t.daily);
     const out = {
       label: acct.label,
       kind: acct.kind,
       autoClaim: !!acct.autoClaim,
-      group: launch.group,
+      group,
       dailyTasks: sanitizeInspect(daily),
       tasks: sanitizeInspect(tasks.slice(0, 12)),
-      launch: sanitizeInspect(launch.raw),
+      launch: launch ? sanitizeInspect(launch.raw) : null,
       detail: detail ? sanitizeInspect(detail.json) : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     };
@@ -8999,7 +9105,7 @@ const clipNotifyText = (text, max) => {
 };
 
 /* 统一状态口径：通知、统计、页面共用同一套映射，避免同一天两处数字对不上。
-   成功=checked；已处理=already/skipped；待处理=冷却/无活动/需客户端等非故障状态；
+   成功=checked；已处理=already/skipped；待处理=冷却/无活动/待开放等非故障状态；
    失败只有 error/token_dead。 */
 const STATE_SUCCESS = new Set(['checked']);
 const STATE_DONE = new Set(['already', 'skipped']);
@@ -10663,7 +10769,7 @@ function tagDoubao(a, now){
   if(!a.ranToday && ['official','confirming','available'].indexOf(a.lastState) >= 0){
     return '<span class="tag t-idle">今日未签</span>';
   }
-  if(a.lastState==='official') return '<span class="tag t-warn">需客户端</span>';
+  if(a.lastState==='official') return '<span class="tag t-warn">待开放</span>';
   if(a.lastState==='confirming') return '<span class="tag t-warn">待确认</span>';
   if(a.lastState==='available') return '<span class="tag t-warn">可领取</span>';
   if(a.lastState==='inactive') return '<span class="tag t-idle">无签到</span>';
@@ -11613,7 +11719,7 @@ const STATE_ZH = {
   new:'待运行', checked:'已领取', already:'今日已签', skipped:'今日已跳过',
   pending:'待确认', confirming:'待确认', error:'失败', token_dead:'令牌失效',
   rate:'限流', cooldown:'冷却中', wait:'暂无可领', available:'可领取',
-  inactive:'无活动', official:'需客户端', blocked:'设备已领',
+  inactive:'无活动', official:'待开放', blocked:'设备已领',
   busy:'处理中', disabled:'已停用',
 };
 const STATE_HINT = {
@@ -11630,7 +11736,7 @@ const STATE_HINT = {
   wait:'接口没有可领取的活动',
   available:'今天可以领取，但这个账号没开自动领取',
   inactive:'没有可参与的签到活动',
-  official:'需要豆包电脑版客户端发起',
+  official:'签到窗口未开放或请求被风控（710010702），稍后自动重试',
   blocked:'同一设备今天已被其他账号领取',
   busy:'另一个任务正在处理该账号，稍后重试即可',
   disabled:'账号已停用，不参与批量与定时签到',
@@ -11780,7 +11886,7 @@ function bindDoubaoOps(){
           .catch(function(e){ showErr('doubao', e); });
       };
       if(!on){
-        uiConfirm('开启自动领取后，Worker 会在有可领取任务时直接提交 claim。\\n网页端领取可能返回 710010702，并可能作废当天额度。确定开启？', saveMode);
+        uiConfirm('开启自动领取后，Worker 会在有可领取任务时直接提交签到请求。\\n若在开放窗口前提交可能返回 710010702 并消耗当天机会，确定开启？', saveMode);
       } else {
         saveMode();
       }
@@ -11809,7 +11915,7 @@ function renderDoubao(d){
   const pg = pageAccounts('doubao', filtered);
   const risky = d.accounts.filter(function(a){ return a.autoClaim; }).length;
   const warn = risky
-    ? '<div class="hint hint-warn">有 ' + risky + ' 个账号开启了自动领取：网页端可能返回 710010702 并作废当天额度，请确认已知晓风险。</div>'
+    ? '<div class="hint hint-warn">有 ' + risky + ' 个账号开启了自动领取：提前提交可能返回 710010702 并消耗当天机会，请确认已知晓风险。</div>'
     : '';
   const cols = [
     { key:'label', label:'备注' },
@@ -12520,7 +12626,7 @@ function runAll(){
   const accts = (state.data.doubao && state.data.doubao.accounts) || [];
   const risky = accts.filter(function(a){ return a.autoClaim; }).length;
   if(risky){
-    uiConfirm('有 ' + risky + ' 个豆包账号开启了自动领取，会直接提交 claim。\\n网页端可能返回 710010702 并作废当天额度，确定继续？', runAllNow);
+    uiConfirm('有 ' + risky + ' 个豆包账号开启了自动领取，会直接提交签到请求。\\n若在开放窗口前提交可能返回 710010702 并消耗当天机会，确定继续？', runAllNow);
     return;
   }
   runAllNow();
@@ -13149,7 +13255,7 @@ function bindDoubaoAdd(){
         .then(function(){ btn.disabled = false; btn.textContent = '添加账号'; });
     };
     if($('#dbAuto').checked){
-      uiConfirm('开启自动领取后，Worker 会在有可领取任务时直接提交 claim。\\n网页端领取可能返回 710010702，并可能作废当天额度。确定添加并开启？', doAdd);
+      uiConfirm('开启自动领取后，Worker 会在有可领取任务时直接提交签到请求。\\n若在开放窗口前提交可能返回 710010702 并消耗当天机会，确定添加并开启？', doAdd);
     } else {
       doAdd();
     }
@@ -13572,7 +13678,7 @@ document.querySelectorAll('[data-run]').forEach(function(b){
       const accts = (state.data.doubao && state.data.doubao.accounts) || [];
       const n = accts.filter(function(a){ return a.autoClaim; }).length;
       if(n){
-        uiConfirm('有 ' + n + ' 个豆包账号开启了自动领取，会直接提交 claim。\\n网页端可能返回 710010702 并作废当天额度，确定继续？', function(){
+        uiConfirm('有 ' + n + ' 个豆包账号开启了自动领取，会直接提交签到请求。\\n若在开放窗口前提交可能返回 710010702 并消耗当天机会，确定继续？', function(){
           runPlatform(p, false);
         });
         return;
@@ -14517,7 +14623,7 @@ const PAGE_HTML = `<!DOCTYPE html>
       <div class="page-head">
         <div class="page-head-text">
           <h2>豆包</h2>
-          <p>粘贴网页 Cookie 添加账号；默认只查询不领取，自动领取有额度作废风险。</p>
+          <p>粘贴豆包 / 豆包工作 Cookie 添加账号；按桌面客户端参数查询每日签到活动，默认只查询不领取。</p>
         </div>
         <div class="page-actions">
           <button class="ghost" data-refresh="doubao" title="重新加载账号列表">刷新</button>
@@ -14562,11 +14668,11 @@ const PAGE_HTML = `<!DOCTYPE html>
             <label class="db-lab" for="dbCookie">Cookie</label>
             <textarea class="db-cookie" id="dbCookie" placeholder="从 www.doubao.com/chat/ 的 Network 里复制完整 Cookie；必须包含 sessionid 或 sessionid_ss" spellcheck="false"></textarea>
             <label class="db-lab db-lab-flex">
-              <input type="checkbox" id="dbAuto"> 允许自动领取（有风险）
+              <input type="checkbox" id="dbAuto"> 允许自动领取签到
             </label>
             <button class="pri block mt8" id="dbAdd">添加账号</button>
             <div class="err" id="dbAddMsg"></div>
-            <div class="side-note">网页端领取可能返回 710010702，并可能作废当天额度；建议先在豆包电脑版里领取。豆包工作/企业号通常没有每日签到。</div>
+            <div class="side-note">请求按豆包电脑版 2.36.x 的 aid / 版本号 / 设备号 / SamanthaDoubao UA 对齐，只依赖 Cookie 里的 sessionid。签到返回 710010702 多为每日开放窗口未到或风控，Worker 会节流后重试；飞书企业号可能不参与活动。</div>
           </div>
         </aside>
       </div>

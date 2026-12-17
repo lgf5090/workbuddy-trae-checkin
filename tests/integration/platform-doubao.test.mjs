@@ -16,12 +16,15 @@ function doubaoMock({ checked = false, group = 'pc_incentive_task_mvp_v3' } = {}
         claimed = true;
         return jsonResponse({ code: 0, data: { checked_in: true, reward_amount: 20 } });
       }
+      // group 为空模拟「当前账号没有每日签到任务」
+      if (!group) return jsonResponse({ code: 0, data: { tasks: [] } });
       return jsonResponse({
         code: 0,
         data: {
-          campaigns: [{
-            campaign_code: 't1',
+          tasks: [{
+            campaign_code: 'daily_signin',
             campaign_group_code: group,
+            task_kind: 'daily_signin',
             title: '每日签到',
             daily_checkin: {
               checked_in_today: claimed,
@@ -357,7 +360,7 @@ test('豆包请求使用当前全局 clientVersion，忽略账号里的旧值', 
     body: JSON.stringify({ id: 'doubao-version' }),
   });
   assert.equal(res.status, 200);
-  assert.equal(seenVersion, '2.33.5', '应使用当前 UPSTREAM_VERSIONS，而不是账号旧值');
+  assert.equal(seenVersion, '2.36.10', '应使用当前 UPSTREAM_VERSIONS，而不是账号旧值');
 });
 
 test('豆包重复添加先回退再走索引合并，删除账号会清理索引', async (t) => {
@@ -427,4 +430,271 @@ test('并发添加同一 Cookie 只产生一条账号', async (t) => {
 
   const list = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.count, 1, '并发提交同一登录态只能有一条记录');
+});
+
+test('豆包工作按桌面端 2.36.10 参数直查 v3/detail，不依赖 launch', async (t) => {
+  const seen = { launch: 0, detailUrl: null, detailUa: '', body: null };
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.hostname !== 'www.doubao.com') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
+      if (u.pathname === '/alice/user/launch') {
+        seen.launch++;
+        return jsonResponse({ code: 710010702, msg: '系统错误' });
+      }
+      if (u.pathname === '/alice/ug/campaign/v3/detail/') {
+        seen.detailUrl = u;
+        seen.detailUa = request.headers.get('user-agent') || '';
+        seen.body = await request.json();
+        return jsonResponse({
+          code: 0,
+          data: {
+            tasks: [{
+              campaign_code: 'daily_signin',
+              campaign_group_code: 'pc_incentive_task_mvp_v3',
+              task_kind: 'daily_signin',
+              task_status: 3,
+              daily_checkin: {
+                checked_in_today: true,
+                continuous_days: 2,
+                last_checkin_date: '2026-12-17',
+                reward: { reward_amount: 200, reward_type: 'quota_grant' },
+              },
+            }],
+            progress: { total_amount: 3850 },
+          },
+        });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('doubao', {
+    id: 'doubao-work',
+    label: '豆包工作测试号',
+    kind: 'work',
+    cookie: 'sessionid=work-session-id',
+    autoClaim: true,
+    lastState: 'new',
+    noClaimDate: '',
+  });
+
+  const res = await h.fetch('/doubao/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'doubao-work' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'already');
+  assert.match(data.msg, /今日已签/);
+
+  assert.equal(seen.launch, 0, 'v3/detail 可用时不应再依赖 /alice/user/launch');
+  const q = seen.detailUrl.searchParams;
+  assert.equal(q.get('aid'), '582478');
+  assert.equal(q.get('real_aid'), '582478');
+  assert.equal(q.get('version_code'), '20800');
+  assert.equal(q.get('pc_version'), '2.36.10');
+  assert.equal(q.get('doubao_pc_version'), '2.36.10');
+  assert.equal(q.get('runtime_version'), '3.46.3');
+  assert.equal(q.get('chromium_version'), '147.0.7727.149');
+  assert.equal(q.get('channel'), 'win');
+  assert.equal(q.get('device_platform'), 'web');
+  assert.equal(q.get('doubao_device_platform'), 'desktop');
+  assert.equal(q.get('web_platform'), 'desktop');
+  assert.equal(q.get('samantha_web'), '1');
+  assert.equal(q.get('use-olympus-account'), '1');
+  assert.equal(q.get('region'), 'CN');
+  assert.equal(q.get('sys_region'), 'CN');
+  assert.match(q.get('device_id') || '', /^\d{16}$/);
+  assert.equal(q.get('fp'), 'verify_' + q.get('device_id'));
+  assert.match(seen.detailUa, /SamanthaDoubao\/2\.36\.10/);
+  assert.equal(seen.body.campaign_group_code, 'pc_incentive_task_mvp_v3');
+
+  const list = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list.accounts[0].kind, 'work');
+  assert.equal(list.accounts[0].signedToday, true);
+  assert.equal(list.accounts[0].lastStreak, 2);
+});
+
+test('豆包 710010702 回读确认后标记待开放，节流后可重试而不是锁死整天', async (t) => {
+  let claimCalls = 0;
+  let detailCalls = 0;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/alice/ug/campaign/v3/detail/') {
+        detailCalls++;
+        return jsonResponse({
+          code: 0,
+          data: {
+            tasks: [{
+              campaign_code: 'daily_signin',
+              campaign_group_code: 'pc_incentive_task_mvp_v3',
+              task_kind: 'daily_signin',
+              task_status: 1,
+              daily_checkin: {
+                checked_in_today: false,
+                continuous_days: 0,
+                reward: { reward_amount: 200 },
+              },
+            }],
+          },
+        });
+      }
+      if (u.pathname.endsWith('/landing/checkin')) {
+        claimCalls++;
+        return jsonResponse({ code: 710010702, msg: '系统错误' });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
+  await h.seedAccount('doubao', {
+    id: 'doubao-retry',
+    label: '豆包待开放',
+    kind: 'work',
+    cookie: 'sessionid=retry-session-id',
+    autoClaim: true,
+    lastState: 'new',
+    noClaimDate: '',
+  });
+  const runOne = () => h.fetch('/doubao/api/run-one', { method: 'POST', headers, body: JSON.stringify({ id: 'doubao-retry' }) });
+
+  let data = await (await runOne()).json();
+  assert.equal(data.state, 'official');
+  assert.match(data.msg, /710010702/);
+  const saved = await readDoubaoAccount(h, 'doubao-retry');
+  assert.equal(saved.noClaimDate, '', '710010702 不能把整天锁死');
+  assert.ok(saved.lastAttemptAt > 0);
+  assert.equal(claimCalls, 1);
+
+  // 10 分钟节流内不重复打上游
+  const d0 = detailCalls;
+  const c0 = claimCalls;
+  data = await (await runOne()).json();
+  assert.equal(data.state, 'official');
+  assert.equal(detailCalls, d0);
+  assert.equal(claimCalls, c0);
+
+  // 超过节流后允许再次尝试
+  await h.seedAccount('doubao', { ...saved, lastAttemptAt: Date.now() - 11 * 60 * 1000 });
+  data = await (await runOne()).json();
+  assert.equal(data.state, 'official');
+  assert.equal(claimCalls, c0 + 1);
+});
+
+test('豆包返回 710010702 但详情回读到已签到，记为已签', async (t) => {
+  let detailCalls = 0;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/alice/ug/campaign/v3/detail/') {
+        detailCalls++;
+        const checked = detailCalls > 1;
+        return jsonResponse({
+          code: 0,
+          data: {
+            tasks: [{
+              campaign_code: 'daily_signin',
+              campaign_group_code: 'pc_incentive_task_mvp_v3',
+              task_kind: 'daily_signin',
+              task_status: checked ? 3 : 1,
+              daily_checkin: { checked_in_today: checked, continuous_days: 3, reward: { reward_amount: 200 } },
+            }],
+          },
+        });
+      }
+      if (u.pathname.endsWith('/landing/checkin')) return jsonResponse({ code: 710010702, msg: '系统错误' });
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('doubao', {
+    id: 'doubao-landed',
+    label: '豆包风控回读',
+    kind: 'doubao',
+    cookie: 'sessionid=landed-session-id',
+    autoClaim: true,
+    lastState: 'new',
+    noClaimDate: '',
+  });
+  const res = await h.fetch('/doubao/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'doubao-landed' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'already');
+  assert.match(data.msg, /连续 3 天/);
+  const saved = await readDoubaoAccount(h, 'doubao-landed');
+  assert.equal(saved.lastOkDate, new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10));
+  assert.equal(saved.noClaimDate, '');
+});
+
+test('豆包幂等领取命中记为已签，不重复累计到账', async (t) => {
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/alice/ug/campaign/v3/detail/') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            tasks: [{
+              campaign_code: 'daily_signin',
+              campaign_group_code: 'pc_incentive_task_mvp_v3',
+              task_kind: 'daily_signin',
+              task_status: 1,
+              daily_checkin: { checked_in_today: false, continuous_days: 0, reward: { reward_amount: 200 } },
+            }],
+          },
+        });
+      }
+      if (u.pathname.endsWith('/landing/checkin')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            checked_in: true,
+            checkin_date: '2026-12-17',
+            continuous_days: 2,
+            idempotent: true,
+            reward_amount: 200,
+            reward_code: 'quota_grant',
+            reward_status: 3,
+          },
+        });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('doubao', {
+    id: 'doubao-idem',
+    label: '豆包幂等',
+    kind: 'doubao',
+    cookie: 'sessionid=idem-session-id',
+    autoClaim: true,
+    totalCredit: 600,
+    totalSigned: 5,
+    lastState: 'new',
+    noClaimDate: '',
+  });
+  const res = await h.fetch('/doubao/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'doubao-idem' }),
+  });
+  const data = await res.json();
+  assert.equal(data.state, 'already');
+  assert.match(data.msg, /幂等命中/);
+  assert.equal(data.points, 0);
+  const saved = await readDoubaoAccount(h, 'doubao-idem');
+  assert.equal(saved.totalCredit, 600, '幂等命中不能重复累计额度');
+  assert.equal(saved.totalSigned, 5);
+  assert.equal(saved.lastOkDate, new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10));
 });

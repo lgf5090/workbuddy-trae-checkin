@@ -6,7 +6,7 @@
 
 |        | Trae          | WorkBuddy        | Qoder                 | 豆包 / 豆包工作              | MiniMax Code              |
 | ------ | ------------- | ---------------- | --------------------- | ---------------------- | ------------------------- |
-| 版本     | 国内版           | 国内版 / 国际版（v5.12.5 签到）        | 国内版 / 国际版（实验）         | 豆包 / 豆包工作              | 国内版 / 国际版                 |
+| 版本     | 国内版           | 国内版 / 国际版（v5.12.5 签到）        | 国内版 / 国际版（实验）         | 豆包 / 豆包工作（2.36.x 签到） | 国内版 / 国际版                 |
 | 加账号    | 抖音扫码          | 扫码登录 / 国际版令牌导入             | 官网设备授权                | 粘贴浏览器 Cookie           | 官方 OAuth 设备码 + PKCE       |
 | 签到内容   | 每日积分领取        | 每日签到（国际版含累签加赠）             | 每日活动领取（credits）        | 活动查询 / 可选领取额度          | 每日签到积分（7 天周期）              |
 | 列表额外信息 | 本次 / 累计 / 余额（行内可查最新余额） | 连签 / 本次 / 累计 / 余额（国际版显示总余额与最早过期） | 本次 / 累计 / 余额 | 本次 / 累计 / 余额 | 连签 / 本次 / 累计              |
@@ -248,19 +248,21 @@ pwsh ./scripts/import-workbuddy-intl.ps1 -WorkerUrl https://signin-all.xxx.worke
 - **请求签名**：状态与领取接口需要 `timezone_id=Asia/Shanghai` 与固定查询串，并携带 `x-timestamp` / `x-signature` / `yy` 三个 MD5 签名头；Worker 内置纯 JS MD5 实现，无需开启 `nodejs_compat`。如果签名版被上游拒绝，会自动降级为仅带 `Authorization` + `timezone_id` 的精简请求兜底。
 - **注意**：社区反馈同一账号在桌面端与云端同时自动续期时可能互相顶掉授权；如果同时使用 MiniMax Code 桌面端，建议小心观察登录态是否互踢。
 
-### 豆包 / 豆包工作：Cookie 查询，默认只读
+### 豆包 / 豆包工作：Cookie 查询，桌面端参数对齐
 
-1. 浏览器登录 `https://www.doubao.com/chat/`，F12 → Network 复制完整 Cookie（必须含 `sessionid` 或 `sessionid_ss`）；
-2. 控制台 → 豆包 → 填备注 / 类型 / Cookie → 添加账号；
+1. 登录豆包电脑版或 `https://www.doubao.com/chat/`，F12 → Network 复制完整 Cookie（必须含 `sessionid` 或 `sessionid_ss`）；
+2. 控制台 → 豆包 → 填备注 / 类型（豆包个人号 / 豆包工作）→ Cookie → 添加账号；
 3. 添加时会做一次只读探测，默认**只查询不领取**；要自动领取，点账号行的「自动领取」并确认风险。
 
-> 网页端领取可能返回 `710010702`，并可能**作废当天额度**；豆包工作/企业号通常没有每日签到。Cloudflare 出口不在中国大陆时，活动可能不可见。更稳的做法是用本机豆包电脑版客户端签到。
+> 豆包电脑版 2.36.x 的每日签到走 `pc_incentive_task_mvp_v3` 活动：Worker 直接调用 `/alice/ug/campaign/v3/detail/`（不再依赖经常返回空活动组的 `/alice/user/launch`），请求按抓包得到的桌面端参数对齐：`aid=582478`、`version_code=20800`、`pc_version=2.36.10`、`runtime_version=3.46.3`、`chromium_version=147.0.7727.149`、`SamanthaDoubao/2.36.10` UA，并按账号派生稳定的数字 `device_id` / `fp=verify_<device_id>`。
+>
+> 实测只带 Cookie 里的 `sessionid` 即可查询和领取每日签到（+200 额度，周一翻倍）；`/alice/ug/campaign/landing/checkin` 是幂等接口，重复提交返回 `idempotent=true` 不会重复累计。返回 `710010702` 多为每日开放窗口未到（开放时间逐日漂移，常在中午前后）或请求风控，Worker 会回读详情确认，未到账时只做 10 分钟节流后重试，不再锁死整天。飞书企业号可能不参与活动；Cloudflare 出口不在中国大陆时，活动可能不可见。
 
 ## 三、控制台
 
 ![签到控制台：可折叠侧边栏、账号数据表与扫码登录卡片](screenshot-console.png)
 
-左侧「平台」导航切换 Trae / WorkBuddy / Qoder / 豆包 / MiniMax Code / 积分统计，桌面端可以收成 64px 图标栏，移动端自动变成底部 tab 栏；「管理」里放通知、备份、登录设备与全局启停。顶栏「今日已签」是五个平台合计（豆包工作号这类永远不会签到的账号不计入分母）；「全部签到」五个平台一起跑；侧边栏与底部导航上的数字是当日已签数。
+左侧「平台」导航切换 Trae / WorkBuddy / Qoder / 豆包 / MiniMax Code / 积分统计，桌面端可以收成 64px 图标栏，移动端自动变成底部 tab 栏；「管理」里放通知、备份、登录设备与全局启停。顶栏「今日已签」是五个平台合计（豆包无活动等 inactive 账号不计入分母）；「全部签到」五个平台一起跑；侧边栏与底部导航上的数字是当日已签数。
 
 界面零前端依赖、纯手写 CSS，支持深浅色（默认跟随系统，可用顶栏按钮手动切换）与三档响应式：桌面端侧边栏、≤900px 抽屉 + 底部导航、≤640px 弹窗改为底部弹层。
 
@@ -286,6 +288,7 @@ pwsh ./scripts/import-workbuddy-intl.ps1 -WorkerUrl https://signin-all.xxx.worke
 | 无可领     | 接口通了但没有可领项，下方一行写明接口返回了什么 |
 | 限流 N 分钟 | 服务端限流，已按账号冷却，到点自动重试      |
 | 待确认     | 提交成功但没收到回执，下一轮再查         |
+| 待开放     | 豆包返回 `710010702`（开放窗口未到 / 风控），10 分钟后自动重试 |
 | 无活动     | WorkBuddy 国际版状态接口返回 `active=false`，当前账号没有签到活动 |
 | 签到失败    | 请求出错，下方显示原因              |
 | 令牌失效    | 登录态失效（改过密码、在别处登出），删掉重新添加 |
@@ -658,7 +661,7 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 | Trae | `x-app-version`、`ClientVersion`、`IDEVersion`、UA | `1.107.1` | 暂无环境变量，改 `UPSTREAM_VERSIONS.trae.ide` |
 | Trae 扫码 | `x_app_version`、`plugin_version`、登录页 UA | `3.3.100` / `2.3.83560` | 同上 |
 | Qoder | `cosy-version`（活动是否下发按它门控） | `0.4.8` | `QODER_CLIENT_VERSION` / `_CN` / `_INTL` |
-| 豆包 | `pc_version` / `runtime_version` | `2.33.5` / `3.42.2` | 旧记录可带 `clientVersion`；当前无 UI/API 修改入口 |
+| 豆包 | `aid` / `pc_version` / `runtime_version` / `chromium_version` / UA | `582478` / `2.36.10` / `3.46.3` / `147.0.7727.149` / `SamanthaDoubao/2.36.10` | 改 `UPSTREAM_VERSIONS.doubao`（`/api/version` 回显 `upstream.doubao`） |
 | WorkBuddy | `X-Client-Version` / UA / `X-Request-ID` 等国际版客户端头 | `5.12.5` / CLI `2.181.0` | 改 `UPSTREAM_VERSIONS.wb`（`/api/version` 回显 `upstream.wb`） |
 | MiniMax Code | `desktop_version` 查询参数与 MD5 签到签名 | `3.1.19` | `MINIMAX_DESKTOP_VERSION` |
 
@@ -680,7 +683,7 @@ curl -b jar https://你的域名/api/version
 | Trae 签到返回 401/403 或突然 404 | `IDE_VERSION` 被服务端拒绝，或接口路径已改 |
 | Trae 扫码页报「登录失败 · 网络错误」 | `client_id` / `OAUTH_APP_VERSION` 与官网不匹配 |
 | Qoder 接口 200 但只有营销卡、没有「每天领 100 Credits」 | `cosy-version` 被门控，或设备身份 `QODER_MACHINE_*` 缺失 |
-| 豆包活动列表为空 / 返回 `710010702` | `pc_version` 过旧，或 Cookie 已失效 |
+| 豆包返回 `710010702` 或签到被拒 | `pc_version` / `aid` 过旧、Cookie 失效、每日开放窗口未到，或账号被风控 |
 
 改完版本号后重新部署，用 `/api/version` 确认新值生效，再拿一个真实账号点一次「签到」看结果。**没有真实账号环境时，这一步只能保持「未验证」状态，别把本地测试当成兼容性验证。**
 
