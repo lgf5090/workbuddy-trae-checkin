@@ -7,7 +7,7 @@
 |        | Trae          | WorkBuddy        | Qoder                 | 豆包 / 豆包工作              | MiniMax Code              |
 | ------ | ------------- | ---------------- | --------------------- | ---------------------- | ------------------------- |
 | 版本     | 国内版           | 国内版 / 国际版（v5.12.5 签到）        | 国内版 / 国际版（实验）         | 豆包 / 豆包工作（2.36.x 签到） | 国内版 / 国际版                 |
-| 加账号    | 抖音扫码          | 扫码登录 / 国际版令牌导入             | 官网设备授权                | 粘贴浏览器 Cookie           | 官方 OAuth 设备码 + PKCE       |
+| 加账号    | 抖音扫码          | 扫码登录 / 国际版令牌导入             | 官网设备授权                | 手机豆包扫码 / 粘贴 Cookie | 官方 OAuth 设备码 + PKCE       |
 | 签到内容   | 每日积分领取        | 每日签到（国际版含累签加赠）             | 每日活动领取（credits）        | 活动查询 / 可选领取额度          | 每日签到积分（7 天周期）              |
 | 列表额外信息 | 本次 / 累计 / 余额（行内可查最新余额） | 连签 / 本次 / 累计 / 余额（国际版显示总余额与最早过期） | 本次 / 累计 / 余额 | 本次 / 累计 / 余额 | 连签 / 本次 / 累计              |
 
@@ -248,10 +248,12 @@ pwsh ./scripts/import-workbuddy-intl.ps1 -WorkerUrl https://signin-all.xxx.worke
 - **请求签名**：状态与领取接口需要 `timezone_id=Asia/Shanghai` 与固定查询串，并携带 `x-timestamp` / `x-signature` / `yy` 三个 MD5 签名头；Worker 内置纯 JS MD5 实现，无需开启 `nodejs_compat`。如果签名版被上游拒绝，会自动降级为仅带 `Authorization` + `timezone_id` 的精简请求兜底。
 - **注意**：社区反馈同一账号在桌面端与云端同时自动续期时可能互相顶掉授权；如果同时使用 MiniMax Code 桌面端，建议小心观察登录态是否互踢。
 
-### 豆包 / 豆包工作：Cookie 查询，桌面端参数对齐
+### 豆包 / 豆包工作：扫码登录 / Cookie 查询，桌面端参数对齐
 
-1. 登录豆包电脑版或 `https://www.doubao.com/chat/`，F12 → Network 复制完整 Cookie（必须含 `sessionid` 或 `sessionid_ss`）；
-2. 控制台 → 豆包 → 填备注 / 类型（豆包个人号 / 豆包工作）→ Cookie → 添加账号；
+1. **扫码登录（推荐）**：控制台 → 豆包 → 选好备注 / 类型（豆包个人号 / 豆包工作）→ 点「扫码登录添加账号」→ 用手机「豆包」App 扫一扫并确认登录 → Worker 自动收集完整 Cookie 并保存账号。
+   - 流程走官方 passport 协议：`GET /` 暖会话拿 `ttwid` → `GET /passport/safe/csrf_token/?aid=497858` 取 CSRF → `GET /passport/web/get_qrcode/?next=...&aid=497858` 出码 → 轮询 `GET /passport/web/check_qrconnect/` 状态（`new` / `scanning` / `confirmed` / `expired`）→ 确认后跟随 `redirect_url` 逐跳收集 `Set-Cookie`（`sessionid` 常挂在中间跳）。
+   - 二维码有效期约 2–3 分钟，过期后点「刷新二维码」重新获取即可。
+2. **手动粘贴 Cookie**：也可以浏览器登录 `https://www.doubao.com/chat/`，F12 → Network 复制完整 Cookie（必须含 `sessionid` 或 `sessionid_ss`），粘贴后点「粘贴 Cookie 添加」。
 3. 添加时会做一次只读探测，默认**只查询不领取**；要自动领取，点账号行的「自动领取」并确认风险。
 
 > 豆包电脑版 2.36.x 的每日签到走 `pc_incentive_task_mvp_v3` 活动：Worker 直接调用 `/alice/ug/campaign/v3/detail/`（不再依赖经常返回空活动组的 `/alice/user/launch`），请求按抓包得到的桌面端参数对齐：`aid=582478`、`version_code=20800`、`pc_version=2.36.10`、`runtime_version=3.46.3`、`chromium_version=147.0.7727.149`、`SamanthaDoubao/2.36.10` UA，并按账号派生稳定的数字 `device_id` / `fp=verify_<device_id>`。
@@ -646,7 +648,7 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 | `/{platform}/api/remove` | POST | 会话（Trae 为 `/trae/api/accounts/remove`） |
 | `/{platform}/api/run-one` | POST | 会话，或内部 HMAC 令牌（仅此路径） |
 | `/{platform}/api/run-batch` | POST | 内部 HMAC 令牌（父调用分片用；会话也可调用） |
-| `/{platform}/api/add`、`cookie`、`mode`、`import`（WorkBuddy 国际版令牌导入）、`login/*`、`machine*`、`inspect`、`info` | GET/POST | 会话 |
+| `/{platform}/api/add`、`cookie`、`mode`、`import`（WorkBuddy 国际版令牌导入）、`login/*`（含豆包 `login/qr/start`、`login/qr/poll`）、`machine*`、`inspect`、`info` | GET/POST | 会话 |
 
 `platform` 取 `trae` / `wb` / `qoder` / `doubao` / `mm`。除 `/health`、`/qq/openid-helper.mjs`、静态资源和 `/cron` 外，所有接口都不接受 `INTERNAL_SECRET` 明文；只有 run-one / run-batch 接受内部 HMAC 令牌。
 

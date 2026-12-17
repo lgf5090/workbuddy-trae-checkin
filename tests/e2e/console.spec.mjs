@@ -114,6 +114,8 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     wbLoginPollCalls: 0,
     mmAccounts: [],
     mmLoginPollCalls: 0,
+    dbQrStartBody: null,
+    dbQrPollCalls: 0,
     runCalls: 0,
   };
 
@@ -230,6 +232,51 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
           tokenExpiresAt: 0,
         },
       });
+    }
+
+    if (path === '/doubao/api/login/qr/start') {
+      state.dbQrStartBody = body;
+      return json({
+        ok: true,
+        nonce: 'db-nonce-e2e',
+        qrImage: 'data:image/png;base64,AAAA',
+        interval: 1500,
+        expiresIn: 240,
+        message: '请用手机「豆包」App 扫码并确认登录',
+      });
+    }
+    if (path === '/doubao/api/login/qr/poll') {
+      state.dbQrPollCalls++;
+      if (state.dbQrPollCalls === 1) {
+        return json({ status: 'scanned', message: '已扫码，请在手机上确认登录' });
+      }
+      const label = (state.dbQrStartBody && state.dbQrStartBody.label) || '豆包扫码新号';
+      const account = {
+        id: 'db-login-1',
+        label,
+        kind: (state.dbQrStartBody && state.dbQrStartBody.kind) || 'doubao',
+        kindName: '豆包工作',
+        autoClaim: false,
+        lastState: 'new',
+        lastMsg: '已添加，尚未运行',
+        lastRun: null,
+        lastOkDate: null,
+        totalSigned: 0,
+        enabled: true,
+        cooldownUntil: 0,
+        failStreak: 0,
+        today: TODAY,
+        signedToday: false,
+        ranToday: false,
+        streak: null,
+        total: null,
+        lastCredit: null,
+        totalCredit: 0,
+        credits: null,
+        creditsExpiring: null,
+        creditsExpireDate: null,
+      };
+      return json({ status: 'ok', id: account.id, label: account.label, kind: account.kind, account });
     }
 
     if (path === '/wb/api/import') {
@@ -597,6 +644,28 @@ test('MiniMax Code 设备码授权成功后列表立即显示账号', async ({ p
   await expect(page.locator('#list-mm')).toContainText('国内版');
   expect(state.mmLoginPollCalls).toBeGreaterThan(0);
   expect(state.mmAccounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
+  expect(errors).toEqual([]);
+});
+
+test('豆包扫码登录显示二维码并立即保存账号', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="doubao"]');
+  await expect(page.locator('#panel-doubao')).toBeVisible();
+  await page.fill('#dbLabel', '扫码测试');
+  await page.selectOption('#dbKind', 'work');
+  await page.click('#dbQrAdd');
+  await expect(page.locator('#dbQrBox')).toBeVisible();
+  await expect(page.locator('#dbQrImg')).toHaveAttribute('src', 'data:image/png;base64,AAAA');
+  await expect(page.locator('#dbQrImg')).toBeVisible();
+  await expect(page.locator('#dbQrStatus')).toContainText('已扫码', { timeout: 6000 });
+  await expect(page.locator('#list-doubao')).toContainText('扫码测试', { timeout: 10000 });
+  await expect(page.locator('#dbQrStatus')).toContainText('登录成功');
+  expect(state.dbQrStartBody).toEqual({ kind: 'work', label: '扫码测试', autoClaim: false });
+  expect(state.dbQrPollCalls).toBeGreaterThanOrEqual(2);
   expect(errors).toEqual([]);
 });
 

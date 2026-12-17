@@ -636,6 +636,188 @@ test('豆包返回 710010702 但详情回读到已签到，记为已签', async 
   assert.equal(saved.noClaimDate, '');
 });
 
+test('豆包扫码登录：暖会话、CSRF、出码、轮询、确认跳转收集 Cookie 并保存账号', async (t) => {
+  const calls = [];
+  let pollCount = 0;
+  const jsonWith = (data, headers = {}, status = 200) =>
+    new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json', ...headers } });
+  const redirectWith = (location, cookies = []) =>
+    new Response(null, {
+      status: 302,
+      headers: { location, ...(cookies.length ? { 'set-cookie': cookies.join(', ') } : {}) },
+    });
+
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      const cookie = request.headers.get('cookie') || '';
+      calls.push({ path: u.pathname, u, cookie, headers: request.headers });
+      if (u.hostname !== 'www.doubao.com') return jsonWith({ error: 'unexpected host' }, {}, 502);
+      if (u.pathname === '/') {
+        return new Response('<html></html>', { status: 302, headers: { location: '/chat/', 'set-cookie': 'ttwid=tt-1; Path=/' } });
+      }
+      if (u.pathname === '/chat/') return new Response('<html></html>', { status: 200 });
+      if (u.pathname === '/passport/safe/csrf_token/') {
+        return jsonWith({ data: { passport_csrf_token: 'csrf-2' } });
+      }
+      if (u.pathname === '/passport/web/get_qrcode/') {
+        assert.equal(u.searchParams.get('aid'), '497858');
+        assert.equal(u.searchParams.get('next'), 'https://www.doubao.com');
+        assert.equal(request.headers.get('x-tt-passport-csrf-token'), 'csrf-2');
+        assert.match(cookie, /ttwid=tt-1/);
+        return jsonWith({ data: { token: 'qr-token-1', qrcode: 'iVBORw0KGgo=' } });
+      }
+      if (u.pathname === '/passport/web/check_qrconnect/') {
+        pollCount++;
+        assert.equal(u.searchParams.get('token'), 'qr-token-1');
+        assert.equal(u.searchParams.get('aid'), '497858');
+        assert.equal(request.headers.get('x-tt-passport-csrf-token'), 'csrf-2');
+        assert.match(cookie, /ttwid=tt-1/);
+        if (pollCount === 1) return jsonWith({ data: { status: 'new' } });
+        if (pollCount === 2) return jsonWith({ data: { status: 'scanning' } });
+        return jsonWith({
+          data: {
+            status: 'confirmed',
+            redirect_url: 'https://www.doubao.com/passport/redirect/1',
+          },
+        });
+      }
+      if (u.pathname === '/passport/redirect/1') {
+        return redirectWith('/passport/redirect/2', ['sessionid=sid-qr-login; Path=/', 'sid_tt=sid-tt-1; Path=/']);
+      }
+      if (u.pathname === '/passport/redirect/2') {
+        return redirectWith('https://www.doubao.com/passport/redirect/3', ['sessionid_ss=sid-ss-qr; Path=/']);
+      }
+      if (u.pathname === '/passport/redirect/3') {
+        return new Response('<html></html>', { status: 200, headers: { 'set-cookie': 'odin_tt=odin-1; Path=/' } });
+      }
+      if (u.pathname === '/alice/ug/campaign/v3/detail/') {
+        return jsonWith({
+          code: 0,
+          data: {
+            tasks: [{
+              campaign_code: 'daily_signin',
+              campaign_group_code: 'pc_incentive_task_mvp_v3',
+              task_kind: 'daily_signin',
+              task_status: 1,
+              daily_checkin: { checked_in_today: false, continuous_days: 0, reward: { reward_amount: 200 } },
+            }],
+          },
+        });
+      }
+      return jsonWith({ error: 'unmocked ' + u.pathname }, {}, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie: session } = await h.login();
+  const headers = { ...cookieHeader(session), 'content-type': 'application/json' };
+
+  const startRes = await h.fetch('/doubao/api/login/qr/start', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ kind: 'work', label: '扫码测试号', autoClaim: false }),
+  });
+  assert.equal(startRes.status, 200);
+  const start = await startRes.json();
+  assert.equal(start.ok, true);
+  assert.match(start.nonce, /^[0-9a-f]+$/);
+  assert.equal(start.qrImage, 'data:image/png;base64,iVBORw0KGgo=');
+  assert.match(start.message, /扫码/);
+
+  const poll = () => h.fetch('/doubao/api/login/qr/poll?nonce=' + encodeURIComponent(start.nonce), {
+    headers: cookieHeader(session),
+  });
+  assert.equal((await (await poll()).json()).status, 'waiting');
+  const scanned = await (await poll()).json();
+  assert.equal(scanned.status, 'scanned');
+  assert.match(scanned.message, /已扫码/);
+
+  const done = await (await poll()).json();
+  assert.equal(done.status, 'ok');
+  assert.equal(done.label, '扫码测试号');
+  assert.equal(done.kind, 'work');
+  assert.equal(done.account.kind, 'work');
+  assert.equal(done.account.label, '扫码测试号');
+  assert.ok(done.id);
+  assert.equal(await h.kv.get('doubao:login:qr:' + start.nonce), null, '确认完成后应删除登录会话');
+
+  const list = await (await h.fetch('/doubao/api/list', { headers: cookieHeader(session) })).json();
+  assert.equal(list.count, 1);
+  assert.equal(list.accounts[0].kind, 'work');
+  const savedRaw = await h.kv.get('doubao:acct:' + done.id, 'text');
+  const saved = await __test._openRecord(MASTER_KEY, INFO.doubao, savedRaw, 'acct:' + done.id);
+  assert.match(saved.cookie, /sessionid=sid-qr-login/);
+  assert.match(saved.cookie, /sessionid_ss=sid-ss-qr/);
+  assert.match(saved.cookie, /odin_tt=odin-1/);
+  assert.match(saved.cookie, /ttwid=tt-1/);
+
+  // 幂等：会话已消费后再次轮询返回同一快照
+  const again = await (await poll()).json();
+  assert.equal(again.status, 'ok');
+  assert.equal(again.id, done.id);
+  assert.deepEqual(again.account, done.account);
+
+  assert.ok(calls.some((c) => c.path === '/passport/web/get_qrcode/'));
+  assert.equal(pollCount, 3);
+});
+
+test('豆包扫码登录：已取消/过期返回 expired，缺 CSRF 时出码失败', async (t) => {
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/') return new Response('<html></html>', { status: 200 });
+      if (u.pathname === '/passport/safe/csrf_token/') return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response('{}', { status: 200 });
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const startRes = await h.fetch('/doubao/api/login/qr/start', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'doubao' }),
+  });
+  assert.equal(startRes.status, 502);
+  const startErr = await startRes.json();
+  assert.match(startErr.error, /CSRF/);
+
+  // 另一套 mock：正常出码但轮询返回 canceled
+  const h2 = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/') return new Response('<html></html>', { status: 200, headers: { 'set-cookie': 'passport_csrf_token=csrf-x; Path=/' } });
+      if (u.pathname === '/passport/web/get_qrcode/') {
+        return new Response(JSON.stringify({ data: { token: 'tok-cancel', qrcode: 'AAA' } }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.pathname === '/passport/web/check_qrconnect/') {
+        return new Response(JSON.stringify({ data: { status: 'canceled' } }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    },
+  });
+  t.after(() => h2.dispose());
+  const { cookie: c2 } = await h2.login();
+  const headers2 = { ...cookieHeader(c2), 'content-type': 'application/json' };
+  const s2 = await (await h2.fetch('/doubao/api/login/qr/start', {
+    method: 'POST', headers: headers2, body: JSON.stringify({ kind: 'doubao' }),
+  })).json();
+  assert.equal(s2.ok, true);
+  assert.equal(s2.qrImage, 'data:image/png;base64,AAA');
+  const p1 = await (await h2.fetch('/doubao/api/login/qr/poll?nonce=' + encodeURIComponent(s2.nonce), {
+    headers: cookieHeader(c2),
+  })).json();
+  assert.equal(p1.status, 'canceled');
+  assert.match(p1.error, /取消|过期/);
+  const p2 = await (await h2.fetch('/doubao/api/login/qr/poll?nonce=' + encodeURIComponent(s2.nonce), {
+    headers: cookieHeader(c2),
+  })).json();
+  assert.equal(p2.status, 'expired');
+});
+
 test('豆包幂等领取命中记为已签，不重复累计到账', async (t) => {
   const h = await createHarness({
     outbound: async (request) => {

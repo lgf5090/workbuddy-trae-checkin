@@ -5860,6 +5860,262 @@ async function signinOne(env, acct, { force = false } = {}) {
 /* ---------------- 对外字段 ---------------- */
 
 
+/* ---------------- 扫码登录：passport 协议（纯 HTTP） ---------------- */
+
+const QR_BASE = BASE;
+const QR_AID = '497858'; // 豆包 Web 端 aid；桌面客户端 aid=582478 裸调缺 ttwid/csrf 会拿不到会话
+const QR_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
+const QR_CSRF = '/passport/safe/csrf_token/';
+const QR_CODE = '/passport/web/get_qrcode/';
+const QR_CHECK = '/passport/web/check_qrconnect/';
+const QR_LOGIN_TTL = 300;
+const QR_EXPIRE_MS = 240000;
+const QR_STATUS = {
+  new: 'waiting', '1': 'waiting', '0': 'waiting',
+  scanning: 'scanned', scanned: 'scanned', '2': 'scanned', '5': 'scanned',
+  confirmed: 'confirmed', success: 'confirmed', '3': 'confirmed', '6': 'confirmed',
+  expired: 'expired', '4': 'expired', '7': 'expired',
+  canceled: 'canceled', cancelled: 'canceled', '8': 'canceled',
+};
+
+function absorbSetCookies(headers, jar) {
+  let list = [];
+  if (typeof headers.getSetCookie === 'function') {
+    list = headers.getSetCookie();
+  } else {
+    const raw = headers.get('set-cookie');
+    if (raw) list = raw.split(/,(?=\s*[^;,=\s]+=)/);
+  }
+  for (const line of list) {
+    const [pair] = String(line).split(';');
+    const i = pair.indexOf('=');
+    if (i <= 0) continue;
+    const k = pair.slice(0, i).trim();
+    const v = pair.slice(i + 1).trim();
+    if (k) jar[k] = v;
+  }
+}
+
+const jarHeader = (jar) => Object.entries(jar || {}).map(([k, v]) => k + '=' + v).join('; ');
+
+async function qrFetch(url, jar, extraHeaders = {}) {
+  const headers = {
+    'user-agent': QR_UA,
+    accept: 'application/json, text/plain, */*',
+    referer: 'https://www.doubao.com/chat/login',
+    origin: 'https://www.doubao.com',
+    ...extraHeaders,
+  };
+  const cookie = jarHeader(jar);
+  if (cookie) headers.cookie = cookie;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+    const res = await fetch(url, { method: 'GET', headers, redirect: 'manual', signal: ctrl.signal });
+    absorbSetCookies(res.headers, jar);
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 手动跟随重定向，逐跳收集 Set-Cookie（sessionid 常挂在中间跳） */
+async function qrGet(url, jar, extraHeaders = {}, { follow = true, maxRedirects = 8 } = {}) {
+  let cur = url;
+  let res;
+  for (let i = 0; i <= maxRedirects; i++) {
+    res = await qrFetch(cur, jar, extraHeaders);
+    const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : '';
+    if (!follow || !loc) break;
+    await res.arrayBuffer().catch(() => null);
+    cur = new URL(loc, cur).toString();
+  }
+  return res;
+}
+
+async function qrReadJson(res) {
+  const text = await res.text();
+  try {
+    return { text, json: text ? JSON.parse(text) : null };
+  } catch {
+    return { text, json: null };
+  }
+}
+
+async function handleQrStart(request, env) {
+  const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+  const kind = body.kind === 'work' ? 'work' : 'doubao';
+  const jar = {};
+  try {
+    // 1. 访问首页暖会话，拿到 ttwid 等基础 Cookie
+    try {
+      const home = await qrGet(QR_BASE + '/', jar, {}, { follow: true, maxRedirects: 5 });
+      await home.arrayBuffer().catch(() => null);
+    } catch { /* 首页失败仍尝试 csrf 端点 */ }
+    // 2. 取 passport CSRF token
+    let csrf = jar.passport_csrf_token || jar.passport_csrf_token_default || '';
+    if (!csrf) {
+      const r = await qrGet(QR_BASE + QR_CSRF + '?aid=' + QR_AID, jar, {}, { follow: true, maxRedirects: 3 });
+      const parsed = await qrReadJson(r);
+      csrf = String(parsed.json?.data?.passport_csrf_token || '');
+      csrf = csrf || jar.passport_csrf_token || jar.passport_csrf_token_default || '';
+    }
+    if (!csrf) return json({ error: '获取豆包登录 CSRF 失败，请稍后重试' }, 502);
+
+    // 3. 出码：next + aid=497858，必须带 csrf 头与全量 Cookie
+    const qrRes = await qrGet(
+      QR_BASE + QR_CODE + '?next=' + encodeURIComponent('https://www.doubao.com') + '&aid=' + QR_AID,
+      jar,
+      { 'x-tt-passport-csrf-token': csrf },
+      { follow: true, maxRedirects: 3 },
+    );
+    const parsed = await qrReadJson(qrRes);
+    const data = parsed.json?.data || {};
+    const token = String(data.token || '');
+    let image = String(data.base64_image || data.qrcode || data.qrcode_url || '');
+    const errCode = data.error_code ?? parsed.json?.error_code ?? 0;
+    if (!qrRes.ok || (errCode !== 0 && errCode !== '0') || !token) {
+      const why = String(data.description || parsed.json?.message || ('HTTP ' + qrRes.status)).slice(0, 160);
+      return json({ error: '获取豆包二维码失败：' + why }, 502);
+    }
+    if (image && !/^data:image\//i.test(image) && !/^https?:\/\//i.test(image)) {
+      image = 'data:image/png;base64,' + image;
+    }
+    const nonce = randomHex(16);
+    const key = 'login:qr:' + nonce;
+    const sess = {
+      token,
+      csrf,
+      jar,
+      kind,
+      label: String(body.label || '').trim().slice(0, 40),
+      autoClaim: body.autoClaim === true,
+      expiresAt: Date.now() + QR_EXPIRE_MS,
+      interval: 1500,
+    };
+    await env.DOUBAO_KV.put(key, await kit.sealRecord(env, sess, key), { expirationTtl: QR_LOGIN_TTL });
+    return json({
+      ok: true,
+      nonce,
+      qrImage: image,
+      interval: 1500,
+      expiresIn: Math.floor(QR_EXPIRE_MS / 1000),
+      message: '请用手机「豆包」App 扫码并确认登录',
+    });
+  } catch (e) {
+    return json({ error: e.message || String(e) }, 502);
+  }
+}
+
+async function handleQrPoll(request, env) {
+  const url = new URL(request.url);
+  const nonce = String(url.searchParams.get('nonce') || '').trim();
+  if (!nonce) return json({ error: '缺少 nonce' }, 400);
+  const key = 'login:qr:' + nonce;
+  const raw = await env.DOUBAO_KV.get(key);
+  if (!raw) {
+    const done = await env.DOUBAO_KV.get('login:qr:done:' + nonce);
+    if (done) {
+      try {
+        const d = JSON.parse(done);
+        return json({ status: 'ok', id: d.id, label: d.label, kind: d.kind, ...(d.account ? { account: d.account } : {}) });
+      } catch { /* 快照损坏按过期处理 */ }
+    }
+    return json({ status: 'expired', error: '二维码会话已过期，请刷新二维码' });
+  }
+  let sess;
+  try {
+    sess = await kit.openRecord(env, raw, key);
+  } catch {
+    return json({ error: '二维码会话损坏，请刷新二维码' }, 400);
+  }
+  if (!sess || !sess.token) {
+    await env.DOUBAO_KV.delete(key).catch(() => null);
+    return json({ status: 'expired', error: '二维码会话不完整，请刷新二维码' });
+  }
+  if (Number(sess.expiresAt || 0) <= Date.now()) {
+    await env.DOUBAO_KV.delete(key).catch(() => null);
+    return json({ status: 'expired', error: '二维码已过期，请刷新二维码' });
+  }
+  const jar = sess.jar && typeof sess.jar === 'object' ? sess.jar : {};
+  const headers = sess.csrf ? { 'x-tt-passport-csrf-token': sess.csrf } : {};
+  let parsed;
+  try {
+    const checkRes = await qrGet(
+      QR_BASE + QR_CHECK + '?next=' + encodeURIComponent('https://www.doubao.com') +
+        '&token=' + encodeURIComponent(sess.token) + '&aid=' + QR_AID,
+      jar,
+      headers,
+      { follow: true, maxRedirects: 3 },
+    );
+    parsed = await qrReadJson(checkRes);
+  } catch (e) {
+    return json({ status: 'waiting', message: '轮询状态失败：' + (e.message || String(e)) });
+  }
+  const data = parsed.json?.data || {};
+  const stage = QR_STATUS[String(data.status ?? '').toLowerCase().trim()] || 'waiting';
+  const remain = Math.max(60, Math.ceil((Number(sess.expiresAt) - Date.now()) / 1000));
+  sess.jar = jar;
+  const saveSession = async () => {
+    const sealed = await kit.sealRecord(env, sess, key);
+    return env.DOUBAO_KV.put(key, sealed, { expirationTtl: Math.min(QR_LOGIN_TTL, remain + 30) }).catch(() => null);
+  };
+
+  if (stage === 'waiting' || stage === 'scanned') {
+    await saveSession().catch(() => null);
+    return json({ status: stage, message: stage === 'scanned' ? '已扫码，请在手机上确认登录' : '等待扫码' });
+  }
+  if (stage === 'expired' || stage === 'canceled') {
+    await env.DOUBAO_KV.delete(key).catch(() => null);
+    return json({ status: stage, error: stage === 'canceled' ? '登录已取消，请刷新二维码' : '二维码已过期，请刷新二维码' });
+  }
+
+  // confirmed：服务端下发 redirect_url，会话 Cookie 常在跳转链中间返回
+  const redirect = String(data.redirect_url || data.next_url || '');
+  if (redirect) {
+    try {
+      const rr = await qrGet(redirect, jar, {}, { follow: true, maxRedirects: 10 });
+      await rr.arrayBuffer().catch(() => null);
+    } catch { /* 即便跳转失败也检查已有 Cookie */ }
+  }
+  const cookie = jarHeader(jar);
+  const pairs = parseCookie(cookie).pairs;
+  if (!hasSession(pairs)) {
+    await saveSession().catch(() => null);
+    return json({ error: '登录确认未返回会话 Cookie，请刷新二维码重试' }, 400);
+  }
+
+  const addReq = new Request('https://internal.local/doubao/api/add', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      label: sess.label || '',
+      kind: sess.kind === 'work' ? 'work' : 'doubao',
+      autoClaim: sess.autoClaim === true,
+      cookie,
+    }),
+  });
+  let addRes;
+  try {
+    addRes = await handleAdd(addReq, env);
+  } catch (e) {
+    return json({ error: e.message || String(e) }, 502);
+  }
+  const addData = await addRes.json().catch(() => null);
+  if (!addRes.ok || !addData || !addData.ok) {
+    return json({ error: (addData && addData.error) || '登录成功但保存账号失败' }, addRes.status >= 400 ? addRes.status : 502);
+  }
+  const acct = addData.account;
+  await env.DOUBAO_KV.put(
+    'login:qr:done:' + nonce,
+    JSON.stringify({ id: acct.id, label: acct.label, kind: acct.kind, account: acct }),
+    { expirationTtl: QR_LOGIN_TTL },
+  ).catch(() => null);
+  await env.DOUBAO_KV.delete(key).catch(() => null);
+  return json({ status: 'ok', id: acct.id, label: acct.label, kind: acct.kind, account: acct });
+}
+
 async function handleAdd(request, env) {
   const body = await readBody(request);
   if (!body) return json({ error: '请求体JSON格式错误' }, 400);
@@ -6162,6 +6418,8 @@ const __mod = {
     routes: {
       'GET /api/list': handleList,
       'POST /api/add': handleAdd,
+      'POST /api/login/qr/start': handleQrStart,
+      'GET /api/login/qr/poll': handleQrPoll,
       'POST /api/cookie': handleCookie,
       'POST /api/mode': handleMode,
       'POST /api/remove': handleRemove,
@@ -10393,6 +10651,9 @@ const PAGE_CSS = `
   .pre-wrap{white-space:pre-wrap}
   .db-lab-flex{display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-size:12.5px}
   .db-sel-full{width:100%}
+  .qr-box{margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:12px;text-align:center;background:var(--bg)}
+  .qr-img{display:block;width:200px;height:200px;margin:0 auto 8px;padding:6px;box-sizing:border-box;border-radius:10px;background:#fff}
+  .qr-box .hint{margin:0}
   .nv-show-secrets{display:flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;color:var(--dim)}
   .ui-textarea{display:none;width:100%;min-height:120px;padding:10px;border:1px solid var(--input);
                border-radius:8px;background:var(--surface-2);color:var(--txt);
@@ -10877,7 +11138,7 @@ function logout(msg, notifyServer){
   try { if(qoderWin && !qoderWin.closed) qoderWin.close(); } catch(e){}
   try { if(mmWin && !mmWin.closed) mmWin.close(); } catch(e){}
   wbWin = null; qoderWin = null; mmWin = null;
-  stopWbQr(); stopQoderQr(); stopMmQr();
+  stopWbQr(); stopQoderQr(); stopMmQr(); stopDbQr();
   document.querySelectorAll('.nv-mask').forEach(function(m){ m.hidden = true; });
   if(uiModalCleanup){ try{ uiModalCleanup(); }catch(e){} }
   const ctx = document.getElementById('ctxMenu');
@@ -13229,6 +13490,9 @@ $('#mmAdd').onclick = function(){
     });
 };
 
+let dbQrTimer = null, dbQrNonce = '';
+function stopDbQr(){ if(dbQrTimer){ clearInterval(dbQrTimer); dbQrTimer = null; } }
+
 function bindDoubaoAdd(){
   const btn = $('#dbAdd');
   if(!btn) return;
@@ -13252,12 +13516,93 @@ function bindDoubaoAdd(){
           return load('doubao');
         })
         .catch(function(e){ $('#dbAddMsg').textContent = String(e.message || e); })
-        .then(function(){ btn.disabled = false; btn.textContent = '添加账号'; });
+        .then(function(){ btn.disabled = false; btn.textContent = '粘贴 Cookie 添加'; });
     };
     if($('#dbAuto').checked){
       uiConfirm('开启自动领取后，Worker 会在有可领取任务时直接提交签到请求。\\n若在开放窗口前提交可能返回 710010702 并消耗当天机会，确定添加并开启？', doAdd);
     } else {
       doAdd();
+    }
+  };
+
+  const qrBtn = $('#dbQrAdd');
+  if(qrBtn) qrBtn.onclick = function(){
+    stopDbQr();
+    const kind = $('#dbKind').value;
+    const label = $('#dbLabel').value.trim();
+    const autoClaim = $('#dbAuto').checked;
+    const start = function(){
+      qrBtn.disabled = true;
+      qrBtn.textContent = '获取二维码…';
+      $('#dbAddMsg').textContent = '';
+      $('#dbQrBox').hidden = true;
+      $('#dbQrStatus').textContent = '';
+      api('/doubao/api/login/qr/start', {
+        method:'POST',
+        body: JSON.stringify({ kind: kind, label: label, autoClaim: autoClaim }),
+      })
+        .then(function(d){
+          dbQrNonce = d.nonce;
+          $('#dbQrImg').src = d.qrImage;
+          $('#dbQrImg').hidden = false;
+          $('#dbQrBox').hidden = false;
+          $('#dbQrStatus').textContent = d.message || '请用手机「豆包」App 扫码并确认登录';
+          qrBtn.disabled = false;
+          qrBtn.textContent = '刷新二维码';
+          let n = 0, inflight = false, errs = 0;
+          dbQrTimer = setInterval(function(){
+            if(inflight) return;
+            if(n++ > 200){
+              stopDbQr();
+              $('#dbQrStatus').textContent = '二维码等待超时，请点「刷新二维码」';
+              return;
+            }
+            inflight = true;
+            api('/doubao/api/login/qr/poll?nonce=' + encodeURIComponent(dbQrNonce)).then(function(r){
+              errs = 0;
+              if(r.status === 'ok'){
+                stopDbQr();
+                $('#dbQrImg').hidden = true;
+                $('#dbLabel').value = '';
+                $('#dbCookie').value = '';
+                $('#dbAuto').checked = false;
+                if(r.account) addPendingAccount('doubao', r.account);
+                $('#dbAddMsg').textContent = '';
+                $('#dbQrStatus').textContent = '登录成功，已保存为「' + (r.label || '账号') + '」';
+                toast('已添加：' + (r.label || '账号'));
+                load('doubao');
+                scheduleAddedReload('doubao');
+                qrBtn.textContent = '扫码登录添加账号';
+              } else if(r.status === 'scanned'){
+                $('#dbQrStatus').textContent = r.message || '已扫码，请在手机上确认登录';
+              } else if(r.status === 'waiting'){
+                $('#dbQrStatus').textContent = r.message || '请用手机「豆包」App 扫码并确认登录';
+              } else if(r.status === 'expired' || r.status === 'canceled'){
+                stopDbQr();
+                $('#dbQrStatus').textContent = String(r.error || '二维码已失效，请刷新二维码');
+                qrBtn.textContent = '刷新二维码';
+              }
+            }).catch(function(e){
+              const msg = String(e.message || e);
+              if(/过期|失效|取消|损坏/.test(msg) || ++errs >= 3){
+                stopDbQr();
+                $('#dbQrStatus').textContent = msg;
+                qrBtn.textContent = '刷新二维码';
+                qrBtn.disabled = false;
+              }
+            }).then(function(){ inflight = false; });
+          }, 1500);
+        })
+        .catch(function(e){
+          qrBtn.disabled = false;
+          qrBtn.textContent = '扫码登录添加账号';
+          $('#dbAddMsg').textContent = String(e.message || e);
+        });
+    };
+    if(autoClaim){
+      uiConfirm('开启自动领取后，Worker 会在有可领取任务时直接提交签到请求。\\n若在开放窗口前提交可能返回 710010702 并消耗当天机会，确定扫码登录并开启？', start);
+    } else {
+      start();
     }
   };
 }
@@ -14623,7 +14968,7 @@ const PAGE_HTML = `<!DOCTYPE html>
       <div class="page-head">
         <div class="page-head-text">
           <h2>豆包</h2>
-          <p>粘贴豆包 / 豆包工作 Cookie 添加账号；按桌面客户端参数查询每日签到活动，默认只查询不领取。</p>
+          <p>扫码登录或粘贴 Cookie 添加豆包 / 豆包工作账号；按桌面客户端参数查询每日签到活动，默认只查询不领取。</p>
         </div>
         <div class="page-actions">
           <button class="ghost" data-refresh="doubao" title="重新加载账号列表">刷新</button>
@@ -14665,14 +15010,20 @@ const PAGE_HTML = `<!DOCTYPE html>
               <option value="doubao">豆包（个人号）</option>
               <option value="work">豆包工作</option>
             </select>
-            <label class="db-lab" for="dbCookie">Cookie</label>
-            <textarea class="db-cookie" id="dbCookie" placeholder="从 www.doubao.com/chat/ 的 Network 里复制完整 Cookie；必须包含 sessionid 或 sessionid_ss" spellcheck="false"></textarea>
             <label class="db-lab db-lab-flex">
               <input type="checkbox" id="dbAuto"> 允许自动领取签到
             </label>
-            <button class="pri block mt8" id="dbAdd">添加账号</button>
+            <button class="pri block mt8" id="dbQrAdd">扫码登录添加账号</button>
+            <div class="qr-box" id="dbQrBox" hidden>
+              <img class="qr-img" id="dbQrImg" alt="豆包登录二维码" width="200" height="200">
+              <div class="hint" id="dbQrStatus"></div>
+            </div>
+            <div class="side-sep"></div>
+            <label class="db-lab" for="dbCookie">手动粘贴 Cookie</label>
+            <textarea class="db-cookie" id="dbCookie" placeholder="从 www.doubao.com/chat/ 的 Network 里复制完整 Cookie；必须包含 sessionid 或 sessionid_ss" spellcheck="false"></textarea>
+            <button class="block mt8" id="dbAdd">粘贴 Cookie 添加</button>
             <div class="err" id="dbAddMsg"></div>
-            <div class="side-note">请求按豆包电脑版 2.36.x 的 aid / 版本号 / 设备号 / SamanthaDoubao UA 对齐，只依赖 Cookie 里的 sessionid。签到返回 710010702 多为每日开放窗口未到或风控，Worker 会节流后重试；飞书企业号可能不参与活动。</div>
+            <div class="side-note">扫码登录走官方 passport 协议：Worker 自动暖会话、取 CSRF、出码并轮询确认，成功后直接保存完整 Cookie。签到请求按豆包电脑版 2.36.x 的 aid / 版本号 / 设备号 / SamanthaDoubao UA 对齐；710010702 多为开放窗口未到或风控，会节流后重试；飞书企业号可能不参与活动。</div>
           </div>
         </aside>
       </div>
