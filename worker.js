@@ -335,6 +335,30 @@ async function fetchWithTimeout(url, init = {}, timeoutMs = 30000, fetchImpl = f
   }
 }
 
+const QR_IMAGE_HOSTS = ['byteimg.com', 'douyinpic.com', 'bytedance.com', 'bytecdn.cn', 'doubao.com', 'pstatp.com', 'snssdk.com'];
+
+/** 把上游二维码图片统一转成 data URL：避免外链图片被页面 CSP（img-src 'self' data:）拦截 */
+async function normalizeQrImage(image) {
+  const raw = String(image || '').trim();
+  if (!raw) return '';
+  if (/^data:image\//i.test(raw)) return raw;
+  if (!/^https?:\/\//i.test(raw)) return 'data:image/png;base64,' + raw;
+  let u;
+  try { u = new URL(raw); } catch { throw new Error('二维码地址不合法'); }
+  if (u.protocol !== 'https:') throw new Error('二维码地址必须使用 HTTPS');
+  const host = u.hostname.toLowerCase();
+  if (!QR_IMAGE_HOSTS.some((h) => host === h || host.endsWith('.' + h))) {
+    throw new Error('二维码图片域名不在白名单内');
+  }
+  const res = await fetchWithTimeout(raw, {}, 8000);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!/^image\//.test(ct)) throw new Error('返回内容不是图片');
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (!buf.length || buf.length > 512 * 1024) throw new Error('二维码图片过大或为空');
+  return 'data:' + ct + ';base64,' + b64encode(buf);
+}
+
 /**
  * 自请求优先走绑定到自身的 Service Binding（env.SELF）：
  * 不依赖 WORKER_URL / KV 学到的 origin，也不会被同 zone 路由或 1042 影响。
@@ -6046,8 +6070,10 @@ async function handleQrStart(request, env) {
       const why = String(data.description || parsed.json?.message || ('HTTP ' + qrRes.status)).slice(0, 160);
       return json({ error: '获取豆包二维码失败：' + why }, 502);
     }
-    if (image && !/^data:image\//i.test(image) && !/^https?:\/\//i.test(image)) {
-      image = 'data:image/png;base64,' + image;
+    try {
+      image = await normalizeQrImage(image);
+    } catch (e) {
+      return json({ error: '获取豆包二维码图片失败：' + String((e && e.message) || e) }, 502);
     }
     const nonce = randomHex(16);
     const key = 'login:qr:' + nonce;
@@ -14063,6 +14089,11 @@ function bindDoubaoAdd(){
   const btn = $('#dbAdd');
   if(!btn) return;
 
+  const qrImg = $('#dbQrImg');
+  if(qrImg) qrImg.addEventListener('error', function(){
+    $('#dbQrStatus').textContent = '二维码图片加载失败，请点「刷新二维码」重试';
+  });
+
   const smsSendBtn = $('#dbSmsSend');
   const smsVerifyBtn = $('#dbSmsVerify');
   if(smsSendBtn) smsSendBtn.onclick = function(){
@@ -16870,6 +16901,7 @@ export const __test = {
   withKvLock,
   cronPlatforms,
   makePlatformKit,
+  normalizeQrImage,
   // 性能缓存测试钩子（只暴露无密钥的内部函数）
   traeImportPrivateKey: Trae.__test.importPrivateKey,
   qoderMachineIdentityFor: Qoder.__test.machineIdentityFor,
