@@ -8143,6 +8143,22 @@ async function verifySelfToken(env, request) {
 const SESSION_TTL = 12 * 3600; // 12 小时
 const _sessionKeyCache = new Map();
 const _internalKeyCache = new Map();
+/* 按设备存活检查的进程内缓存：15 秒窗口与全局吊销水位一致，避免每个管理请求都读一次 KV */
+const _sessionDevCache = new WeakMap(); // env.KV -> Map<sid, {exp, at}>
+const SESSION_DEV_CACHE_MS = 15000;
+function sessionDevCacheOf(env) {
+  if (!env || !env.KV) return null;
+  let m = _sessionDevCache.get(env.KV);
+  if (!m) {
+    m = new Map();
+    _sessionDevCache.set(env.KV, m);
+  }
+  return m;
+}
+function invalidateSessionDev(env, sid) {
+  const m = env && env.KV ? _sessionDevCache.get(env.KV) : null;
+  if (m) m.delete(String(sid || ''));
+}
 
 /** 把人类口令派生成 HMAC 密钥：PBKDF2 抬高离线爆破成本（每 isolate 只算一次） */
 async function pbkdf2HmacKey(secret, salt, usage) {
@@ -8245,6 +8261,11 @@ async function signSession(env, ttlSec = SESSION_TTL, ua = '') {
         expirationTtl: ttlSec + 60,
         metadata: meta,
       });
+      const cache = sessionDevCacheOf(env);
+      if (cache) {
+        if (cache.size > 512) cache.clear();
+        cache.set(sid, { exp, at: Date.now() });
+      }
     } catch (e) {
       const err = new Error('会话登记失败，请稍后重试');
       err.code = 'SESSION_REGISTER_FAILED';
@@ -8296,10 +8317,22 @@ async function verifySession(env, token) {
     if (Number(data.exp || 0) <= Date.now()) return false;
     const floor = await sessionFloor(env);
     if (Number(data.iat || 0) < floor) return false;
-    // 按设备吊销：sid 不在 KV 里说明该会话已被单独踢掉
+    // 按设备吊销：sid 不在 KV 里说明该会话已被单独踢掉；命中 15 秒进程内缓存时免读 KV
     if (data.sid && env.KV) {
+      const cache = sessionDevCacheOf(env);
+      const hit = cache && cache.get(String(data.sid));
+      if (hit && hit.exp > Date.now() && Date.now() - hit.at < SESSION_DEV_CACHE_MS) {
+        return true;
+      }
       const alive = await env.KV.get('session:dev:' + data.sid).catch(() => null);
-      if (alive === null) return false;
+      if (alive === null) {
+        if (cache) cache.delete(String(data.sid));
+        return false;
+      }
+      if (cache) {
+        if (cache.size > 512) cache.clear();
+        cache.set(String(data.sid), { exp: Number(data.exp || 0), at: Date.now() });
+      }
     }
     return true;
   } catch {
@@ -16540,12 +16573,14 @@ export default {
             const r = await env.KV.list({ prefix: 'session:dev:', cursor });
             for (const k of r.keys) {
               const sid = String(k.name).slice('session:dev:'.length);
-              const raw = await env.KV.get(k.name).catch(() => null);
-              if (!raw) continue;
-              try {
-                const d = JSON.parse(raw);
-                sessions.push({ sid, iat: d.iat, exp: d.exp, ua: d.ua || '', current: sid === currentSid });
-              } catch { /* 坏记录跳过 */ }
+              // 优先用 list 返回的 metadata，避免逐个 get 的 N+1 串行读；老记录没有 metadata 再回退读值
+              let d = k.metadata && typeof k.metadata === 'object' ? k.metadata : null;
+              if (!d) {
+                const raw = await env.KV.get(k.name).catch(() => null);
+                if (!raw) continue;
+                try { d = JSON.parse(raw); } catch { continue; }
+              }
+              sessions.push({ sid, iat: d.iat, exp: d.exp, ua: d.ua || '', current: sid === currentSid });
             }
             cursor = r.list_complete ? null : r.cursor;
           } while (cursor);
@@ -16565,6 +16600,7 @@ export default {
         if (env.KV) {
           try {
             await env.KV.delete('session:dev:' + sid);
+            invalidateSessionDev(env, sid);
           } catch (e) {
             logEvent(env, 'error', 'session.revoke_failed', {
               sid,
