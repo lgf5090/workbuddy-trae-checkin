@@ -11657,6 +11657,10 @@ function api(path, opts){
 
 function setLoginErr(m){ $('#loginErr').textContent = m ? String(m) : ''; }
 function showErr(p, e){ $('#err-' + p).textContent = e ? String(e.message || e) : ''; }
+function setSkipVisible(on){
+  const s = document.querySelector('.skip');
+  if(s) s.hidden = !on;
+}
 
 /* ---------------- 登录 / 登出 ---------------- */
 
@@ -11680,6 +11684,7 @@ function login(password){
         setLoginErr('');
         $('#loginView').hidden = true;
         $('#mainView').hidden = false;
+        setSkipVisible(true);
         updatePageMeta(state.tab);
         loadAll();
       });
@@ -11752,6 +11757,16 @@ function logout(msg, notifyServer){
   setLoginErr(msg || '');
   $('#mainView').hidden = true;
   $('#loginView').hidden = false;
+  setSkipVisible(false);
+  // 换账号登录时不沿用上一个会话的排序/图表筛选/统计缓存
+  state.sort = {};
+  Object.keys(statHidden).forEach(function(k){ delete statHidden[k]; });
+  serverToday = '';
+  statRankExpanded = false;
+  statMetric = 'points';
+  statSortKey = 'points';
+  statSortDir = 'desc';
+  statsAt = 0; statsKey = ''; statsSeq++;
 }
 
 /* ---------------- 列表渲染 ---------------- */
@@ -13480,7 +13495,10 @@ function loadCronStatus(){
     if(!el) return;
     const c = d && d.lastCron;
     if(!c){ el.textContent = '定时任务状态：还没有 Cron 运行记录'; return; }
-    const t = new Date(Number(c.at || 0) + 8*3600e3).toISOString().replace('T',' ').slice(0,16);
+    const at = Number(c.at || 0);
+    const t = Number.isFinite(at) && at > 0
+      ? new Date(at + 8*3600e3).toISOString().replace('T',' ').slice(0,16)
+      : '时间未知';
     el.textContent = '定时任务：' + (c.ok ? '最近一次成功' : '最近一次失败') + ' · ' + t
       + (c.error ? ' · ' + c.error : '') + (c.warning ? ' · 注意：' + c.warning : '');
   }).catch(function(){ /* 状态读取失败不影响列表 */ });
@@ -13696,6 +13714,12 @@ document.querySelectorAll('[data-tab]').forEach(function(t){
   t.onclick = function(){ switchTab(p); };
 });
 updatePageMeta(state.tab);
+/* 初始加载时同步当前标签的 aria-current/aria-selected，避免读屏器只能在首次点击后才获知当前页 */
+document.querySelectorAll('[data-tab]').forEach(function(t){
+  const on = t.dataset.tab === state.tab;
+  t.setAttribute('aria-selected', on ? 'true' : 'false');
+  if(on) t.setAttribute('aria-current', 'page'); else t.removeAttribute('aria-current');
+});
 
 /* 弹窗顺序栈：按「实际打开顺序」决定层级与焦点，不再依赖 DOM 先后 */
 const modalOrder = new WeakMap();
@@ -13721,9 +13745,21 @@ function topOpenModal(){
   ['trae','wb','qoder','doubao','mm','stats'].forEach(function(k){
     const p = $('#panel-' + k);
     if(!p) return;
-    p.setAttribute('role', 'region');
+    p.setAttribute('role', 'tabpanel');
     p.setAttribute('aria-label', (PAGE_META[k] || {}).name || k);
   });
+  // 导航按钮是真正的 tab 语义：父容器 tablist，按钮 tab（配 aria-current/aria-selected）
+  document.querySelectorAll('.sidebar .nav-group').forEach(function(g){
+    if(g.querySelector('[data-tab]')) g.setAttribute('role', 'tablist');
+  });
+  document.querySelectorAll('.bottom-nav').forEach(function(n){ n.setAttribute('role', 'tablist'); });
+  document.querySelectorAll('[data-tab]').forEach(function(t){ t.setAttribute('role', 'tab'); });
+  // 扫码/设备码状态区与通知弹窗消息补实时播报语义
+  ['traeQrStatus','wbQrStatus','qoderQrStatus','mmQrStatus','dbQrStatus','dbSmsStatus'].forEach(function(id){
+    const el = document.getElementById(id);
+    if(el) el.setAttribute('role', 'status');
+  });
+  document.querySelectorAll('.nv-msg').forEach(function(el){ if(!el.getAttribute('aria-live')) el.setAttribute('aria-live', 'polite'); });
   document.querySelectorAll('.sidebar-nav, .bottom-nav').forEach(function(nav){
     // 方向键在导航项之间移动焦点；回车/空格仍交给按钮原生行为
     nav.addEventListener('keydown', function(e){
@@ -14947,6 +14983,7 @@ fetch('/api/session', { credentials: 'same-origin' }).then(function(res){
     state.tok = 'cookie';
     $('#loginView').hidden = true;
     $('#mainView').hidden = false;
+    setSkipVisible(true);
     loadAll();
   });
 }).catch(function(){});
@@ -15191,15 +15228,22 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   let ctxTarget = null;
 
   let ctxTimer = 0;
-  function hideCtx(ev){
+  let returnFocusEl = null;
+  function hideCtx(ev, restoreFocus){
     // 事件已委托到 document：点「⋯」时先让它打开菜单，不要被同一次点击立刻关掉
     if(ev && ev.target && ev.target.closest && ev.target.closest('[data-more]')) return;
     menu.classList.remove('show');
     clearTimeout(ctxTimer);
     ctxTimer = setTimeout(function(){ menu.hidden = true; }, 130);
+    if(restoreFocus && returnFocusEl && returnFocusEl.focus && document.contains(returnFocusEl)){
+      try { returnFocusEl.focus(); } catch(e){}
+    }
   }
 
-  function openMenu(tr, x, y){
+  function openMenu(tr, x, y, opener){
+    returnFocusEl = opener || (document.activeElement && document.activeElement !== document.body && document.activeElement !== document.documentElement
+      ? document.activeElement
+      : (tr.querySelector('[data-more]') || tr.querySelector('.lab') || null));
     const opsBtn = tr.querySelector('[data-one]');
     const delBtn = tr.querySelector('[data-del]');
     const infoBtn = tr.querySelector('[data-info]');
@@ -15251,7 +15295,7 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
     const tr = e.target.closest('.list tbody tr');
     if(!tr) return;
     e.preventDefault();
-    openMenu(tr, e.clientX, e.clientY);
+    openMenu(tr, e.clientX, e.clientY, document.activeElement);
   });
 
   // 触屏/键盘入口：每行的「⋯」按钮打开同一个菜单
@@ -15259,8 +15303,21 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
     const tr = btn.closest('tr');
     if(!tr) return;
     const r = btn.getBoundingClientRect();
-    openMenu(tr, r.left, r.bottom);
+    openMenu(tr, r.left, r.bottom, btn);
   };
+
+  // 菜单键盘模型：上下/Home/End 在可见项间移动，Esc 关闭并把焦点还给触发元素
+  menu.addEventListener('keydown', function(e){
+    if(menu.hidden) return;
+    const items = Array.prototype.filter.call(menu.querySelectorAll('.ctx-item'), function(b){ return !b.hidden && !b.disabled; });
+    if(!items.length) return;
+    const i = items.indexOf(document.activeElement);
+    if(e.key === 'ArrowDown'){ e.preventDefault(); items[(i + 1 + items.length) % items.length].focus(); }
+    else if(e.key === 'ArrowUp'){ e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+    else if(e.key === 'Home'){ e.preventDefault(); items[0].focus(); }
+    else if(e.key === 'End'){ e.preventDefault(); items[items.length - 1].focus(); }
+    else if(e.key === 'Escape'){ e.preventDefault(); e.stopPropagation(); hideCtx(null, true); }
+  });
 
   document.addEventListener('click', hideCtx);
   document.addEventListener('scroll', hideCtx, true);
@@ -15268,7 +15325,7 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   document.addEventListener('keydown', function(e){
     if(e.key === 'Escape' && !menu.hidden){
       e.preventDefault();
-      hideCtx();
+      hideCtx(null, true);
     }
   });
 
@@ -15370,14 +15427,43 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
 
   const backdrop = document.getElementById('sidebarBackdrop');
   const drawerBtn = document.getElementById('sidebarToggle');
+  let navReturnFocus = null;
+  function setMainInert(on){
+    const body = app.querySelector('.app-body');
+    const bottom = document.querySelector('.bottom-nav');
+    [body, bottom].forEach(function(el){
+      if(!el) return;
+      el.inert = on;
+      if(on) el.setAttribute('inert', ''); else el.removeAttribute('inert');
+    });
+  }
   function closeNav(){
+    const wasOpen = app.classList.contains('nav-open');
     app.classList.remove('nav-open');
     if(drawerBtn) drawerBtn.setAttribute('aria-expanded', 'false');
+    setMainInert(false);
+    if(wasOpen && navReturnFocus && navReturnFocus.focus && document.contains(navReturnFocus)){
+      try { navReturnFocus.focus(); } catch(e){}
+    }
+    navReturnFocus = null;
   }
   function openNav(){
+    navReturnFocus = document.activeElement && document.activeElement !== document.body ? document.activeElement : drawerBtn;
     app.classList.add('nav-open');
     if(drawerBtn) drawerBtn.setAttribute('aria-expanded', 'true');
+    setMainInert(true);
+    const first = app.querySelector('.sidebar .nav-item');
+    if(first){ try { first.focus(); } catch(e){} }
   }
+  const sidebarEl = document.getElementById('sidebar');
+  if(sidebarEl) sidebarEl.addEventListener('keydown', function(e){
+    if(e.key !== 'Tab' || !app.classList.contains('nav-open')) return;
+    const list = Array.prototype.filter.call(sidebarEl.querySelectorAll('a[href],button:not([disabled])'), function(el){ return el.offsetParent !== null; });
+    if(!list.length) return;
+    const first = list[0], last = list[list.length - 1];
+    if(e.shiftKey && document.activeElement === first){ e.preventDefault(); last.focus(); }
+    else if(!e.shiftKey && document.activeElement === last){ e.preventDefault(); first.focus(); }
+  });
   window.closeSidebarNav = closeNav;
   if(drawerBtn) drawerBtn.onclick = function(){
     if(app.classList.contains('nav-open')) closeNav(); else openNav();
@@ -15448,7 +15534,7 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   };
   const paint = function(){
     const dark = current() === 'dark';
-    btn.innerHTML = dark ? MOON : SUN;
+    btn.innerHTML = dark ? SUN : MOON;
     const label = dark ? '切换到浅色' : '切换到深色';
     btn.title = label;
     btn.setAttribute('aria-label', label);
@@ -15578,7 +15664,7 @@ const PAGE_HTML = `<!DOCTYPE html>
     </div>
   </div>
 
-  <a class="skip" href="#mainView">跳到主内容</a>
+  <a class="skip" href="#mainView" hidden>跳到主内容</a>
   <main id="mainView" tabindex="-1" hidden>
     <div class="app" id="app" data-sidebar="expanded">
       <div class="sidebar-backdrop" id="sidebarBackdrop"></div>

@@ -727,9 +727,14 @@ test('可访问性：关闭按钮、输入框与对话框都有可读名称，�
   await installMocks(page);
   await page.goto('/');
 
-  // 跳转链接 + main 地标
+  // 跳转链接 + main 地标（登录后可见，且有 tab/tabpanel 语义与初始 aria-current）
   await expect(page.locator('a.skip')).toHaveCount(1);
+  expect(await page.locator('a.skip').getAttribute('hidden')).toBeNull();
   await expect(page.locator('main#mainView')).toHaveCount(1);
+  await expect(page.locator('.tab[data-tab="trae"]')).toHaveAttribute('role', 'tab');
+  await expect(page.locator('.tab[data-tab="trae"]')).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('#panel-trae')).toHaveAttribute('role', 'tabpanel');
+  await expect(page.locator('#wbQrStatus')).toHaveAttribute('role', 'status');
 
   // 通知弹窗里的关闭按钮与输入框
   await page.click('#notifyOpen');
