@@ -1204,6 +1204,28 @@ function makePlatformKit(spec) {
     return data.results;
   }
 
+  /** 签到抛异常时把 error 状态与失败计数落盘；单账号与批量路径共用同一口径 */
+  async function persistSigninException(env, acct, e) {
+    const msg = friendlyError(e) || String(e);
+    acct.lastState = 'error';
+    acct.lastMsg = msg;
+    acct.lastRun = Date.now();
+    try {
+      await trackFailStreak(env, acct, 'error', true, {
+        lastState: acct.lastState,
+        lastMsg: acct.lastMsg,
+        lastRun: acct.lastRun,
+      });
+    } catch (err) {
+      logEvent(env, 'error', 'signin.exception_persist_failed', {
+        platform,
+        account: acct.id,
+        error: String((err && err.message) || err),
+      });
+    }
+    return { id: acct.id, label: acct.label, state: 'error', msg };
+  }
+
   /** 本地兜底：只在一个分片内执行，避免父调用把所有账号的上游请求都揽下来 */
   async function runIdsLocally(env, ids, force, deadline = 0) {
     const results = [];
@@ -1215,8 +1237,9 @@ function makePlatformKit(spec) {
         results.push({ id, label, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
         continue;
       }
+      let acct = null;
       try {
-        const acct = await getAccount(env, id);
+        acct = await getAccount(env, id);
         if (!acct) {
           results.push({ id, label, state: 'error', msg: '账号不存在' });
           continue;
@@ -1225,7 +1248,11 @@ function makePlatformKit(spec) {
         const r = await runSigninLocked(env, acct, { force });
         results.push(r);
       } catch (e) {
-        results.push({ id, label, state: 'error', msg: friendlyError(e) });
+        if (acct) {
+          results.push(await persistSigninException(env, acct, e));
+        } else {
+          results.push({ id, label, state: 'error', msg: friendlyError(e) });
+        }
       }
     }
     return results;
@@ -1361,15 +1388,7 @@ function makePlatformKit(spec) {
       r = await runSigninLocked(env, acct, { force });
     } catch (e) {
       logEvent(env, 'error', 'signin.exception', { platform, account: id, error: String((e && e.message) || e) });
-      acct.lastState = 'error';
-      acct.lastMsg = friendlyError(e) || String(e);
-      acct.lastRun = Date.now();
-      await trackFailStreak(env, acct, 'error', true, {
-        lastState: acct.lastState,
-        lastMsg: acct.lastMsg,
-        lastRun: acct.lastRun,
-      });
-      r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
+      r = await persistSigninException(env, acct, e);
     }
     if (r.failStreak == null) r.failStreak = Number(acct.failStreak) || 0;
     if (withStats) await recordStats(env, [r]);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { __test } from '../../worker.js';
 import { MASTER, makeScopedKV } from './helpers.mjs';
 
-function makeKit(kv) {
+function makeKit(kv, signin) {
   return __test.makePlatformKit({
     name: 'persist-test',
     kv: () => kv,
@@ -11,7 +11,7 @@ function makeKit(kv) {
     info: 'persist-test/v1/account',
     selfPrefix: '/persist-test',
     fields: () => ({}),
-    signin: async () => ({ id: 'a1', label: '账号', state: 'checked' }),
+    signin: signin || (async () => ({ id: 'a1', label: '账号', state: 'checked' })),
   });
 }
 
@@ -74,4 +74,39 @@ test('putAccount：tombstone 存在时仍拒绝写入（防止删除后被复活
   const ok = await kit.putAccount(env, { id: 'a1', label: '账号', refreshToken: 'fresh-token' });
   assert.equal(ok, false);
   assert.equal(await base.get('acct:a1'), null);
+});
+
+test('批量与单账号路径签到抛异常时都会把 error 状态与失败计数落盘', async () => {
+  const base = makeScopedKV();
+  const kv = wrapKV(base);
+  const kit = makeKit(kv, async () => { throw new Error('mock boom'); });
+  const env = { KV: kv };
+  await kit.putAccount(env, { id: 'a1', label: '账号', enabled: true, lastState: 'new' });
+
+  const batchReq = new Request('https://x.test/api/run-batch', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ids: ['a1'], stats: false }),
+  });
+  const batchRes = await kit.handleRunBatch(batchReq, env);
+  const batchData = await batchRes.json();
+  assert.equal(batchData.results[0].state, 'error');
+  let saved = await kit.getAccount(env, 'a1');
+  assert.equal(saved.lastState, 'error');
+  assert.match(saved.lastMsg, /mock boom/);
+  assert.equal(saved.failStreak, 1);
+
+  // 再用单账号路径触发一次，失败计数应在原值上继续累加
+  await kit.putAccount(env, { ...saved, failStreak: 1 });
+  const oneReq = new Request('https://x.test/api/run-one', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'a1' }),
+  });
+  const oneRes = await kit.handleRunOne(oneReq, env);
+  const oneData = await oneRes.json();
+  assert.equal(oneData.state, 'error');
+  saved = await kit.getAccount(env, 'a1');
+  assert.equal(saved.lastState, 'error');
+  assert.equal(saved.failStreak, 2);
 });
