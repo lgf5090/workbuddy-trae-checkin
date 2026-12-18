@@ -63,7 +63,7 @@
 | Secret          | `CRON_SECRET` | `/cron` 专用口令，**必填**（不再回退 `ADMIN_TOKEN`）        |
 | Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求口令，**只用于 `/<platform>/api/run-one` 与 `/api/run-batch`**；Worker 用它签发 60 秒、绑定方法/路径的 HMAC 令牌，网络上不再传口令明文。不配时自动改用 `SESSION_SECRET` / `ADMIN_TOKEN` 签名，仍会走分片自请求 |
 | Secret          | `SESSION_SECRET` | （可选）会话 Cookie 签名密钥；不配时用 `ADMIN_TOKEN`，换密码即让所有旧会话失效 |
-| Variable        | `WORKER_URL`  | （可选，推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求优先用它，未配置时登录成功会自动学习 origin |
+| Variable        | `WORKER_URL`  | （强烈推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求优先用它。未配置且未绑定 `SELF` 时，管理员首次登录前 Cron 只能本地处理每平台首批账号（`/api/version` 与定时状态会告警） |
 | Service Binding | `SELF`        | （可选）指向自身的 Service Binding；配了之后分片自请求不再走公网 origin，延迟更低、不消耗外部请求配额。在 wrangler.jsonc 里加 `"services": [{"binding": "SELF", "service": "workbuddy-trae-checkin"}]` |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
 | Variable        | `RUN_BUDGET_MS` | （可选）单次批量/Cron 的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮，避免整轮被墙钟限制截断 |
@@ -72,6 +72,8 @@
 | Variable        | `MINIMAX_DESKTOP_VERSION` | （可选）MiniMax Code 客户端版本号，参与签到请求的查询串与签到签名；默认 `3.1.19`，客户端升级导致接口不认时改这里 |
 | Variable        | `RUN_BATCH_SIZE_BY_PLATFORM` | （可选）按平台覆盖分片大小，JSON 形如 `{"trae":4,"wb":8}`，优先于 `RUN_BATCH_SIZE` |
 | Variable        | `LOG_LEVEL` | （可选）结构化日志级别：`debug` / `info` / `warn` / `error` / `silent`，默认 `info`；`silent` 关闭 |
+
+> 安全提示：`wrangler.jsonc` 里的 `LOGIN_LIMITER` 边缘限流**生产环境请保留并绑定**；仅靠 KV 最终一致计数无法完全阻止跨边缘并发猜密码。需要第二因子时，可以在 Cloudflare 控制台给该 Worker 域名套一层 **Cloudflare Access**（零代码改动），或只在可信网络中暴露控制台。
 | Analytics Engine 绑定 | `METRICS` | （可选）运行指标数据集；不绑定自动关闭，见「运行指标」 |
 | Rate Limiting 绑定 | `LOGIN_LIMITER` | （可选，推荐）登录边缘限流，按 IP 计数；`wrangler.jsonc` 已给出 10 次/60 秒示例，不配时自动退回 KV 限流 |
 
@@ -129,7 +131,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 
 点「添加账号」→ 抖音扫码确认 → 浏览器会跳到一个**打不开的** `127.0.0.1` 页面（正常）→ 复制地址栏整段链接，回控制台粘到右侧输入框（粘贴即生效，不用点按钮）。
 
-![从浏览器地址栏复制 127.0.0.1 那整段链接，粘到控制台「扫码登录」卡片的输入框](screenshot-console-trae.png)
+![从浏览器地址栏复制 127.0.0.1 那整段链接，粘到控制台「扫码登录」卡片的输入框](docs/images/screenshot-console-trae.png)
 
 要注意的是：**粘的是扫码之后那个 `127.0.0.1:17388/...` 的地址**，不是前面授权页的地址——图里输入框的提示文字写的也是这个。
 
@@ -266,13 +268,13 @@ pwsh ./scripts/import-workbuddy-intl.ps1 -WorkerUrl https://signin-all.xxx.worke
 
 ## 三、控制台
 
-![签到控制台：可折叠侧边栏、账号数据表与扫码登录卡片](screenshot-console.png)
+![签到控制台：可折叠侧边栏、账号数据表与扫码登录卡片](docs/images/screenshot-console.png)
 
 左侧「平台」导航切换 Trae / WorkBuddy / Qoder / 豆包 / MiniMax Code / 积分统计，桌面端可以收成 64px 图标栏，移动端自动变成底部 tab 栏；「管理」里放通知、备份、登录设备与全局启停。顶栏「今日已签」是五个平台合计（豆包无活动等 inactive 账号不计入分母）；「全部签到」五个平台一起跑；侧边栏与底部导航上的数字是当日已签数。
 
 界面零前端依赖、纯手写 CSS，支持深浅色（默认跟随系统，可用顶栏按钮手动切换）与三档响应式：桌面端侧边栏、≤900px 抽屉 + 底部导航、≤640px 弹窗改为底部弹层。
 
-![Qoder 标签页：设备身份、地区标签、账号表与右侧添加卡片](screenshot-console-qoder.png)
+![Qoder 标签页：设备身份、地区标签、账号表与右侧添加卡片](docs/images/screenshot-console-qoder.png)
 
 ### 签到策略：已签就跳过
 
@@ -500,7 +502,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "powershell -NoProfile -Ex
 
 点顶栏「通知」打开配置，Telegram / QQ 机器人 / Bark / 邮箱四个渠道各自独立，填完点「发测试」就能立刻验证。
 
-![通知设置：密钥字段只显示占位或“已配置”，不会回传明文](screenshot-notify.png)
+![通知设置：密钥字段只显示占位或“已配置”，不会回传明文](docs/images/screenshot-notify.png)
 
 每轮跑完（定时任务或「全部签到」）推一条汇总，四个渠道各管各的，都不配就静默跳过。Telegram / QQ / Bark / 邮箱都可以勾选「只在失败时发」，全部成功就不推送，避免每天刷屏。
 
@@ -520,6 +522,8 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "powershell -NoProfile -Ex
 ```bash
 curl -O https://你的域名/qq/openid-helper.mjs && node openid-helper.mjs <AppID>
 ```
+
+下载后建议校验脚本完整性：Windows 用 `certutil -hashfile openid-helper.mjs SHA256`，macOS / Linux 用 `shasum -a 256 openid-helper.mjs`，结果应与 `https://你的域名/qq/openid-helper.mjs.sha256` 返回的摘要一致（页面里也会显示摘要）。
 
 运行后按提示输入 AppSecret（输入不回显），不要把 AppSecret 写在命令行里，否则会留在 shell 历史和进程列表。
 

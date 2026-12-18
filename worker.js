@@ -1320,7 +1320,8 @@ function makePlatformKit(spec) {
     const list = await listEnabledAccounts(env);
     const origin = new URL(request.url).origin;
     // 与上层共享整轮截止时间（runAll / cron 传入），避免每层各自重新计 240s 导致总时长超标
-    const sharedDeadline = Number(env.RUN_DEADLINE) > Date.now() ? Number(env.RUN_DEADLINE) : Infinity;
+    const rawDeadline = Number(env.RUN_DEADLINE);
+    const sharedDeadline = Number.isFinite(rawDeadline) && rawDeadline > 0 ? rawDeadline : Infinity;
     const deadline = Math.min(Date.now() + runBudgetMs(env), sharedDeadline);
     const chunks = [];
     const batch = runBatchSize(env, platform);
@@ -9101,7 +9102,8 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
   const all = platformModules(env);
   const picked = keys ? all.filter(([k]) => keys.includes(k)) : all;
   // 整轮共享一个截止时间：所有平台都不能超过它（而不是每个平台重新计 240s）。
-  const deadline = Number(opts.deadline) > Date.now() ? Number(opts.deadline) : Date.now() + runBudgetMs(env);
+  const rawDeadline = Number(opts.deadline);
+  const deadline = Number.isFinite(rawDeadline) && rawDeadline > 0 ? rawDeadline : Date.now() + runBudgetMs(env);
   // 五平台并行（并发 2）：串行时最坏总时长会超过 Cron 的 15 分钟墙钟。
   const done = await runPool(picked, 2, async ([key, mod, e]) => {
     if (Date.now() >= deadline) {

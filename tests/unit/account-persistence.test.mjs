@@ -76,6 +76,24 @@ test('putAccount：tombstone 存在时仍拒绝写入（防止删除后被复活
   assert.equal(await base.get('acct:a1'), null);
 });
 
+test('上层传入的 RUN_DEADLINE 已过期时批量运行直接标记 busy，不再启动签到', async () => {
+  const base = makeScopedKV();
+  const kv = wrapKV(base);
+  let signinCalls = 0;
+  const kit = makeKit(kv, async () => { signinCalls++; return { id: 'a1', label: 'A', state: 'checked' }; });
+  const env = { KV: kv, RUN_DEADLINE: Date.now() - 1000 };
+  await kit.putAccount(env, { id: 'a1', label: 'A', enabled: true, lastState: 'new' });
+
+  const req = new Request('https://x.test/api/run', { method: 'POST', body: '{}' });
+  const res = await kit.handleRun(req, env, false);
+  const data = await res.json();
+  assert.equal(signinCalls, 0, '预算已过不应启动签到');
+  assert.ok(data.results.length >= 1);
+  assert.equal(data.results[0].state, 'busy');
+  assert.match(data.results[0].msg, /时间预算已到/);
+  assert.equal(data.busy, data.results.filter((r) => r.state === 'busy').length);
+});
+
 test('批量与单账号路径签到抛异常时都会把 error 状态与失败计数落盘', async () => {
   const base = makeScopedKV();
   const kv = wrapKV(base);
