@@ -1303,7 +1303,9 @@ function makePlatformKit(spec) {
   async function handleRun(request, env, force) {
     const list = await listEnabledAccounts(env);
     const origin = new URL(request.url).origin;
-    const deadline = Date.now() + runBudgetMs(env);
+    // 与上层共享整轮截止时间（runAll / cron 传入），避免每层各自重新计 240s 导致总时长超标
+    const sharedDeadline = Number(env.RUN_DEADLINE) > Date.now() ? Number(env.RUN_DEADLINE) : Infinity;
+    const deadline = Math.min(Date.now() + runBudgetMs(env), sharedDeadline);
     const chunks = [];
     const batch = runBatchSize(env, platform);
     for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
@@ -8546,8 +8548,8 @@ function repath(request, path) {
   return new Request(u.toString(), request);
 }
 
-/** 以内部请求的方式驱动某个平台的 /api/run，拿到它的汇总 */
-async function runPlatform(mod, env, origin, force) {
+/** 以内部请求的方式驱动某个平台的 /api/run，拿到它的汇总；deadline 为整轮共享截止时间 */
+async function runPlatform(mod, env, origin, force, deadline = 0) {
   // origin 缺失（刚部署、还没人登录过）时用占位域名走模块内部逻辑；
   // 模块里的自请求会失败并降级为直接执行，不会因为拿不到域名整批失败。
   const base = String(origin || '').trim() || 'http://internal';
@@ -8557,7 +8559,8 @@ async function runPlatform(mod, env, origin, force) {
     headers: { 'Content-Type': 'application/json', 'X-Admin-Token': String(env.ADMIN_TOKEN || '') },
     body: '{}',
   });
-  const res = await mod.fetch(req, env, { waitUntil() {} });
+  const runEnv = deadline ? { ...env, RUN_DEADLINE: deadline } : env;
+  const res = await mod.fetch(req, runEnv, { waitUntil() {} });
   const data = await res.json().catch(() => ({ error: 'HTTP ' + res.status }));
   return data;
 }
@@ -8964,7 +8967,7 @@ async function runCronJob(env, cron) {
     const keys = cronPlatforms(env, cron);
     const selfReady = !!(origin || (env.SELF && typeof env.SELF.fetch === 'function'));
     if (!selfReady) logEvent(env, 'warn', 'cron.no_self_origin', { cron });
-    const result = await runAll(env, origin, false, keys);
+    const result = await runAll(env, origin, false, keys, { deadline: startedAt + runBudgetMs(env) });
     const elapsed = Date.now() - startedAt;
     const notifyErrors = (result.notifyError && result.notifyError.length) || 0;
     logEvent(env, 'info', 'cron.done', {
@@ -9008,19 +9011,20 @@ async function runCronJob(env, cron) {
   }
 }
 
-async function runAll(env, origin, force, keys = null) {
+async function runAll(env, origin, force, keys = null, opts = {}) {
   const startedAt = Date.now();
   const out = {};
   const all = platformModules(env);
   const picked = keys ? all.filter(([k]) => keys.includes(k)) : all;
-  const deadline = Date.now() + runBudgetMs(env);
-  // 四平台并行（并发 2）：串行时最坏总时长会超过 Cron 的 15 分钟墙钟。
+  // 整轮共享一个截止时间：所有平台都不能超过它（而不是每个平台重新计 240s）。
+  const deadline = Number(opts.deadline) > Date.now() ? Number(opts.deadline) : Date.now() + runBudgetMs(env);
+  // 五平台并行（并发 2）：串行时最坏总时长会超过 Cron 的 15 分钟墙钟。
   const done = await runPool(picked, 2, async ([key, mod, e]) => {
     if (Date.now() >= deadline) {
       return [key, { error: '本次运行时间预算已到，留到下一轮' }];
     }
     try {
-      return [key, await runPlatform(mod, e, origin, force)];
+      return [key, await runPlatform(mod, e, origin, force, deadline)];
     } catch (err) {
       return [key, { error: err.message || String(err) }];
     }
@@ -11510,12 +11514,23 @@ function opsHtmlDoubao(a){
 
 function api(path, opts){
   opts = opts || {};
-  return fetch(path, {
+  const ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+  const timeoutMs = Number(opts.timeout) > 0 ? Number(opts.timeout) : 30000;
+  const timer = ctrl ? setTimeout(function(){ try{ ctrl.abort(); }catch(e){} }, timeoutMs) : 0;
+  const clear = function(){ if(timer) clearTimeout(timer); };
+  const req = fetch(path, {
     method: opts.method || 'GET',
     body: opts.body,
     credentials: 'same-origin',
-    headers: { 'Content-Type':'application/json' }
-  }).then(function(res){
+    headers: { 'Content-Type':'application/json' },
+    signal: ctrl ? ctrl.signal : undefined,
+  }).catch(function(e){
+    if(e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')))){
+      throw new Error('请求超时（' + Math.round(timeoutMs / 1000) + ' 秒），结果请稍后刷新查看');
+    }
+    throw e;
+  });
+  return req.then(function(res){
     return res.json().catch(function(){
       // HTTP 200 但不是 JSON（网关错误页/空响应）不能当成成功对象继续渲染
       if(res.status === 401){
@@ -11534,7 +11549,7 @@ function api(path, opts){
       if(!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
       return data;
     });
-  });
+  }).then(function(v){ clear(); return v; }, function(e){ clear(); throw e; });
 }
 
 function setLoginErr(m){ $('#loginErr').textContent = m ? String(m) : ''; }
@@ -13389,7 +13404,7 @@ function runPlatform(p, force){
   btns.forEach(function(b){ b.disabled = true; });
   setRunBtnText(prim, force ? '强制签到中…' : '签到中…');
   showErr(p, '');
-  return api(force ? API_URL.runForce[p] : API_URL.run[p], { method:'POST', body:'{}' })
+  return api(force ? API_URL.runForce[p] : API_URL.run[p], { method:'POST', body:'{}', timeout:180000 })
     .then(function(d){
       const list = d.results || [];
       const bad = list.filter(function(r){ return r.state==='error' || r.state==='token_dead'; });
@@ -13427,7 +13442,7 @@ function runAccount(p, id, force){
   showErr(p, '');
   let busyRetry = 0;
   const attempt = function(){
-    return api(API_URL.runOne[p], { method:'POST', body: JSON.stringify({ id:id, force:!!force }) })
+    return api(API_URL.runOne[p], { method:'POST', body: JSON.stringify({ id:id, force:!!force }), timeout:120000 })
       .then(function(r){
         // 账号锁争用（另一个任务正在处理 / 并发点击）时稍后自动重试，不直接判失败
         if(r && r.state === 'busy' && busyRetry < 2){
@@ -13464,6 +13479,21 @@ function runAllNow(){
   if(btnLabel) btnLabel.textContent = '签到中…';
   ['trae','wb','qoder','doubao','mm'].forEach(function(k){ showErr(k, ''); });
   api('/api/run-all', { method:'POST', body:'{}' })
+    .then(function(d){
+      // 新协议：后台任务 202 + jobId，轮询直到完成（旧同步响应依然兼容）
+      if(!(d && d.accepted && d.jobId)) return d;
+      let tries = 0;
+      const poll = function(){
+        tries++;
+        return api('/api/jobs/' + encodeURIComponent(d.jobId)).then(function(job){
+          if(job && job.state === 'done') return job.result || {};
+          if(job && job.state === 'error') throw new Error(job.error || '全部签到失败');
+          if(tries > 240) throw new Error('任务仍在后台运行，请稍后刷新查看结果');
+          return new Promise(function(res){ setTimeout(res, 2000); }).then(poll);
+        });
+      };
+      return poll();
+    })
     .then(function(d){
       const byPlat = { trae:[], wb:[], qoder:[], doubao:[], mm:[] };
       let ok = 0, skip = 0, avail = 0, pending = 0;
@@ -14619,7 +14649,7 @@ $('#backupExport').onclick = function(){
   const btn = this;
   btn.disabled = true;
   backupMessage('导出中…');
-  api('/api/accounts/export', { method:'POST', body: JSON.stringify({ passphrase: pass }) })
+  api('/api/accounts/export', { method:'POST', body: JSON.stringify({ passphrase: pass }), timeout:120000 })
     .then(function(envelope){
       const blob = new Blob([JSON.stringify(envelope)], { type:'application/json' });
       const a = document.createElement('a');
@@ -14646,7 +14676,7 @@ function importTotals(platforms){
   return t;
 }
 function importLoop(pass, payload, offset, acc, dryRun){
-  return api('/api/accounts/import', { method:'POST', body: JSON.stringify({ passphrase: pass, payload: payload, offset: offset, dryRun: !!dryRun }) })
+  return api('/api/accounts/import', { method:'POST', body: JSON.stringify({ passphrase: pass, payload: payload, offset: offset, dryRun: !!dryRun }), timeout:120000 })
     .then(function(r){
       const t = importTotals(r.platforms);
       Object.keys(t).forEach(function(k){ acc[k] += t[k]; });
@@ -14701,7 +14731,7 @@ $('#rekeyBtn').onclick = function(){
   const btn = this;
   btn.disabled = true;
   backupMessage('正在预览迁移范围…');
-  api('/api/maintenance/rekey', { method:'POST', body: JSON.stringify({ confirm:'REKEY', dryRun:true }) })
+  api('/api/maintenance/rekey', { method:'POST', body: JSON.stringify({ confirm:'REKEY', dryRun:true }), timeout:120000 })
     .then(function(r){
       const n = rekeyTotal(r);
       btn.disabled = false;
@@ -14709,7 +14739,7 @@ $('#rekeyBtn').onclick = function(){
       uiConfirm('将把 ' + n + ' 条记录从旧密钥迁移到新密钥。\\n迁移完成后可删除 MASTER_KEY_OLD。确定继续？', function(){
         btn.disabled = true;
         backupMessage('迁移中…');
-        api('/api/maintenance/rekey', { method:'POST', body: JSON.stringify({ confirm:'REKEY', dryRun:false }) })
+        api('/api/maintenance/rekey', { method:'POST', body: JSON.stringify({ confirm:'REKEY', dryRun:false }), timeout:120000 })
           .then(function(r2){
             backupMessage('已迁移 ' + rekeyTotal(r2) + ' 条记录到新密钥，现在可以删除 MASTER_KEY_OLD');
             return loadAll();
@@ -16715,7 +16745,49 @@ export default {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         const force = url.searchParams.get('force') === '1';
-        return json(await runAll(env, url.origin, force));
+        // 改为后台任务 + 立即 202：同步等待几分钟容易被浏览器/代理断连并让用户误判失败
+        const jobId = randomHex(8);
+        const startedAt = Date.now();
+        const deadline = startedAt + runBudgetMs(env);
+        if (env.KV) {
+          await env.KV.put('system:job:' + jobId, JSON.stringify({
+            id: jobId, state: 'running', at: startedAt, force,
+          }), { expirationTtl: 3600 }).catch(() => null);
+        }
+        ctx.waitUntil((async () => {
+          try {
+            const result = await runAll(env, url.origin, force, null, { deadline });
+            if (env.KV) {
+              await env.KV.put('system:job:' + jobId, JSON.stringify({
+                id: jobId, state: 'done', at: Date.now(), startedAt, result,
+              }), { expirationTtl: 3600 }).catch(() => null);
+            }
+          } catch (e) {
+            logError(env, 'runall.job_failed', e, { jobId });
+            if (env.KV) {
+              await env.KV.put('system:job:' + jobId, JSON.stringify({
+                id: jobId, state: 'error', at: Date.now(), startedAt,
+                error: friendlyError(e) || '全部签到失败',
+              }), { expirationTtl: 3600 }).catch(() => null);
+            }
+          }
+        })());
+        return json({ accepted: true, jobId }, 202);
+      }
+
+      if (path.startsWith('/api/jobs/') && method === 'GET') {
+        const a = await guardAdmin(request, env);
+        if (!a.ok) return a.res;
+        const jobId = String(path.slice('/api/jobs/'.length) || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!jobId) return json({ error: '缺少 jobId' }, 400);
+        if (!env.KV) return json({ error: '未绑定 KV' }, 500);
+        const raw = await env.KV.get('system:job:' + jobId).catch(() => null);
+        if (!raw) return json({ error: '任务不存在或已过期' }, 404);
+        try {
+          return json(JSON.parse(raw));
+        } catch {
+          return json({ error: '任务记录损坏' }, 500);
+        }
       }
 
       // 本机脚本：用 WebSocket 抓 user_openid（不需要域名/备案）。

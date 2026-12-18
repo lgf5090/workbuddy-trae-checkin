@@ -151,6 +151,22 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
       return json({ telegram: {}, qq: {}, bark: {}, email: {} });
     }
     if (path === '/api/notify/test') return json({ ok: true });
+    if (path === '/api/run-all') return json({ accepted: true, jobId: 'job-e2e' }, 202);
+    if (path === '/api/jobs/job-e2e') {
+      state.jobPolls = (state.jobPolls || 0) + 1;
+      if (state.jobPolls < 2) return json({ id: 'job-e2e', state: 'running' });
+      return json({
+        id: 'job-e2e',
+        state: 'done',
+        result: {
+          trae: { results: [{ id: 'a0', label: 'E2E-0', state: 'checked', points: 100 }] },
+          wb: { results: [] },
+          qoder: { results: [] },
+          doubao: { results: [] },
+          mm: { results: [] },
+        },
+      });
+    }
     if (path === '/api/maintenance/rekey') {
       return json({ dryRun: true, notify: { migrated: 1 }, platforms: {} });
     }
@@ -687,6 +703,21 @@ test('移动端可以用下拉框排序（表头在窄屏时被隐藏）', async
   await expect(sel).toBeVisible();
   await sel.selectOption('label:1');
   await expect(page.locator('#list-trae tbody tr').first()).toHaveAttribute('data-id', 'a20');
+  expect(errors).toEqual([]);
+});
+
+test('全部签到走后台任务 202 + 轮询进度，完成后恢复按钮并展示汇总', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+
+  await page.click('#runAll');
+  await expect.poll(() => state.jobPolls || 0).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('#toast')).toContainText('全部签到完成：新签 1 个');
+  await expect(page.locator('#runAll')).toBeEnabled();
+  await expect(page.locator('#runAll .btn-label')).toHaveText('全部签到');
   expect(errors).toEqual([]);
 });
 
