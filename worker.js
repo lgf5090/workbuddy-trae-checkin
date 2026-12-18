@@ -16622,7 +16622,9 @@ export default {
       // 扫码登录只保留已鉴权的 /trae/api/login/claim（粘贴回调地址）；
       // 未鉴权的 /oauth/callback 已移除，避免账号注入与 host SSRF。
 
-      if (path === '/api/ping' && (method === 'GET' || method === 'POST')) {
+      if (path === '/api/ping') {
+        // 登录接口只接受 POST：避免密码出现在 GET 查询/日志/代理缓存场景（Cookie 探测走 /api/session）
+        if (method !== 'POST') return json({ error: '登录接口请使用 POST' }, 405);
         // 登录接口在鉴权前只接受很小的 JSON；大包直接拒绝，避免先把内存读满再丢弃。
         // header 缺失或不可信（chunked）时由 readBody 的流式上限兜底。
         const cl = Number(request.headers.get('content-length') || 0);
@@ -16638,7 +16640,7 @@ export default {
         }
         const rl = await checkLoginRate(env, ip);
         if (rl.blocked) return json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429);
-        const body = method === 'POST' ? await readBody(request, 64 * 1024) : {};
+        const body = await readBody(request, 64 * 1024);
         if (!body) return json({ error: '登录请求体格式错误' }, 400);
         const pwd = String(body.password || '');
         // Header 里的 X-Admin-Token / Authorization 也是密码候选：
