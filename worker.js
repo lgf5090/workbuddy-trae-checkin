@@ -973,12 +973,30 @@ function makePlatformKit(spec) {
     return out;
   }
 
+  /**
+   * 删除 tombstone 检查：读失败先短暂重试；仍失败就抛错，不能把瞬时 KV 错误
+   * 当成「账号已删除」而静默放弃写入（否则令牌轮换后的新 refreshToken 会丢）。
+   */
+  async function isDeleted(env, id) {
+    let lastErr;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return !!(await kv(env).get(deletedKey(id)));
+      } catch (e) {
+        lastErr = e;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+      }
+    }
+    const reason = String((lastErr && lastErr.message) || lastErr || '未知错误');
+    logEvent(env, 'error', 'account.tombstone_read_failed', { platform, account: id, error: reason });
+    recordMetric(env, 'account_error', [platform, 'tombstone_read'], [1]);
+    throw new Error('读取账号删除标记失败，已放弃本次写入：' + reason);
+  }
+
   async function putAccount(env, acct) {
     const key = acctKey(acct.id);
     // 删除后的短 TTL tombstone：正在跑的签到不能把已删除账号重新写回来。
-    // 读失败按「已删除」处理：宁可这次不写，也不复活一个刚删掉的账号。
-    const deleted = await kv(env).get(deletedKey(acct.id)).catch(() => '1');
-    if (deleted) return false;
+    if (await isDeleted(env, acct.id)) return false;
     const text = await sealRecord(env, acct, key);
     // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，按 UTF-8 字节数判断，
     // 超了先截短说明文字，还超就直接留空（宁可少显示一行，也不能写失败）
@@ -988,9 +1006,18 @@ function makePlatformKit(spec) {
     if (size() > 1000) meta = { ...meta, lastMsg: '' };
     // 封印（HKDF + AES-GCM）期间可能有人删了这个账号：写回前再确认一次，
     // 把「读 tombstone → 封印 → 写回」的窗口收窄到最后一次读。
-    const deletedNow = await kv(env).get(deletedKey(acct.id)).catch(() => '1');
-    if (deletedNow) return false;
-    await kv(env).put(key, text, { metadata: meta });
+    if (await isDeleted(env, acct.id)) return false;
+    try {
+      await kv(env).put(key, text, { metadata: meta });
+    } catch (e) {
+      logEvent(env, 'error', 'account.persist_failed', {
+        platform,
+        account: acct.id,
+        error: String((e && e.message) || e),
+      });
+      recordMetric(env, 'account_error', [platform, 'persist'], [1]);
+      throw e;
+    }
     // 记录签到期间最后成功写出的对象（供 failStreak 合并复用同一份内存快照）
     const activeTracker = signinTrackers.get(acct.id);
     if (activeTracker) activeTracker.last = acct;
