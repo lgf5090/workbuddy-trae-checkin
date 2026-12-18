@@ -1536,7 +1536,7 @@ function makePlatformKit(spec) {
     if (!ids.length) return json({ error: '缺少 ids' }, 400);
     const removed = [];
     const failed = [];
-    for (const id of ids) {
+    await runPool(ids, 4, async (id) => {
       try {
         const locked = await withAccountLock(env, id, async (old) => {
           await kv(env).put(deletedKey(id), '1', { expirationTtl: 86400 });
@@ -1551,7 +1551,7 @@ function makePlatformKit(spec) {
       } catch {
         failed.push(id);
       }
-    }
+    });
     logEvent(env, 'info', 'accounts.bulk_remove', { platform, removed: removed.length, failed: failed.length });
     return json({ ok: true, removed, failed });
   }
@@ -1593,10 +1593,10 @@ function makePlatformKit(spec) {
       let updated = 0;
       let unchanged = 0;
       let busy = 0;
-      for (const m of list) {
+      await runPool(list, 4, async (m) => {
         // metadata 里已有 enabled：状态没变的账号直接跳过，省掉整把锁的 KV 开销
         const meta = m.metadata && typeof m.metadata === 'object' ? m.metadata : null;
-        if (meta && (meta.enabled !== false) === enabled) { unchanged++; continue; }
+        if (meta && (meta.enabled !== false) === enabled) { unchanged++; return; }
         const r = await withAccountLock(env, m.id, async (acct) => {
           if (!acct) return 'gone';
           if ((acct.enabled !== false) === enabled) return 'unchanged';
@@ -1607,7 +1607,7 @@ function makePlatformKit(spec) {
         if (r.busy) busy++;
         else if (r.value === 'updated') updated++;
         else unchanged++;
-      }
+      });
       return json({ ok: true, all: true, enabled, total: list.length, updated, unchanged, busy });
     }
 
@@ -8634,46 +8634,50 @@ async function migrateMasterKey(env, { dryRun = true } = {}) {
   for (const [platform, prefix, info] of REKEY_PLATFORMS) {
     const kv = kvFor(env, prefix);
     const st = { scanned: 0, migrated: 0, skipped: 0, busy: 0, failed: 0 };
+    const ids = [];
     let cursor;
     do {
       const page = await kv.list({ prefix: 'acct:', cursor });
       for (const k of page.keys) {
         const id = String(k.name || '').slice('acct:'.length);
-        if (!id) continue;
-        st.scanned++;
-        try {
-          if (dryRun) {
-            const raw = await kv.get('acct:' + id);
-            if (!raw) { st.skipped++; continue; }
-            const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
-            if (opened.key === current) st.skipped++;
-            else st.migrated++;
-            continue;
-          }
-          // 写入路径：与签到共用账号锁，锁内重读后再判断，避免覆盖新令牌
-          const locked = await withKvLock(kv, 'acct:' + id, async () => {
-            const raw = await kv.get('acct:' + id);
-            if (!raw) return 'skipped';
-            const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
-            if (opened.key === current) return 'skipped';
-            const sealed = await _sealRecord(current, info, opened.obj, 'acct:' + id);
-            // rekey 直接 kv.put，不经过 putAccount：这里必须自己尊重删除 tombstone，
-            // 否则并发删除会被迁移写回复活（审计第 23 条）。读失败按已删除处理。
-            if (await kv.get('deleted:' + id).catch(() => '1')) return 'skipped';
-            // 不写旧 metadata：下一次列表会在锁内重读并重建，避免用列表快照覆盖并发状态
-            await kv.put('acct:' + id, sealed);
-            return 'migrated';
-          }, 60000);
-          if (locked.busy) st.busy++;
-          else if (locked.value === 'migrated') st.migrated++;
-          else st.skipped++;
-        } catch (e) {
-          st.failed++;
-          out.errors.push({ platform, id, error: String((e && e.message) || e).slice(0, 200) });
-        }
+        if (id) ids.push(id);
       }
       cursor = page.list_complete ? null : page.cursor;
     } while (cursor);
+    // 并发 4 路（每条仍走账号锁）：账号多时缩短单次请求耗时
+    await runPool(ids, 4, async (id) => {
+      st.scanned++;
+      try {
+        if (dryRun) {
+          const raw = await kv.get('acct:' + id);
+          if (!raw) { st.skipped++; return; }
+          const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
+          if (opened.key === current) st.skipped++;
+          else st.migrated++;
+          return;
+        }
+        // 写入路径：与签到共用账号锁，锁内重读后再判断，避免覆盖新令牌
+        const locked = await withKvLock(kv, 'acct:' + id, async () => {
+          const raw = await kv.get('acct:' + id);
+          if (!raw) return 'skipped';
+          const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
+          if (opened.key === current) return 'skipped';
+          const sealed = await _sealRecord(current, info, opened.obj, 'acct:' + id);
+          // rekey 直接 kv.put，不经过 putAccount：这里必须自己尊重删除 tombstone，
+          // 否则并发删除会被迁移写回复活（审计第 23 条）。读失败按已删除处理。
+          if (await kv.get('deleted:' + id).catch(() => '1')) return 'skipped';
+          // 不写旧 metadata：下一次列表会在锁内重读并重建，避免用列表快照覆盖并发状态
+          await kv.put('acct:' + id, sealed);
+          return 'migrated';
+        }, 60000);
+        if (locked.busy) st.busy++;
+        else if (locked.value === 'migrated') st.migrated++;
+        else st.skipped++;
+      } catch (e) {
+        st.failed++;
+        out.errors.push({ platform, id, error: String((e && e.message) || e).slice(0, 200) });
+      }
+    });
     out.platforms[platform] = st;
   }
 
@@ -8683,40 +8687,43 @@ async function migrateMasterKey(env, { dryRun = true } = {}) {
     const kv = kvFor(env, 'qoder:');
     const info = 'qoder-signin/v1/account';
     const st = { scanned: 0, migrated: 0, skipped: 0, busy: 0, failed: 0 };
+    const names = [];
     let cursor;
     do {
       const page = await kv.list({ prefix: 'machine:', cursor });
       for (const k of page.keys) {
         const name = String(k.name || '');
-        if (!name) continue;
-        st.scanned++;
-        try {
-          if (dryRun) {
-            const raw = await kv.get(name);
-            if (!raw) { st.skipped++; continue; }
-            const opened = await _openRecordWithKeys(keys, info, raw, name);
-            if (opened.key === current) st.skipped++;
-            else st.migrated++;
-            continue;
-          }
-          const locked = await withKvLock(kv, name, async () => {
-            const raw = await kv.get(name);
-            if (!raw) return 'skipped';
-            const opened = await _openRecordWithKeys(keys, info, raw, name);
-            if (opened.key === current) return 'skipped';
-            await kv.put(name, await _sealRecord(current, info, opened.obj, name));
-            return 'migrated';
-          }, 60000);
-          if (locked.busy) st.busy++;
-          else if (locked.value === 'migrated') st.migrated++;
-          else st.skipped++;
-        } catch (e) {
-          st.failed++;
-          out.errors.push({ platform: 'qoder-machine', id: name, error: String((e && e.message) || e).slice(0, 200) });
-        }
+        if (name) names.push(name);
       }
       cursor = page.list_complete ? null : page.cursor;
     } while (cursor);
+    await runPool(names, 4, async (name) => {
+      st.scanned++;
+      try {
+        if (dryRun) {
+          const raw = await kv.get(name);
+          if (!raw) { st.skipped++; return; }
+          const opened = await _openRecordWithKeys(keys, info, raw, name);
+          if (opened.key === current) st.skipped++;
+          else st.migrated++;
+          return;
+        }
+        const locked = await withKvLock(kv, name, async () => {
+          const raw = await kv.get(name);
+          if (!raw) return 'skipped';
+          const opened = await _openRecordWithKeys(keys, info, raw, name);
+          if (opened.key === current) return 'skipped';
+          await kv.put(name, await _sealRecord(current, info, opened.obj, name));
+          return 'migrated';
+        }, 60000);
+        if (locked.busy) st.busy++;
+        else if (locked.value === 'migrated') st.migrated++;
+        else st.skipped++;
+      } catch (e) {
+        st.failed++;
+        out.errors.push({ platform: 'qoder-machine', id: name, error: String((e && e.message) || e).slice(0, 200) });
+      }
+    });
     out.platforms['qoder-machine'] = st;
   }
 
@@ -8863,32 +8870,37 @@ async function exportAllAccounts(env) {
   const accounts = {};
   for (const [platform, prefix, info] of REKEY_PLATFORMS) {
     const kv = kvFor(env, prefix);
-    const rows = [];
+    const ids = [];
     let cursor;
     do {
       const page = await kv.list({ prefix: 'acct:', cursor });
       for (const k of page.keys) {
         const id = String(k.name || '').slice('acct:'.length);
-        if (!id) continue;
-        const raw = await kv.get('acct:' + id).catch(() => null);
-        if (!raw) continue;
-        try {
-          const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
-          rows.push({ ...opened.obj, id });
-        } catch {
-          /* 解不开的坏记录不导出，避免整包失败 */
-        }
+        if (id) ids.push(id);
       }
       cursor = page.list_complete ? null : page.cursor;
     } while (cursor);
+    const rows = [];
+    // 并发读取+解密（账号多时明显缩短耗时）；坏记录跳过，不影响整包
+    await runPool(ids, 8, async (id) => {
+      const raw = await kv.get('acct:' + id).catch(() => null);
+      if (!raw) return;
+      try {
+        const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
+        rows.push({ ...opened.obj, id });
+      } catch {
+        /* 解不开的坏记录不导出，避免整包失败 */
+      }
+    });
+    rows.sort((a, b) => String(a.id).localeCompare(String(b.id)));
     accounts[platform] = rows;
   }
   return accounts;
 }
 
 /** 导入账号：按 id 覆盖写入当前 MASTER_KEY，并清掉删除 tombstone；metadata 由列表渐进重建 */
-/** 单次导入最多处理多少条：一次调用里解密 + 重新加密太多条会吃掉 10ms CPU 预算 */
-const IMPORT_BATCH = 100;
+/** 单次导入最多处理多少条：每条都要加锁+读 tombstone+重加密+维护索引，批次越小越不容易触发 CPU/KV 配额上限 */
+const IMPORT_BATCH = 20;
 
 /** 去重回退扫描上限：索引没命中时最多扫 100 条老记录，防止账号多时 CPU 爆表（PERF-04） */
 const DEDUP_FALLBACK_LIMIT = 100;
