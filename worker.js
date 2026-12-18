@@ -10423,6 +10423,10 @@ const PAGE_CSS = `
     --sidebar-border:rgb(228,228,231);
     --radius:.75rem;
 
+    /* 层级令牌：避免 z-index 魔法数字散落 */
+    --z-base:1;--z-header:50;--z-sidebar:60;--z-bottomnav:90;--z-backdrop:95;
+    --z-drawer:100;--z-modal:110;--z-toast:140;--z-menu:150;--z-skip:200;
+
     /* 兼容历史变量名：页面脚本与部分内联样式仍在使用 */
     --bg:var(--background);
     --surface:rgb(255,255,255);
@@ -10479,7 +10483,7 @@ const PAGE_CSS = `
       --warn:rgb(251,191,36);--warn-bg:rgba(251,191,36,.13);
       --bad:rgb(248,113,113);--bad-bg:rgba(248,113,113,.13);
       --idle:rgb(161,161,170);--idle-bg:rgba(255,255,255,.07);
-      --c-trae:rgb(52,211,153);--c-wb:rgb(96,165,250);--c-qoder:rgb(167,139,250);--c-doubao:rgb(34,211,238);--c-mm:rgb(251,146,60);--c-mm:rgb(251,146,60);
+      --c-trae:rgb(52,211,153);--c-wb:rgb(96,165,250);--c-qoder:rgb(167,139,250);--c-doubao:rgb(34,211,238);--c-mm:rgb(251,146,60);
     }
   }
   :root[data-theme=dark]{
@@ -10523,7 +10527,7 @@ const PAGE_CSS = `
   [hidden]{display:none!important}
   html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
   body{
-    margin:0;min-height:100dvh;background:var(--bg);color:var(--txt);
+    margin:0;min-height:100vh;min-height:100dvh;background:var(--bg);color:var(--txt);
     font:14px/1.55 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,
          "Helvetica Neue","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
     -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;
@@ -10531,13 +10535,16 @@ const PAGE_CSS = `
   }
   ::selection{background:rgba(24,24,27,.16)}
   :root[data-theme=dark] ::selection{background:rgba(250,250,250,.22)}
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme=light]) ::selection{background:rgba(250,250,250,.22)}
+  }
   *{scrollbar-width:thin;scrollbar-color:var(--border-strong) transparent}
   ::-webkit-scrollbar{width:10px;height:10px}
   ::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:999px;border:3px solid transparent;background-clip:content-box}
   ::-webkit-scrollbar-track{background:transparent}
   a{color:inherit}
   img,svg{vertical-align:middle}
-  .skip{position:absolute;left:-9999px;top:12px;z-index:200;padding:8px 12px;border-radius:8px;
+  .skip{position:absolute;left:-9999px;top:12px;z-index:var(--z-skip);padding:8px 12px;border-radius:8px;
         background:var(--popover);color:var(--txt);border:1px solid var(--border-strong);
         text-decoration:none;font-size:13px;box-shadow:var(--sh-2)}
   .skip:focus{left:12px}
@@ -10558,7 +10565,7 @@ const PAGE_CSS = `
   h1{font-size:19px;line-height:1.3;margin:1px 0 0;font-weight:650;letter-spacing:-.015em}
 
   /* 登录 */
-  #loginView{min-height:calc(100dvh - 44px);display:flex;align-items:center;justify-content:center;
+  #loginView{min-height:calc(100vh - 44px);min-height:calc(100dvh - 44px);display:flex;align-items:center;justify-content:center;
     padding:28px clamp(16px,3vw,34px)}
   .auth-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,400px);gap:64px;align-items:center;
     width:100%;max-width:1120px}
@@ -10636,9 +10643,9 @@ const PAGE_CSS = `
   /* ==========================================================================
      应用外壳：可折叠侧边栏 + 顶栏 + 移动端底部导航
      ========================================================================== */
-  .app{--sidebar-w:248px;display:flex;min-height:100dvh;background:var(--bg)}
-  .sidebar{position:sticky;top:0;z-index:60;display:flex;flex-direction:column;flex:0 0 var(--sidebar-w);
-    width:var(--sidebar-w);height:100dvh;padding:12px 10px;background:var(--sidebar);
+  .app{--sidebar-w:248px;display:flex;min-height:100vh;min-height:100dvh;background:var(--bg)}
+  .sidebar{position:sticky;top:0;z-index:var(--z-sidebar);display:flex;flex-direction:column;flex:0 0 var(--sidebar-w);
+    width:var(--sidebar-w);height:100vh;height:100dvh;padding:12px 10px;background:var(--sidebar);
     border-right:1px solid var(--sidebar-border);overflow:hidden;
     transition:width .18s ease,flex-basis .18s ease}
   .sidebar-head{display:flex;align-items:center;gap:6px;padding:4px 4px 12px}
@@ -10675,7 +10682,7 @@ const PAGE_CSS = `
   .sidebar-user .icon-btn{width:28px;height:28px;flex:0 0 auto}
 
   .app-body{flex:1;min-width:0;display:flex;flex-direction:column}
-  .app-header{position:sticky;top:0;z-index:50;display:flex;align-items:center;gap:10px;height:56px;
+  .app-header{position:sticky;top:0;z-index:var(--z-header);display:flex;align-items:center;gap:10px;height:56px;
     padding:0 clamp(16px,2.4vw,28px);border-bottom:1px solid var(--line);
     background:var(--bar);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
   .header-crumbs{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--dim);min-width:0}
@@ -10708,13 +10715,14 @@ const PAGE_CSS = `
   .chip b{color:var(--txt);font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:12px;font-weight:600}
   .chip .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-bg)}
 
-  .sidebar-backdrop{display:none;position:fixed;inset:0;z-index:95;background:rgba(9,9,11,.5);
+  .sidebar-backdrop{display:none;position:fixed;inset:0;z-index:var(--z-backdrop);background:rgba(9,9,11,.5);
     -webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)}
   .sidebar-toggle{display:none}
 
   /* 移动端底部导航 */
-  .bottom-nav{display:none;position:fixed;left:0;right:0;bottom:0;z-index:90;
+  .bottom-nav{display:none;position:fixed;left:0;right:0;bottom:0;z-index:var(--z-bottomnav);
     height:calc(58px + env(safe-area-inset-bottom));padding:0 4px env(safe-area-inset-bottom);
+    background:var(--bar);
     background:color-mix(in srgb,var(--background) 92%,transparent);
     -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-top:1px solid var(--line)}
   .bottom-item{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
@@ -10732,7 +10740,7 @@ const PAGE_CSS = `
 
   /* 移动端「更多」底部弹层 */
   .sheet-mask{align-items:flex-end;padding:0}
-  .sheet{width:100%;max-height:88dvh;overflow:auto;background:var(--popover);
+  .sheet{width:100%;max-height:88vh;max-height:88dvh;overflow:auto;background:var(--popover);
     border:1px solid var(--line);border-bottom:0;border-radius:16px 16px 0 0;
     padding:8px 10px calc(14px + env(safe-area-inset-bottom));box-shadow:var(--sh-2);
     animation:sheet-up .22s ease}
@@ -10766,8 +10774,8 @@ const PAGE_CSS = `
   }
   @media (max-width:900px){
     .app{display:block}
-    .sidebar{position:fixed;top:0;left:0;bottom:0;width:280px;flex-basis:280px;height:100dvh;
-      transform:translateX(-100%);transition:transform .2s ease;z-index:100;
+    .sidebar{position:fixed;top:0;left:0;bottom:0;width:280px;flex-basis:280px;height:100vh;height:100dvh;
+      transform:translateX(-100%);transition:transform .2s ease;z-index:var(--z-drawer);
       padding-top:calc(12px + env(safe-area-inset-top))}
     .app.nav-open .sidebar{transform:none;box-shadow:var(--sh-2)}
     .app.nav-open .sidebar-backdrop{display:block}
@@ -10791,7 +10799,7 @@ const PAGE_CSS = `
   /* ==========================================================================
      页面标题、面板与卡片
      ========================================================================== */
-  .panel{min-width:0}
+  .panel{min-width:0;container-type:inline-size}
   .page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px}
   .page-head-text{min-width:0}
   .page-head-text h2{margin:0;font-size:20px;line-height:1.3;font-weight:650;letter-spacing:-.02em}
@@ -10800,8 +10808,8 @@ const PAGE_CSS = `
   .page-actions button{height:34px;font-size:12.5px;padding:0 12px}
   .page-err{margin:0 0 14px}
   .page-err:empty{display:none}
-  .panel-grid{display:grid;gap:20px;grid-template-columns:minmax(0,1fr) 340px;align-items:start}
-  .side-col{display:grid;gap:20px;min-width:0}
+  .panel-grid{display:grid;gap:20px;grid-template-columns:minmax(0,1fr);align-items:start}
+  .side-col{display:grid;gap:20px;min-width:0;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
   .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:20px;
         box-shadow:var(--sh-1);min-width:0}
   .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
@@ -10885,7 +10893,7 @@ const PAGE_CSS = `
 
   /* 开关 */
   .sw{position:relative;display:inline-block;width:32px;height:18px;vertical-align:middle}
-  .sw input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer;z-index:1}
+  .sw input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer;z-index:var(--z-base)}
   .sw i{position:absolute;inset:0;background:var(--line-2);border-radius:999px;transition:.15s;pointer-events:none}
   .sw i::after{content:'';position:absolute;width:14px;height:14px;left:2px;top:2px;background:#fff;
     border-radius:50%;transition:.15s;box-shadow:0 1px 2px rgba(9,9,11,.25)}
@@ -11036,15 +11044,30 @@ const PAGE_CSS = `
 
   @keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
   .login-card,.sheet{animation:rise .28s ease both}
-  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+  @media (forced-colors:active){
+    :focus-visible{outline:2px solid CanvasText;outline-offset:2px}
+    input:not([type=checkbox]):not([type=radio]):not([type=file]):focus,
+    select:focus,textarea:focus{outline:2px solid CanvasText;outline-offset:1px;box-shadow:none}
+  }
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))){
+    .app-header,.bottom-nav,.sidebar-backdrop,.nv-mask{-webkit-backdrop-filter:none;backdrop-filter:none}
+    .app-header,.bottom-nav{background:var(--bg)}
+    .sidebar-backdrop,.nv-mask{background:rgba(9,9,11,.72)}
+  }
+  @media (prefers-reduced-transparency: reduce){
+    .app-header,.bottom-nav,.sidebar-backdrop,.nv-mask{-webkit-backdrop-filter:none;backdrop-filter:none}
+    .app-header,.bottom-nav{background:var(--bg)}
+  }
 
   @media (max-width:1400px){
     .list th,.list td{padding-left:8px;padding-right:8px}
     .list td.ops button{padding:0 7px;font-size:11.5px}
   }
-  @media (max-width:1759px){
-    .panel-grid{grid-template-columns:minmax(0,1fr)}
-    .side-col{grid-template-columns:minmax(0,400px)}
+  /* 内容区宽度足够时再并排显示侧栏卡片：侧栏折叠会改变内容宽度，按容器而不是视口判断 */
+  @container (min-width:1180px){
+    .panel-grid{grid-template-columns:minmax(0,1fr) 340px}
+    .side-col{grid-template-columns:minmax(0,1fr)}
   }
   @media (max-width:1180px){
     .header-actions .chip{display:none}
@@ -11163,7 +11186,7 @@ const PAGE_CSS = `
     .chart-card,.donut-card,.rank-card,.fail-panel{padding:16px}
   }
 
-  #toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,10px);z-index:140;
+  #toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,10px);z-index:var(--z-toast);
     padding:9px 16px;border-radius:9px;background:var(--txt);color:var(--bg);font-size:13px;font-weight:500;
     box-shadow:var(--sh-2);opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;max-width:80vw}
   #toast.show{opacity:1;transform:translate(-50%,0)}
@@ -11174,12 +11197,12 @@ const PAGE_CSS = `
   /* ==========================================================================
      弹窗（第四批继续重构为移动端底部弹层）
      ========================================================================== */
-  .nv-mask{position:fixed;inset:0;z-index:110;background:rgba(9,9,11,.5);
+  .nv-mask{position:fixed;inset:0;z-index:var(--z-modal);background:rgba(9,9,11,.5);
     display:flex;align-items:center;justify-content:center;padding:24px;
     -webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);animation:fade-in .15s ease}
   @keyframes fade-in{from{opacity:0}to{opacity:1}}
   @keyframes dialog-in{from{opacity:0;transform:translateY(8px) scale(.985)}to{opacity:1;transform:none}}
-  .nv-card{width:min(600px,100%);max-height:min(90vh,860px);display:flex;flex-direction:column;
+  .nv-card{width:min(600px,100%);max-height:min(90vh,860px);max-height:min(90dvh,860px);display:flex;flex-direction:column;
     background:var(--popover);border:1px solid var(--line);border-radius:12px;box-shadow:var(--sh-2);
     overflow:hidden;animation:dialog-in .18s ease}
   .nv-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 20px;
@@ -11221,7 +11244,7 @@ const PAGE_CSS = `
   .nv-msg{flex:1;font-size:12px;color:var(--dim);min-height:16px}
   @media (max-width:640px){
     .nv-mask{align-items:flex-end;padding:0}
-    .nv-card{width:100%;max-height:92dvh;border-radius:16px 16px 0 0;border-bottom:0;
+    .nv-card{width:100%;max-height:92vh;max-height:92dvh;border-radius:16px 16px 0 0;border-bottom:0;
       animation:sheet-up .22s ease}
     .nv-card::before{content:"";display:block;flex:0 0 auto;width:36px;height:4px;border-radius:999px;
       background:var(--line-2);margin:8px auto 0}
@@ -11250,7 +11273,7 @@ const PAGE_CSS = `
   .tab .plat-icon{width:19px;height:19px;border-radius:5px;margin-right:3px}
 
   /* 右键菜单 */
-  .ctx-menu{position:fixed;z-index:150;min-width:184px;padding:5px;background:var(--popover);
+  .ctx-menu{position:fixed;z-index:var(--z-menu);min-width:184px;padding:5px;background:var(--popover);
     border:1px solid var(--line);border-radius:10px;box-shadow:var(--sh-2);
     font-size:13px;opacity:0;transform:scale(.97);pointer-events:none;
     transition:opacity .12s,transform .12s}
@@ -15228,8 +15251,8 @@ const PAGE_HTML = `<!DOCTYPE html>
 <title>签到控制台 · Trae + WorkBuddy + Qoder + 豆包 + MiniMax Code</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=${BUILD}">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=${BUILD}">
-<meta name="theme-color" content="#0d8a61" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#070a0e" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)">
 <meta name="description" content="Trae / WorkBuddy / Qoder / 豆包 / MiniMax Code 每日签到控制台：多账号、自动续期、积分统计。">
 <link rel="stylesheet" href="/app.css">
 </head>
