@@ -643,6 +643,32 @@ test('排序作用于全量数据：降序时第 2 页的最新账号排到第 1
   expect(errors).toEqual([]);
 });
 
+test('「本次」列按到账积分排序且升序/降序生效', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.accounts = [
+    { ...traeAccount(0), label: '无到账', signedToday: false, lastState: 'new', lastMsg: '', lastCredit: null },
+    { ...traeAccount(1), label: '一百', signedToday: true, lastState: 'checked', lastCredit: 100 },
+    { ...traeAccount(2), label: '五十', signedToday: true, lastState: 'checked', lastCredit: 50 },
+  ];
+  await page.goto('/');
+  const rows = page.locator('#list-trae tbody tr');
+  await expect(rows).toHaveCount(3);
+
+  const th = page.locator('#list-trae th.sortable[data-sort="gain"]');
+  await th.click();
+  await expect(rows.nth(0)).toContainText('无到账');
+  await expect(rows.nth(1)).toContainText('五十');
+  await expect(rows.nth(2)).toContainText('一百');
+
+  await th.click();
+  await expect(rows.nth(0)).toContainText('一百');
+  await expect(rows.nth(1)).toContainText('五十');
+  await expect(rows.nth(2)).toContainText('无到账');
+  expect(errors).toEqual([]);
+});
+
 test('移动端可以用下拉框排序（表头在窄屏时被隐藏）', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));

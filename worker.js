@@ -12313,6 +12313,15 @@ function sortValue(a, key, now){
     const t = a.lastRun ? Date.parse(String(a.lastRun).replace(' +08:00', '+08:00')) : NaN;
     return Number.isFinite(t) ? t : -Infinity;
   }
+  if(key === 'gain'){
+    if(a.lastCredit == null) return -Infinity;
+    const n = Number(a.lastCredit);
+    if(!Number.isFinite(n)) return -Infinity;
+    // 与列表「本次」列展示口径一致：已签到账，或豆包「可领取」的待领额度
+    if(a.signedToday && a.lastState === 'checked') return n;
+    if(a.lastState === 'available' && a.lastCredit) return n;
+    return -Infinity;
+  }
   const num = Number(a[key]);
   return Number.isFinite(num) ? num : -Infinity;
 }
