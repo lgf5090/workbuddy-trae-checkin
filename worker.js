@@ -685,6 +685,9 @@ function makePlatformKit(spec) {
   const acctKey = (id) => `acct:${id}`;
   const deletedKey = (id) => `deleted:${id}`;
   const ACCT_PREFIX = acctKey('');
+  /* 签到期间记录最后一次成功写入的账号对象：签到结束合并 failStreak 时直接基于内存对象写回，
+     不再做「写后立即回读 KV」——KV 最终一致下回读可能拿到旧快照，覆盖刚轮换的一次性令牌。 */
+  const signinTrackers = new Map(); // acctId -> { last: object|null }
 
   const sealRecord = (env, obj, aad) => _sealRecord(masterKey(env), info, obj, aad);
   // 解密允许历史密钥：轮换 MASTER_KEY 后，旧记录仍能读，写入继续用当前密钥
@@ -800,16 +803,21 @@ function makePlatformKit(spec) {
         if (fresh.enabled === false) {
           return { id: fresh.id, label: fresh.label, state: 'disabled', msg: '账号已停用，本次签到已跳过' };
         }
-        const r = await signin(env, fresh, opts);
-        // 失败计数也在锁内合并：锁外「读最新→写回」会与并发签到互相覆盖。
-        // signin 已经把最新记录写回 KV，这里只补 failStreak，且只在变化时写。
-        if (r && r.state && r.state !== 'busy') {
-          const latest = await getAccount(env, acct.id).catch(() => null);
-          if (latest) {
-            const { was, next } = mergeFailStreak(latest, r.state);
+        const tracker = { last: null };
+        signinTrackers.set(acct.id, tracker);
+        let r;
+        try {
+          r = await signin(env, fresh, opts);
+          // 失败计数也在锁内合并：直接改签到时最后成功写出的内存对象再落盘，
+          // 不做「写后回读 KV」——那会拿到旧快照并覆盖刚轮换的 refreshToken / 签到结果。
+          if (r && r.state && r.state !== 'busy') {
+            const target = tracker.last || fresh;
+            const { was, next } = mergeFailStreak(target, r.state);
             r.failStreak = next;
-            if (next !== was) await putAccount(env, latest);
+            if (next !== was) await putAccount(env, target);
           }
+        } finally {
+          if (signinTrackers.get(acct.id) === tracker) signinTrackers.delete(acct.id);
         }
         return r;
       });
@@ -983,6 +991,9 @@ function makePlatformKit(spec) {
     const deletedNow = await kv(env).get(deletedKey(acct.id)).catch(() => '1');
     if (deletedNow) return false;
     await kv(env).put(key, text, { metadata: meta });
+    // 记录签到期间最后成功写出的对象（供 failStreak 合并复用同一份内存快照）
+    const activeTracker = signinTrackers.get(acct.id);
+    if (activeTracker) activeTracker.last = acct;
     // 维护去重索引：令牌轮换不影响稳定 uid / sessionid；失败不影响账号本身
     if (indexOf) {
       try {
