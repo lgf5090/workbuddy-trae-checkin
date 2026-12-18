@@ -12912,6 +12912,7 @@ function statFailList(accs){
 
 const statHidden = {};   // platform key -> true 表示已在图表/占比/排行里隐藏
 let statMetric = 'points'; // 'points' | 'fail'：图表看积分还是看失败次数
+let lastStatsChartRows = null; // 最近一次渲染图表用的（已筛选）每日行，窗口 resize 时只重绘 SVG
 
 function toggleStatPlatform(key){
   statHidden[key] = !statHidden[key];
@@ -12957,6 +12958,8 @@ function bindStatsUI(){
 
 function renderStats(d){
   const box = $('#statBody');
+  const prevDetails = box.querySelector('details');
+  const detailsWasOpen = !!(prevDetails && prevDetails.open);
   state.data.stats = d;
   const s = d.summary || {};
   const ps = d.platforms || [];
@@ -13070,7 +13073,12 @@ function renderStats(d){
     + '<span class="meta">' + (fFail ? fFail + ' 次失败' : '无失败记录') + '</span></div>'
     + statFailList(filteredAccs) + '</div>';
 
+  lastStatsChartRows = filteredRows;
   box.innerHTML = html;
+  if(detailsWasOpen){
+    const nd = box.querySelector('details');
+    if(nd) nd.open = true;
+  }
   bindStatsUI();
 }
 
@@ -13697,12 +13705,18 @@ document.querySelectorAll('#statRange button').forEach(function(b){
   };
 });
 
-/* 窗口尺寸变化时重排统计图（窄屏/横屏切换） */
+/* 窗口尺寸变化时只重绘图表 SVG（窄屏/横屏切换），不整页重渲染，保留展开状态与焦点 */
 let _chartResize = null;
 window.addEventListener('resize', function(){
   clearTimeout(_chartResize);
   _chartResize = setTimeout(function(){
-    if(state.tab === 'stats' && state.data.stats) renderStats(state.data.stats);
+    if(state.tab !== 'stats' || !state.data.stats) return;
+    const wrap = document.querySelector('#statBody .chart-wrap');
+    if(wrap && lastStatsChartRows){
+      wrap.innerHTML = statChart(lastStatsChartRows, window.innerWidth < 700, statMetric);
+    } else {
+      renderStats(state.data.stats);
+    }
   }, 200);
 });
 
