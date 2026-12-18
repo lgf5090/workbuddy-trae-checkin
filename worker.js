@@ -12535,7 +12535,8 @@ function refreshAccountInfo(p, id){
   api(url)
     .then(function(d){
       const list = (state.data[p] && state.data[p].accounts) || [];
-      const a = list.find(function(x){ return x.id === id; }) || { id:id, label:'(未知)' };
+      const found = list.find(function(x){ return x.id === id; });
+      const a = found || { id:id, label:'(未知)' };
       const raw = d.raw && typeof d.raw === 'object' ? d.raw : {};
       const num = function(v){
         const n = Number(v);
@@ -12577,6 +12578,12 @@ function refreshAccountInfo(p, id){
       renderAccountInfoRows(p, merged, hasLive
         ? '已刷新 · ' + (d.fetchedAt || todayStr())
         : '已刷新 · 该平台未返回余额/签到字段');
+      // 同步回列表数据，保持弹窗「实时查询最新」与行内「查余额」行为一致
+      if(found && state.data[p]){
+        Object.assign(found, merged);
+        renderPlatform(p, state.data[p]);
+        renderStat();
+      }
     })
     .catch(function(e){ if (msg) msg.textContent = '查询失败：' + (e.message || e); });
 }
