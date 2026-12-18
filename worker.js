@@ -10851,7 +10851,7 @@ const PAGE_CSS = `
   .list tbody tr{transition:background .12s}
   .list tbody tr:hover{background:var(--muted)}
   .list tbody tr:last-child td{border-bottom:0}
-  .list td:first-child{font-weight:550}
+  .list td.labcell{font-weight:550}
   .list .sel{width:36px;padding-left:10px;padding-right:2px;text-align:center}
   .list .sel input{width:15px;height:15px;accent-color:var(--pri)}
   .list .lab-wrap{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%}
@@ -10971,6 +10971,8 @@ const PAGE_CSS = `
   .broken-box{max-height:none}
   .broken-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
   .sessions-list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+  .sessions-list .nv-row>span{flex:1;min-width:0;white-space:normal;word-break:break-all}
+  .sessions-list .nv-row>button{flex:0 0 auto}
   .sessions-list .nv-row{align-items:flex-start}
   .sessions-list small{display:block;margin-top:2px}
   .cur-tag{font-size:10.5px;padding:0 6px;border-radius:999px;background:var(--ok-bg);color:var(--ok);margin-left:4px}
@@ -11057,8 +11059,9 @@ const PAGE_CSS = `
     .list td{display:flex;align-items:center;justify-content:space-between;gap:14px;
              padding:5px 0;border:0;text-align:right}
     .list td::before{content:attr(data-label);flex:0 0 auto;text-align:left;font-size:11.5px;color:var(--dim)}
-    .list td:first-child{font-size:14px;padding:0 26px 9px 0;margin-bottom:5px;border-bottom:1px solid var(--line)}
-    .list td:first-child::before{display:none}
+    .list td.labcell{font-size:14px;padding:0 26px 9px 0;margin-bottom:5px;border-bottom:1px solid var(--line);
+                     justify-content:flex-start;gap:8px;text-align:left}
+    .list td.labcell::before{display:none}
     .list td.sel{position:absolute;top:10px;right:12px;padding:0;border:0}
     .list td.sel input{width:17px;height:17px}
     .list td.st{flex-wrap:wrap;justify-content:flex-end}
@@ -11262,6 +11265,23 @@ const PAGE_CSS = `
   .ctx-item.danger:hover{background:var(--bad-bg)}
   .ctx-sep{height:1px;margin:4px 8px;background:var(--line)}
   .ctx-label{padding:5px 10px 3px;font-size:11px;color:var(--dim);letter-spacing:.02em;pointer-events:none}
+
+  /* 触屏设备：放大点击区域并把输入字号提到 16px，避免 iOS Safari 聚焦时自动放大页面 */
+  @media (pointer:coarse){
+    input:not([type=checkbox]):not([type=radio]):not([type=file]),
+    select,textarea,
+    .list .lab-edit,
+    .header-search input{font-size:16px}
+    .list table button{min-height:44px;padding:0 12px}
+    .pager button,.list .pen,.broken-item button{min-width:44px;min-height:44px}
+    .ctx-item{height:44px}
+    .icon-btn{width:44px;height:44px}
+    .nv-x{width:40px;height:40px}
+    .sheet-item{height:46px}
+    .nav-item{height:44px}
+    .sort-sel{height:42px}
+    .sw::before{content:"";position:absolute;inset:-10px}
+  }
 `;
 
 const PAGE_JS = [

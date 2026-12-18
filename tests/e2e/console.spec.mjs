@@ -702,6 +702,16 @@ test('移动端 375px：表格不撑破视口，批量操作栏可滚动', async
   await page.locator('input[data-sel]').first().check();
   await expect(page.locator('#bulkBar-trae')).toBeVisible();
   await expect(page.locator('#bulkCnt-trae')).toContainText('已选 1');
+  // 移动端卡片标题样式落在备注单元格（而不是复选框列）
+  const labStyle = await page.evaluate(() => {
+    const td = globalThis.document.querySelector('#list-trae td.labcell');
+    const cs = globalThis.window.getComputedStyle(td);
+    const before = globalThis.window.getComputedStyle(td, '::before');
+    return { border: cs.borderBottomWidth, fontSize: cs.fontSize, beforeDisplay: before.display };
+  });
+  expect(labStyle.border).toBe('1px');
+  expect(labStyle.fontSize).toBe('14px');
+  expect(labStyle.beforeDisplay).toBe('none');
   expect(errors).toEqual([]);
 });
 
