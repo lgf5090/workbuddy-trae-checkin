@@ -616,6 +616,8 @@ test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) 
   await expect(page.locator('#panel-stats')).toBeVisible();
   await expect(page.locator('#statBody')).toContainText('区间合计');
   await expect(page.locator('#cntStats')).toHaveText('21/21');
+  // 今日 10 分：y 轴上限应为 15 而不是多加一档变成 20
+  await expect(page.locator('#statBody .chart-wrap svg')).toContainText('15');
   expect(errors).toEqual([]);
 });
 

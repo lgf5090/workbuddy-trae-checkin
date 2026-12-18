@@ -12774,10 +12774,20 @@ function statChart(rows, compact, metric){
   const totalOf = function(r){ return m === 'fail' ? (Number(r.failTotal) || 0) : (Number(r.total) || 0); };
   let max = 0;
   rows.forEach(function(r){ const t = totalOf(r); if(t > max) max = t; });
-  let top = max > 0 ? max : (m === 'fail' ? 4 : 100);
-  const step = m === 'fail' ? Math.max(1, Math.ceil(top / 3)) : Math.pow(10, Math.floor(Math.log10(top)));
-  top = m === 'fail' ? step * 3 : Math.ceil(top / step) * step;
-  if(m !== 'fail' && top < max * 1.15) top += step;
+  let top;
+  if(m === 'fail'){
+    const base = max > 0 ? max : 4;
+    const step = Math.max(1, Math.ceil(base / 3));
+    top = step * 3;
+  } else {
+    // 给柱顶留约 10% 余量后取「好看」的上限；不再在 max 恰为整刻度时直接多加一整档
+    const rawMax = max > 0 ? max * 1.1 : 100;
+    const exp = Math.pow(10, Math.floor(Math.log10(rawMax)));
+    const frac = rawMax / exp;
+    const nice = frac <= 1 ? 1 : frac <= 1.5 ? 1.5 : frac <= 2 ? 2 : frac <= 3 ? 3 : frac <= 5 ? 5 : frac <= 7.5 ? 7.5 : 10;
+    top = nice * exp;
+    if(top < 3) top = 3;
+  }
   if(top <= 0) top = m === 'fail' ? 3 : 100;
 
   const n = rows.length, bw = iw / n;
