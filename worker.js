@@ -14420,6 +14420,15 @@ function nvOpen(){
   $('#nvModal').hidden = false;
   $('#nvMsg').textContent = '加载配置…';
   nvReady = false;
+  // 每次打开都重置「显示密钥」状态，避免上一次的明文输入框状态残留
+  const showSecrets = $('#nvShowSecrets');
+  if(showSecrets){
+    showSecrets.checked = false;
+    ['tgToken','qqSecret','bkKey','emailApiToken'].forEach(function(id){
+      const el = $('#' + id);
+      if(el) el.type = 'password';
+    });
+  }
   nvSetBusy(true);
   api('/api/notify').then(function(c){
     const tg = c.telegram || {}, qq = c.qq || {}, bk = c.bark || {}, em = c.email || {};
@@ -14462,6 +14471,7 @@ function nvOpen(){
     nvReady = true;
     nvSetBusy(false);
   }).catch(function(e){
+    nvSetBusy(false);
     $('#nvMsg').textContent = '配置加载失败：' + String(e.message || e) + '（重新打开本窗口可重试）';
   });
 }
