@@ -3,8 +3,9 @@
  */
 import { UPSTREAM_VERSIONS } from '../config/upstream.js';
 import { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit } from '../core/platform-kit.js';
+import { isPublicHttpsUrl } from '../core/notify.js';
 import { hashHex } from '../lib/crypto.js';
-import { _dec, b64urlDecode, randomId } from '../lib/encoding.js';
+import { _dec, b64urlDecode, bjDay, randomHex, randomId } from '../lib/encoding.js';
 import { json, readBody } from '../lib/http.js';
 import { friendlyError, sanitizeInspect } from '../lib/log.js';
 import { jwtExp, withKvLock } from '../lib/runtime.js';
@@ -38,6 +39,34 @@ const numOrNull = (v) => {
   const n = Number(v);
   return v == null || !Number.isFinite(n) ? null : n;
 };
+
+/** 账号自定义域名（国际版参考脚本支持 uid&refreshToken&domain）：只接受公网 https 主机名 */
+function normalizeWbDomain(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  let u;
+  try {
+    u = new URL(/^https?:\/\//i.test(s) ? s : 'https://' + s);
+  } catch {
+    return '';
+  }
+  if (u.protocol !== 'https:' || u.username || u.password || u.port) return '';
+  if (u.pathname !== '/' || u.search || u.hash) return '';
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
+  if (!host || !/^[a-z0-9.-]+$/.test(host) || !host.includes('.')) return '';
+  if (!isPublicHttpsUrl('https://' + host)) return '';
+  return host;
+}
+
+/** 账号实际使用的域名：refresh 响应里的 domain 或导入时填的域名优先于地区默认值 */
+function regionForAccount(acct) {
+  const reg = regionOf(acct && acct.region);
+  const domain = normalizeWbDomain(acct && acct.domain);
+  if (domain && domain !== reg.domain) {
+    return { ...reg, domain, api: 'https://' + domain };
+  }
+  return reg;
+}
 
 /* ------------------------------------------------------------------ */
 /* 编码工具（复用共享）                                                  */
@@ -78,44 +107,48 @@ const kit = makePlatformKit({
       streak: a.streak ?? null,
       total: a.total ?? null,
       lastCredit: a.lastCredit ?? null,
-      // total 是累计，credits 只在活动接口真带余额字段时才有值
+      // total 是累计；credits 来自活动接口或国际版积分包汇总
       credits: typeof a.credits === 'number' ? Math.round(a.credits * 100) / 100 : null,
+      creditsExpiring: typeof a.creditsExpiring === 'number' ? Math.round(a.creditsExpiring * 100) / 100 : null,
+      creditsExpireDate: a.creditsExpireDate || null,
     };
   },
 });
 
-const listAccounts = kit.listAccounts;
-const getAccount = kit.getAccount;
-const putAccount = kit.putAccount;
-const findByIndex = kit.findByIndex;
-const handleList = kit.handleList;
-const handleRemove = kit.handleRemove;
-const handleBulkRemove = kit.handleBulkRemove;
-const handleRename = kit.handleRename;
-const handleEnable = kit.handleEnable;
-const handleRun = kit.handleRun;
-const handleRunOne = kit.handleRunOne;
-const handleRunBatch = kit.handleRunBatch;
+const {
+  listAccounts, getAccount, putAccount, findByIndex,
+  handleList, handleRemove, handleBulkRemove, handleRename, handleEnable, handleRun, handleRunOne, handleRunBatch,
+} = kit;
 
 /* ------------------------------------------------------------------ */
 /* 与 WorkBuddy 服务端交互                                              */
 /* ------------------------------------------------------------------ */
 
-async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000, retries = 1 } = {}) {
+async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000, retries = 1, uid = '' } = {}) {
   let lastErr = null;
   // 网络抖动/对端 5xx 多是临时性的，重试一次再判定失败，减少「偶发一次就被记成签到失败」
   for (let attempt = 0; attempt <= retries; attempt++) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeout);
     try {
+      const baseHeaders = {
+        'Accept': 'application/json, text/plain, */*',
+        'Content-Type': 'application/json',
+        'User-Agent': UPSTREAM_VERSIONS.wb.ua,
+        'X-Domain': region.domain,
+      };
+      // 国际版 v5.12.5 客户端请求头：没有 X-User-Id / 客户端版本号会被服务端拒绝
+      if (uid) baseHeaders['X-User-Id'] = uid;
+      if (region.key === 'intl') {
+        baseHeaders['X-Request-ID'] = randomHex(16);
+        baseHeaders['X-Client-Version'] = UPSTREAM_VERSIONS.wb.client;
+        baseHeaders['X-Client-Platform'] = 'windows';
+        baseHeaders['X-Client-Product'] = 'workbuddy-ai';
+        baseHeaders['X-Product'] = 'SaaS';
+      }
       const res = await fetch(region.api + path, {
         method,
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': UPSTREAM_VERSIONS.wb.ua,
-          'X-Domain': region.domain,
-          ...headers,
-        },
+        headers: { ...baseHeaders, ...headers },
         body: method === 'GET' ? undefined : body,
         signal: ctrl.signal,
       });
@@ -146,8 +179,9 @@ async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}
  * 用 refresh_token 换新的双令牌。
  * 注意：refreshToken 会轮换，先前签发的随即失效，调用方必须立刻保存新的。
  */
-async function refreshTokens(refreshToken, region = REGIONS.cn) {
+async function refreshTokens(refreshToken, region = REGIONS.cn, uid = '') {
   const { status, json } = await wbFetch(region, '/v2/plugin/auth/token/refresh', {
+    uid,
     headers: {
       'X-Refresh-Token': refreshToken,
       'X-Auth-Refresh-Source': 'plugin',
@@ -171,6 +205,8 @@ async function refreshTokens(refreshToken, region = REGIONS.cn) {
     refreshToken: d.refreshToken || refreshToken,
     expiresIn: Number(d.expiresIn) || 0,
     refreshExpiresIn: Number(d.refreshExpiresIn) || 0,
+    // 国际版刷新响应会返回真实服务域名，后续请求应切换到该域名
+    domain: normalizeWbDomain(d.domain),
   };
 }
 
@@ -218,10 +254,11 @@ async function pollLoginToken(state, region = REGIONS.cn) {
 }
 
 /** 尽量取一个昵称当备注名，取不到就算了，不影响登录 */
-async function fetchNickname(at, region = REGIONS.cn) {
+async function fetchNickname(at, region = REGIONS.cn, uid = '') {
   try {
     const { json } = await wbFetch(region, '/v2/accounts', {
       method: 'GET',
+      uid,
       headers: authHeader(at),
     });
     const list = json?.data?.accounts ?? json?.data;
@@ -253,22 +290,26 @@ function accountUid(acct) {
 /** 把一条令牌落成账号记录（加密存 KV） */
 /** 「查重 + 写入」放在同一把锁里，避免并发提交同一个账号产生两条记录 */
 async function persistAccount(env, args) {
-  const identity = accountUid({ accessToken: args.accessToken }) || String(args.refreshToken || '');
+  const identity = String(args.uid || '').trim() || accountUid({ accessToken: args.accessToken }) || String(args.refreshToken || '');
   const locked = await withKvLock(env.WB_KV, 'add:' + hashHex(identity), () => persistAccountInner(env, args), 60000);
   if (locked.busy) throw new Error('正在添加同一个账号，请稍后重试');
   return locked.value;
 }
 
-async function persistAccountInner(env, { refreshToken, label, accessToken, region = 'cn' }) {
+async function persistAccountInner(env, { refreshToken, label, accessToken, region = 'cn', uid: inputUid = '', domain = '' }) {
   const reg = regionOf(region);
   const id = randomId(9);
+  const cleanDomain = normalizeWbDomain(domain);
+  const uid = String(inputUid || '').trim() || accountUid({ accessToken });
   let name = String(label ?? '').trim().slice(0, 40);
-  if (!name && accessToken) name = await fetchNickname(accessToken, reg);
+  if (!name && accessToken) {
+    const fetchReg = cleanDomain ? { ...reg, domain: cleanDomain, api: 'https://' + cleanDomain } : reg;
+    name = await fetchNickname(accessToken, fetchReg, uid);
+  }
   if (!name) name = `${reg.key === 'intl' ? 'WB Intl' : '账号'}-${id.slice(0, 4)}`;
 
   // 同一个人重复扫码不该变成两条记录：accessToken 里的用户标识相同、或 refreshToken 一模一样，
   // 就认定是老账号，只把令牌换新。先查索引（O(1)），未命中再回退全表（老记录）。
-  const uid = accountUid({ accessToken });
   let target = null;
   if (uid) {
     const hit = await findByIndex(env, 'uid:' + reg.key, uid);
@@ -296,6 +337,7 @@ async function persistAccountInner(env, { refreshToken, label, accessToken, regi
       old.refreshToken = refreshToken;
       if (accessToken) old.accessToken = accessToken;
       if (uid) old.uid = uid;
+      if (cleanDomain) old.domain = cleanDomain;
       old.region = reg.key;
       old.tokenRefreshedAt = Date.now();
       old.lastState = 'new';
@@ -318,6 +360,7 @@ async function persistAccountInner(env, { refreshToken, label, accessToken, regi
     refreshToken,
     accessToken: accessToken || '',
     uid,
+    ...(cleanDomain ? { domain: cleanDomain } : {}),
     createdAt: Date.now(),
     lastState: 'new',
     lastMsg: '尚未运行',
@@ -328,10 +371,30 @@ async function persistAccountInner(env, { refreshToken, label, accessToken, regi
 }
 
 const authHeader = (at) => ({ Authorization: `Bearer ${at}` });
+/** 签到/状态/余额接口共同使用的一组鉴权头（国际版会由 wbFetch 自动补 X-User-Id 与客户端头） */
+const wbCheckinHeaders = (at) => ({
+  Accept: 'application/json',
+  Authorization: `Bearer ${at}`,
+  'Accept-Language': 'zh',
+});
 
-async function checkinStatus(at, region = REGIONS.cn) {
+/** 国际版状态字段 today_checked_in / cumulative_days；国内版仍用 checked_in_today / streak_days */
+function wbCheckedToday(data) {
+  return !!data && (data.today_checked_in === true || data.checked_in_today === true);
+}
+function wbStreakDays(data) {
+  if (!data) return null;
+  return numOrNull(data.cumulative_days) ?? numOrNull(data.streak_days) ?? numOrNull(data.streakDays);
+}
+function wbTotalCredits(data) {
+  if (!data) return null;
+  return numOrNull(data.total_credits);
+}
+
+async function checkinStatus(at, region = REGIONS.cn, uid = '') {
   const { status, json } = await wbFetch(region, '/v2/billing/meter/checkin-activity-status', {
-    headers: authHeader(at),
+    uid,
+    headers: wbCheckinHeaders(at),
   });
   if (json?.code !== 0 || !json?.data) {
     return { ok: false, status, code: json?.code, msg: json?.msg };
@@ -353,9 +416,10 @@ function liveBalance(data) {
   return null;
 }
 
-async function doCheckin(at, region = REGIONS.cn) {
+async function doCheckin(at, region = REGIONS.cn, uid = '') {
   const { status, json } = await wbFetch(region, '/v2/billing/meter/daily-checkin', {
-    headers: authHeader(at),
+    uid,
+    headers: wbCheckinHeaders(at),
   });
   if (status === 429) {
     return { state: 'rate', code: json?.code, msg: json?.msg || '请求过于频繁' };
@@ -365,12 +429,170 @@ async function doCheckin(at, region = REGIONS.cn) {
     const raw = json.data?.credit;
     const n = Number(raw);
     const credit = raw == null || raw === '' || !Number.isFinite(n) ? null : n;
-    return { state: 'checked', credit, raw: json.data };
+    return {
+      state: 'checked',
+      credit,
+      bonus: numOrNull(json.data?.bonus_credit),
+      days: wbStreakDays(json.data),
+      tomorrow: numOrNull(json.data?.tomorrow_credit),
+      raw: json.data,
+    };
   }
   if (json?.code === 10001) {
     return { state: 'already', credit: null };
   }
   return { state: 'error', status, code: json?.code, msg: json?.msg };
+}
+
+/* ---- 国际版积分余额与最早过期时间（参考脚本同源接口） ---- */
+
+const wbLeft = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+const wbRound2 = (n) => Math.round(n * 100) / 100;
+
+function wbResolveResourceLeft(item) {
+  if (!item || typeof item !== 'object') return 0;
+  if (Number(wbLeft(item.CapacityType)) === 4) {
+    const details = item.SlicePeriodUsageDetails;
+    if (Array.isArray(details) && details.length) {
+      return wbLeft(details[0] && details[0].SlicePeriodCapacityRemainPrecise);
+    }
+  }
+  return wbLeft(item.CycleCapacityRemainPrecise);
+}
+
+/** 把秒/毫秒时间戳或 ISO/日期字符串统一成毫秒 */
+function wbTimestampMs(v) {
+  if (v == null || v === '') return 0;
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    const n = Math.trunc(v);
+    if (n <= 0) return 0;
+    return n < 1e10 ? n * 1000 : n;
+  }
+  const s = String(v).trim();
+  if (!s) return 0;
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return n < 1e10 ? n * 1000 : n;
+  }
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t : 0;
+}
+
+/**
+ * 查询国际版真实可用积分总余额与最近一次过期时间：
+ *   get-user-resource-summary            汇总各积分包剩余额度
+ *   get-user-resource-free/paid-packages 逐包计算最近到期日
+ * 全部失败时返回 null 字段，不把累计当余额。
+ */
+async function fetchWbCreditBalance(accessToken, region, uid = '') {
+  let totalLeft = null;
+  let packageCodes = [];
+  const packages = [];
+
+  try {
+    const r = await wbFetch(region, '/billing/meter/get-user-resource-summary', {
+      uid,
+      headers: wbCheckinHeaders(accessToken),
+      body: '{}',
+    });
+    if (r.status === 200 && r.json && r.json.data && typeof r.json.data === 'object') {
+      const pkgs = Array.isArray(r.json.data.Packages) ? r.json.data.Packages : [];
+      if (pkgs.length) {
+        totalLeft = pkgs.reduce((sum, p) => sum + wbLeft(p && p.CycleRemainCapacity), 0);
+        packageCodes = pkgs.map((p) => p && p.PackageCode).filter(Boolean).map(String);
+      }
+    }
+  } catch {
+    /* 汇总失败时用逐包结果兜底 */
+  }
+
+  const basePayload = {
+    PageNumber: 1,
+    PageSize: 100,
+    Status: [0, 3],
+    IsDisplayTotalInfo: true,
+    ...(packageCodes.length ? { PackageCodes: packageCodes } : {}),
+  };
+  const endpoints = [
+    ['/billing/meter/get-user-resource-free-packages', basePayload],
+    ['/billing/meter/get-user-resource-paid-packages', { ...basePayload, NeedRenewInfo: true }],
+  ];
+  const seen = new Set();
+  for (const [path, payload] of endpoints) {
+    try {
+      const r = await wbFetch(region, path, {
+        uid,
+        headers: wbCheckinHeaders(accessToken),
+        body: JSON.stringify(payload),
+      });
+      if (r.status !== 200 || !r.json || !r.json.data) continue;
+      const accounts = Array.isArray(r.json.data.Accounts) ? r.json.data.Accounts : [];
+      for (const acc of accounts) {
+        if (!acc || typeof acc !== 'object') continue;
+        const rid = String(acc.ResourceId || '');
+        if (rid && seen.has(rid)) continue;
+        if (rid) seen.add(rid);
+        packages.push(acc);
+      }
+    } catch {
+      /* 单个包接口失败不影响其它包 */
+    }
+  }
+
+  if (totalLeft == null && packages.length) {
+    totalLeft = packages.reduce((sum, p) => sum + wbResolveResourceLeft(p), 0);
+  }
+
+  const now = Date.now();
+  const byDate = {};
+  for (const p of packages) {
+    const left = wbResolveResourceLeft(p);
+    if (left <= 0) continue;
+    const expMs = wbTimestampMs(p.DeductionEndTime)
+      || wbTimestampMs(p.ExpiredTime)
+      || wbTimestampMs(p.CycleEndTime);
+    if (!expMs || expMs <= now) continue;
+    // 与国内版一致，到期日按北京时间显示
+    const dateStr = new Date(expMs + 8 * 3600e3).toISOString().slice(0, 10);
+    byDate[dateStr] = (byDate[dateStr] || 0) + left;
+  }
+  let nearestExpire = null;
+  const dates = Object.keys(byDate).sort();
+  if (dates.length) {
+    nearestExpire = { amount: wbRound2(byDate[dates[0]]), date: dates[0] };
+  }
+  return {
+    totalLeft: totalLeft == null ? null : wbRound2(totalLeft),
+    nearestExpire,
+  };
+}
+
+/** 把余额查询结果写回账号记录；只更新成功拿到的字段 */
+async function applyWbBalance(acct, accessToken, region, uid = '') {
+  if (region.key !== 'intl') return null;
+  let bal = null;
+  try {
+    bal = await fetchWbCreditBalance(accessToken, region, uid);
+  } catch {
+    return null;
+  }
+  if (!bal) return null;
+  if (bal.totalLeft != null) {
+    acct.credits = bal.totalLeft;
+    acct.balanceAt = Date.now();
+  }
+  if (bal.nearestExpire) {
+    acct.creditsExpiring = bal.nearestExpire.amount;
+    acct.creditsExpireDate = bal.nearestExpire.date;
+  } else if (bal.totalLeft != null) {
+    acct.creditsExpiring = null;
+    acct.creditsExpireDate = null;
+  }
+  return bal;
 }
 
 /* ------------------------------------------------------------------ */
@@ -380,7 +602,8 @@ async function doCheckin(at, region = REGIONS.cn) {
 async function signinOne(env, acct, { force = false, retried = false } = {}) {
   const now = Date.now();
   const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10); // 按北京时间算日期
-  const region = regionOf(acct.region);
+  let region = regionForAccount(acct);
+  const uid = accountUid(acct);
 
   // 今天已成功过、且没要求强制，直接跳过（省一次请求，也避免无谓刷新）
   if (!force && acct.lastOkDate === today && acct.lastState !== 'error') {
@@ -407,11 +630,15 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 
   if (!usable) {
     try {
-      const tokens = await refreshTokens(usedRt, region);
+      const tokens = await refreshTokens(usedRt, region, uid);
       accessToken = tokens.accessToken;
       acct.refreshToken = tokens.refreshToken;
       acct.accessToken = accessToken;
       acct.tokenRefreshedAt = now;
+      if (tokens.domain) {
+        acct.domain = tokens.domain;
+        region = regionForAccount(acct);
+      }
       // 先落盘新令牌。哪怕后面签到失败，令牌链也不能断。
       await putAccount(env, acct);
     } catch (e) {
@@ -432,17 +659,25 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   }
 
   // 只读查一次今日状态：服务端说已签就直接收工，不再提交签到请求。
-  // 国际版的活动状态也走同一个接口，返回结构一致。
+  // 国际版 v5.12.5 返回 today_checked_in / cumulative_days，国内版返回 checked_in_today / streak_days。
   if (!force) {
     try {
-      const st0 = await checkinStatus(accessToken, region);
-      if (st0.ok && st0.data.checked_in_today === true) {
+      const st0 = await checkinStatus(accessToken, region, uid);
+      if (st0.ok && st0.data.active === false) {
+        acct.lastState = 'inactive';
+        acct.lastMsg = '当前账号签到活动未开启';
+        acct.lastRun = now;
+        await putAccount(env, acct);
+        return { id: acct.id, label: acct.label, state: 'inactive', msg: acct.lastMsg };
+      }
+      if (st0.ok && wbCheckedToday(st0.data)) {
         acct.lastState = 'already';
         acct.lastMsg = '今日已签（状态查询确认）';
         acct.lastOkDate = today;
         acct.lastRun = now;
-        acct.streak = numOrNull(st0.data.streak_days) ?? numOrNull(acct.streak);
-        acct.total = numOrNull(st0.data.total_credits) ?? numOrNull(acct.total);
+        acct.streak = wbStreakDays(st0.data) ?? numOrNull(acct.streak);
+        acct.total = wbTotalCredits(st0.data) ?? numOrNull(acct.total);
+        await applyWbBalance(acct, accessToken, region, uid);
         await putAccount(env, acct);
         return {
           id: acct.id,
@@ -461,7 +696,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 
   let result;
   try {
-    result = await doCheckin(accessToken, region);
+    result = await doCheckin(accessToken, region, uid);
   } catch (e) {
     acct.lastState = 'error';
     acct.lastMsg = `签到请求异常: ${e.message}`;
@@ -474,10 +709,11 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   // 否则账号会每天重复失败，永远无法自愈。refreshToken 一次性，必须先落盘再用。
   if (result.state === 'error' && (result.status === 401 || result.status === 403) && !retried) {
     try {
-      const tokens = await refreshTokens(acct.refreshToken, region);
+      const tokens = await refreshTokens(acct.refreshToken, region, uid);
       acct.accessToken = tokens.accessToken;
       acct.refreshToken = tokens.refreshToken;
       acct.tokenRefreshedAt = Date.now();
+      if (tokens.domain) acct.domain = tokens.domain;
       await putAccount(env, acct);
       return signinOne(env, acct, { force, retried: true });
     } catch (e) {
@@ -492,12 +728,14 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   let streak = null;
   let total = null;
   try {
-    const st = await checkinStatus(accessToken, region);
+    const st = await checkinStatus(accessToken, region, uid);
     if (st.ok) {
-      streak = numOrNull(st.data.streak_days);
-      total = numOrNull(st.data.total_credits);
+      streak = wbStreakDays(st.data);
+      total = wbTotalCredits(st.data);
       // 顺手把最新 accessToken 的服务端视图对上，用于判断是否真的已签
-      if (st.data.checked_in_today === true && result.state === 'error') {
+      if (st.data.active === false && result.state === 'error') {
+        result = { state: 'inactive', credit: null };
+      } else if (wbCheckedToday(st.data) && result.state === 'error') {
         result = { state: 'already', credit: 0 };
       }
     }
@@ -507,9 +745,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 
   acct.lastRun = now;
   // 状态回查失败（例如子请求超限）时保留上一次的连签/本期值，别把列表刷成 “-”
-  acct.streak = streak ?? numOrNull(acct.streak);
+  acct.streak = streak ?? numOrNull(result.days) ?? numOrNull(acct.streak);
   acct.total = total ?? numOrNull(acct.total);
 
+  let points = 0;
   if (result.state === 'error') {
     acct.lastState = 'error';
     acct.lastMsg = `签到失败 code=${result.code} ${result.msg ?? ''}`;
@@ -517,16 +756,40 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     acct.lastState = 'rate';
     acct.cooldownUntil = now + 30 * 60000;
     acct.lastMsg = '签到被限流（HTTP 429），30 分钟后重试';
-  } else {
-    acct.lastState = result.state; // 'checked' | 'already'
-    acct.lastMsg = result.state === 'checked'
-      ? (result.credit != null ? `+${result.credit} 积分` : '签到成功（上游未返回到账金额）')
-      : '今日已签';
-    acct.lastOkDate = today;
-    if (result.state === 'checked') {
-      if (result.credit != null) acct.lastCredit = result.credit;
-      acct.totalSigned = (acct.totalSigned ?? 0) + 1;
+  } else if (result.state === 'inactive') {
+    acct.lastState = 'inactive';
+    acct.lastMsg = '当前账号签到活动未开启';
+  } else if (result.state === 'checked') {
+    const credit = numOrNull(result.credit);
+    const bonus = numOrNull(result.bonus);
+    const totalCredit = credit != null || bonus != null ? wbRound2((credit ?? 0) + (bonus ?? 0)) : null;
+    let msg;
+    if (totalCredit != null) {
+      msg = `+${totalCredit} 积分`;
+      const extras = [];
+      if (bonus) extras.push(`含加赠 ${bonus}`);
+      const days = result.days ?? acct.streak;
+      if (days != null) extras.push(`本月累计 ${days} 天`);
+      if (result.tomorrow != null) extras.push(`明日可领 ${result.tomorrow}`);
+      if (extras.length) msg += `（${extras.join('，')}）`;
+    } else {
+      msg = '签到成功（上游未返回到账金额）';
     }
+    acct.lastState = 'checked';
+    acct.lastMsg = msg;
+    acct.lastOkDate = today;
+    if (totalCredit != null) acct.lastCredit = totalCredit;
+    acct.totalSigned = (acct.totalSigned ?? 0) + 1;
+    points = totalCredit;
+  } else {
+    acct.lastState = 'already';
+    acct.lastMsg = '今日已签';
+    acct.lastOkDate = today;
+  }
+
+  // 国际版签到后顺手查询总余额与最早过期日，页面「余额」列直接可见
+  if (region.key === 'intl' && result.state !== 'error' && result.state !== 'rate') {
+    await applyWbBalance(acct, accessToken, region, uid);
   }
 
   await putAccount(env, acct);
@@ -537,7 +800,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     msg: acct.lastMsg,
     streak: acct.streak,
     total: acct.total,
-    points: result.state === 'checked' ? (result.credit ?? null) : 0,
+    points,
   };
 }
 
@@ -580,7 +843,13 @@ async function handleLoginPoll(request, env) {
     if (done) {
       try {
         const d = JSON.parse(done);
-        return json({ status: 'ok', id: d.id, label: d.label, region: d.region });
+        return json({
+          status: 'ok',
+          id: d.id,
+          label: d.label,
+          region: d.region,
+          ...(d.account ? { account: d.account } : {}),
+        });
       } catch {
         /* 快照损坏就按过期处理 */
       }
@@ -608,13 +877,76 @@ async function handleLoginPoll(request, env) {
     accessToken: r.tokens.accessToken,
     region: region.key,
   });
+  const snapshot = kit.publicAccount(acct, Date.now(), bjDay());
   await env.WB_KV.put(
     `login:done:${state}`,
-    JSON.stringify({ id: acct.id, label: acct.label, region: region.key }),
+    JSON.stringify({ id: acct.id, label: acct.label, region: region.key, account: snapshot }),
     { expirationTtl: 300 },
   ).catch(() => null);
   await env.WB_KV.delete(`login:${state}`);
-  return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key });
+  return json({
+    status: 'ok',
+    id: acct.id,
+    label: acct.label,
+    region: region.key,
+    account: snapshot,
+  });
+}
+
+
+/**
+ * 国际版令牌导入：粘贴抓包得到的 X-User-Id + X-Refresh-Token 直接添加账号，
+ * 不依赖扫码登录。导入前先用刷新接口验证令牌并拿到最新 accessToken / 轮换后的 refreshToken。
+ */
+async function handleImport(request, env) {
+  const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+  const uid = String(body.uid ?? '').trim();
+  const refreshToken = String(body.refreshToken ?? '').trim();
+  const label = String(body.label ?? '').trim().slice(0, 40);
+  if (!uid) return json({ error: '缺少 X-User-Id（uid）' }, 400);
+  if (!refreshToken) return json({ error: '缺少 X-Refresh-Token（refreshToken）' }, 400);
+  if (uid.length > 200 || refreshToken.length > 8192) return json({ error: '凭证长度超出限制' }, 400);
+
+  const regionKey = body.region == null || body.region === '' ? 'intl' : String(body.region);
+  if (!Object.hasOwn(REGIONS, regionKey)) return json({ error: '不支持的地区' }, 400);
+  const region = REGIONS[regionKey];
+
+  let domain = '';
+  if (body.domain != null && String(body.domain).trim() !== '') {
+    domain = normalizeWbDomain(body.domain);
+    if (!domain) return json({ error: '域名格式不正确（只填主机名，如 www.workbuddy.ai）' }, 400);
+  }
+  const targetRegion = domain ? { ...region, domain, api: 'https://' + domain } : region;
+
+  let tokens;
+  try {
+    tokens = await refreshTokens(refreshToken, targetRegion, uid);
+  } catch (e) {
+    return json({ error: '刷新令牌失败：' + (e.message || String(e)) }, 502);
+  }
+
+  try {
+    const acct = await persistAccount(env, {
+      refreshToken: tokens.refreshToken,
+      label,
+      accessToken: tokens.accessToken,
+      region: region.key,
+      uid,
+      domain: tokens.domain || domain,
+    });
+    return json({
+      ok: true,
+      id: acct.id,
+      label: acct.label,
+      region: region.key,
+      regionName: region.name,
+      domain: regionForAccount(acct).domain,
+      account: kit.publicAccount(acct, Date.now(), bjDay()),
+    });
+  } catch (e) {
+    return json({ error: e.message || String(e) }, 409);
+  }
 }
 
 
@@ -636,16 +968,20 @@ async function handleInfo(request, env) {
     locked = await kit.withAccountLock(env, id, async (fresh) => {
       if (!fresh) return null;
       const now = Date.now();
-      const region = regionOf(fresh.region);
+      let region = regionForAccount(fresh);
       let accessToken = String(fresh.accessToken || '');
       const exp = jwtExp(accessToken);
       if (!(accessToken && (!exp || exp * 1000 - now > 120000))) {
         try {
-          const tokens = await refreshTokens(fresh.refreshToken, region);
+          const tokens = await refreshTokens(fresh.refreshToken, region, accountUid(fresh));
           accessToken = tokens.accessToken;
           fresh.refreshToken = tokens.refreshToken;
           fresh.accessToken = accessToken;
           fresh.tokenRefreshedAt = now;
+          if (tokens.domain) {
+            fresh.domain = tokens.domain;
+            region = regionForAccount(fresh);
+          }
           await putAccount(env, fresh);
         } catch (e) {
           const newer = await kit.reloadIfRotated(env, fresh, { accessToken, refreshToken: fresh.refreshToken });
@@ -661,21 +997,41 @@ async function handleInfo(request, env) {
   if (locked.busy) return json({ ok: false, error: '账号正在处理，请稍后重试' }, 409);
   if (!locked.value) return json({ error: '账号不存在' }, 404);
   acct = locked.value;
-  const region = regionOf(acct.region);
+  const region = regionForAccount(acct);
+  const uid = accountUid(acct);
 
   try {
-    const st = await checkinStatus(acct.accessToken, region);
-    const streak = st.ok ? numOrNull(st.data.streak_days) : null;
-    const total = st.ok ? numOrNull(st.data.total_credits) : null;
+    const st = await checkinStatus(acct.accessToken, region, uid);
+    const streak = st.ok ? wbStreakDays(st.data) : null;
+    const total = st.ok ? wbTotalCredits(st.data) : null;
     // 活动状态如果带了余额字段就一并写回；没有就返回 null，前端继续保持「—」
-    const bal = st.ok ? liveBalance(st.data) : null;
+    let bal = st.ok ? liveBalance(st.data) : null;
+    let expiring = null;
+    let expireDate = null;
+    if (region.key === 'intl') {
+      const b = await fetchWbCreditBalance(acct.accessToken, region, uid).catch(() => null);
+      if (b) {
+        if (b.totalLeft != null) bal = b.totalLeft;
+        if (b.nearestExpire) {
+          expiring = b.nearestExpire.amount;
+          expireDate = b.nearestExpire.date;
+        }
+      }
+    }
     // 实时查询得到的连签/累计（以及可能存在的余额）写回记录，列表刷新后仍是最新值
-    if (streak != null || total != null || bal != null) {
+    if (streak != null || total != null || bal != null || expiring != null) {
       await kit.withAccountLock(env, id, async (fresh) => {
         if (!fresh) return null;
         if (streak != null) fresh.streak = streak;
         if (total != null) fresh.total = total;
-        if (bal != null) { fresh.credits = bal; fresh.balanceAt = Date.now(); }
+        if (bal != null) {
+          fresh.credits = bal;
+          fresh.balanceAt = Date.now();
+          if (region.key === 'intl') {
+            fresh.creditsExpiring = expiring;
+            fresh.creditsExpireDate = expireDate;
+          }
+        }
         await putAccount(env, fresh);
         return fresh;
       }).catch(() => null);
@@ -685,12 +1041,16 @@ async function handleInfo(request, env) {
       id,
       label: acct.label,
       // 状态查询失败时给 null（未知），别把失败当成「今日未签」
-      checkedToday: st.ok ? st.data.checked_in_today === true : null,
-      // 活动状态接口里的 total_credits 是「累计获得」，streak_days 是连签天数；
-      // 余额只有在活动数据真带 credits/balance 一类字段时才有。
+      checkedToday: st.ok ? wbCheckedToday(st.data) : null,
+      active: st.ok ? st.data.active !== false : null,
+      // 活动状态接口里的 total_credits 是「累计获得」，cumulative_days/streak_days 是累计/连签天数；
+      // 国际版余额来自积分包汇总接口，并附带最近过期时间。
       streak,
       total,
       credits: bal,
+      expiring,
+      expireDate,
+      todayCredit: st.ok ? numOrNull(st.data.today_credit) : null,
       raw: st.ok ? sanitizeInspect(st.data) : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     });
@@ -710,6 +1070,7 @@ const __mod = {
       'GET /api/list': handleList,
       'POST /api/login/start': handleLoginStart,
       'GET /api/login/poll': handleLoginPoll,
+      'POST /api/import': handleImport,
       'POST /api/remove': handleRemove,
       'POST /api/bulk-remove': handleBulkRemove,
       'POST /api/rename': handleRename,

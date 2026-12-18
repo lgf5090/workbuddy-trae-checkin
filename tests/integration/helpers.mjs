@@ -15,8 +15,9 @@ export const INFO = {
   wb: 'wb-signin/v1/account',
   qoder: 'qoder-signin/v1/account',
   doubao: 'doubao-signin/v1/account',
+  mm: 'minimax-signin/v1/account',
 };
-const PREFIX = { trae: 'trae:', wb: 'wb:', qoder: 'qoder:', doubao: 'doubao:' };
+const PREFIX = { trae: 'trae:', wb: 'wb:', qoder: 'qoder:', doubao: 'doubao:', mm: 'mm:' };
 
 const DEFAULT_BINDINGS = {
   ADMIN_TOKEN,
@@ -45,7 +46,6 @@ function defaultOutbound(request) {
 }
 
 export async function createHarness({ bindings = {}, outbound = defaultOutbound, origin = 'https://worker.test', ratelimits } = {}) {
-  let mf;
   const selfHost = new URL(origin).hostname;
   const outboundService = async (request) => {
     const url = new URL(request.url);
@@ -57,7 +57,7 @@ export async function createHarness({ bindings = {}, outbound = defaultOutbound,
     return outbound(request);
   };
 
-  mf = new Miniflare(convertV4MiniflareOptions({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     // 源码按目录拆分后，Miniflare 不会自动跟随 import：显式登记全部模块，
     // 数组第一项为入口模块（src/index.js）。
     modulesRoot: ROOT,

@@ -30,6 +30,27 @@ test('withKvLock 同一 key 并发时第二个返回 busy', async () => {
   assert.equal(done.value, 'first');
 });
 
+test('withKvLock 写入后 KV 回读仍为 null（最终一致延迟）不误判 busy，且释放能删锁', async () => {
+  const store = new Map();
+  let puts = 0;
+  let staleAfterPut = 3;
+  const kv = {
+    async get(k) {
+      if (puts > 0 && staleAfterPut > 0) {
+        staleAfterPut--;
+        return null; // 模拟 Cloudflare KV put 后缓存尚未刷新
+      }
+      return store.has(k) ? store.get(k) : null;
+    },
+    async put(k, v) { puts++; store.set(k, String(v)); },
+    async delete(k) { store.delete(k); },
+  };
+  const r = await __test.withKvLock(kv, 'acct:a2', async () => 'ok', 10000);
+  assert.equal(r.busy, undefined, '回读 null 是缓存延迟，不应判成 busy');
+  assert.equal(r.value, 'ok');
+  assert.equal(store.size, 0, '回读为 null 时也要释放锁，避免残留 5 分钟');
+});
+
 test('runBudgetMs 读取环境变量并限制在安全区间', () => {
   assert.equal(__test.runBudgetMs({}), 240000);
   assert.equal(__test.runBudgetMs({ RUN_BUDGET_MS: '9000' }), 9000);

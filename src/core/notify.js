@@ -2,6 +2,7 @@
  * 签到结果通知：Telegram / QQ / Bark / Cloudflare Email
  */
 import { LOGIN_GLOBAL_MAX, rateLimitIp } from './auth.js';
+import { PLATFORM_KEYS, PLATFORM_LABEL } from '../config/platforms.js';
 import { STATE_DONE, STATE_FAIL, STATE_SUCCESS } from './state.js';
 import { masterKeyCandidates } from '../lib/crypto.js';
 import { _enc, bjDay } from '../lib/encoding.js';
@@ -569,7 +570,7 @@ function isPublicHttpsUrl(raw) {
   let u;
   try { u = new URL(String(raw || '').trim()); } catch { return false; }
   if (u.protocol !== 'https:') return false;
-  let host = u.hostname.toLowerCase().replace(/\.$/, '');
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
   if (!host) return false;
 
   // IPv6 的 URL.hostname 带方括号，先剥掉再判断
@@ -670,7 +671,6 @@ async function sendCloudflareEmail(cfg, subject, text) {
 }
 
 /* ---- 汇总文本 ---- */
-const PLATFORM_LABEL = { trae: 'Trae', wb: 'WorkBuddy', qoder: 'Qoder', doubao: '豆包' };
 const EMAIL_RE = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
 const isEmailAddress = (v) => EMAIL_RE.test(String(v || '').trim());
 const clipNotifyText = (text, max) => {
@@ -713,7 +713,7 @@ function summarizeResult(result) {
   const overallLineIndex = lines.length;
   lines.push(''); // 占位，最后回填总体成功率/失败率
 
-  for (const key of ['trae', 'wb', 'qoder', 'doubao']) {
+  for (const key of PLATFORM_KEYS) {
     const d = result[key];
     const name = PLATFORM_LABEL[key];
     if (!d) continue;
@@ -969,4 +969,4 @@ async function sendLoginAlertThrottled(env, ctx, ip, rec) {
   ctx.waitUntil(sendAdminAlert(env, '⚠️ 控制台登录异常', lines.join('\n')).catch(() => {}));
 }
 
-export { EMAIL_RE, NOTIFY_KEY, NOTIFY_TIMEOUT, PLATFORM_LABEL, QQ_OPENID_HELPER, _openidHelperSha, clipNotifyText, collectFreshFailures, commitFailureMarks, envNotifyDefaults, isEmailAddress, isPublicHttpsUrl, loadNotifyConfig, loadNotifyConfigStrict, notifyChannels, notifyConfigForUi, notifyFetch, notifyManualFailure, notifyRun, nvB64, nvKey, nvKeyRaw, nvOpen, nvOpenDetailed, nvSeal, nvUnb64, openidHelperSha256, qqAccessToken, saveNotifyConfig, sendAdminAlert, sendBark, sendCloudflareEmail, sendLoginAlertThrottled, sendQQ, sendTelegram, summarizeResult, tally };
+export { EMAIL_RE, NOTIFY_KEY, NOTIFY_TIMEOUT, QQ_OPENID_HELPER, _openidHelperSha, clipNotifyText, collectFreshFailures, commitFailureMarks, envNotifyDefaults, isEmailAddress, isPublicHttpsUrl, loadNotifyConfig, loadNotifyConfigStrict, notifyChannels, notifyConfigForUi, notifyFetch, notifyManualFailure, notifyRun, nvB64, nvKey, nvKeyRaw, nvOpen, nvOpenDetailed, nvSeal, nvUnb64, openidHelperSha256, qqAccessToken, saveNotifyConfig, sendAdminAlert, sendBark, sendCloudflareEmail, sendLoginAlertThrottled, sendQQ, sendTelegram, summarizeResult, tally };

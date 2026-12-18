@@ -127,20 +127,10 @@ const kit = makePlatformKit({
   },
 });
 
-const sealRecord = kit.sealRecord;
-const openRecord = kit.openRecord;
-const listAccounts = kit.listAccounts;
-const getAccount = kit.getAccount;
-const putAccount = kit.putAccount;
-const findByIndex = kit.findByIndex;
-const handleList = kit.handleList;
-const handleRemove = kit.handleRemove;
-const handleBulkRemove = kit.handleBulkRemove;
-const handleRename = kit.handleRename;
-const handleEnable = kit.handleEnable;
-const handleRun = kit.handleRun;
-const handleRunOne = kit.handleRunOne;
-const handleRunBatch = kit.handleRunBatch;
+const {
+  sealRecord, openRecord, listAccounts, getAccount, putAccount, findByIndex,
+  handleList, handleRemove, handleBulkRemove, handleRename, handleEnable, handleRun, handleRunOne, handleRunBatch,
+} = kit;
 
 /* ------------------------------------------------------------------ */
 /* 登录会话与设备身份用的键                                             */
@@ -405,7 +395,13 @@ async function handleLoginPoll(request, env) {
     if (done) {
       try {
         const d = JSON.parse(done);
-        return json({ status: 'ok', id: d.id, label: d.label, region: d.region });
+        return json({
+          status: 'ok',
+          id: d.id,
+          label: d.label,
+          region: d.region,
+          ...(d.account ? { account: d.account } : {}),
+        });
       } catch {
         /* 快照损坏就按过期处理 */
       }
@@ -486,13 +482,15 @@ async function handleLoginPoll(request, env) {
     machineId: sess.machineId,
     region: region.key,
   });
+  // 返回完整账号快照：KV 列表读取可能滞后，前端先乐观插入再等列表追平
+  const snapshot = kit.publicAccount(acct, Date.now(), bjDay());
   await env.QODER_KV.put(
     `login:done:${nonce}`,
-    JSON.stringify({ id: acct.id, label: acct.label, region: region.key }),
+    JSON.stringify({ id: acct.id, label: acct.label, region: region.key, account: snapshot }),
     { expirationTtl: 300 },
   ).catch(() => null);
   await env.QODER_KV.delete(loginKey(nonce));
-  return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key });
+  return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key, account: snapshot });
 }
 
 /** 把一条令牌落成账号记录（加密存 KV；同一账号重复授权时更新已有记录） */

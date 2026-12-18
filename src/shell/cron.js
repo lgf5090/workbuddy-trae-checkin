@@ -3,6 +3,7 @@
  */
 import { SELF_ORIGIN_KEY, normalizeSelfOrigin, readSelfOriginValue } from '../core/self-origin.js';
 import { logError, logEvent, recordMetric } from '../lib/log.js';
+import { runBudgetMs } from '../lib/runtime.js';
 import { runAll } from './run.js';
 
 /**
@@ -34,7 +35,7 @@ function cronPlatforms(env, cron) {
  * Cloudflare Cron Trigger 与外部 /cron 共用的一轮运行。
  * 结果写进 system:cron:last（/api/version 与统计页可见），调用方用 waitUntil 承接。
  */
-async function runCronJob(env, cron) {
+async function runCronJob(env, cron, ctx = null) {
   const startedAt = Date.now();
   logEvent(env, 'info', 'cron.start', { cron });
   try {
@@ -46,12 +47,14 @@ async function runCronJob(env, cron) {
         /* 读不到就让模块降级为直接执行 */
       }
     }
-    // 北京 08:10（UTC 00:10）四个平台全跑；08:40（UTC 00:40）再补跑一轮，
+    // 北京 08:10（UTC 00:10）五个平台全跑；08:40（UTC 00:40）再补跑一轮，
     // 失败/待确认的账号会自动重试，已签的照旧跳过；北京 10:20（UTC 02:20）
     // 只补 Qoder，它的活动 10:00 后才下发。
     // 映射由 CRON_PLATFORMS 配置；没配时回退到「'20 2 * * *' 只跑 Qoder」。
     const keys = cronPlatforms(env, cron);
-    const result = await runAll(env, origin, false, keys);
+    const selfReady = !!(origin || (env.SELF && typeof env.SELF.fetch === 'function'));
+    if (!selfReady) logEvent(env, 'warn', 'cron.no_self_origin', { cron });
+    const result = await runAll(env, origin, false, keys, { deadline: startedAt + runBudgetMs(env), ctx });
     const elapsed = Date.now() - startedAt;
     const notifyErrors = (result.notifyError && result.notifyError.length) || 0;
     logEvent(env, 'info', 'cron.done', {
@@ -61,6 +64,7 @@ async function runCronJob(env, cron) {
       wb: result.wb && result.wb.count,
       qoder: result.qoder && result.qoder.count,
       doubao: result.doubao && result.doubao.count,
+      mm: result.mm && result.mm.count,
       notifyErrors,
     });
     recordMetric(env, 'cron', [cron, 'ok'], [elapsed, notifyErrors]);
@@ -69,11 +73,13 @@ async function runCronJob(env, cron) {
         at: startedAt,
         cron,
         ok: true,
+        ...(selfReady ? {} : { warning: '未配置 WORKER_URL / SELF 且尚未学习到站点 origin：自请求可能不可用，仅本地处理首批账号' }),
         result: {
           trae: result.trae && result.trae.count,
           wb: result.wb && result.wb.count,
           qoder: result.qoder && result.qoder.count,
           doubao: result.doubao && result.doubao.count,
+          mm: result.mm && result.mm.count,
         },
       }), { expirationTtl: 7 * 86400 }).catch(() => null);
     }

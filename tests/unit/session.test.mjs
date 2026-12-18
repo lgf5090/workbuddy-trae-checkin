@@ -50,6 +50,38 @@ test('只有 ADMIN_TOKEN 时会话密钥随口令轮换失效', async () => {
   assert.equal(await __test.verifySession({ ADMIN_TOKEN: 'only-password-b' }, s.token), false);
 });
 
+test('会话登记写 KV 失败时抛错，不签发随后必然失效的会话', async () => {
+  const env = {
+    MASTER_KEY: MASTER,
+    KV: {
+      async get() { return null; },
+      async put() { throw new Error('kv down'); },
+      async delete() {},
+    },
+  };
+  await assert.rejects(() => __test.signSession(env, 60), /会话登记失败/);
+});
+
+test('会话按设备存活检查命中进程内缓存，避免每请求读 KV', async () => {
+  const base = makeKV();
+  let devGets = 0;
+  const kv = {
+    async get(k) {
+      if (String(k).startsWith('session:dev:')) devGets++;
+      return base.get(k);
+    },
+    async put(k, v, o) { return base.put(k, v, o); },
+    async delete(k) { return base.delete(k); },
+    async list(o) { return base.list(o); },
+  };
+  const env = { MASTER_KEY: MASTER, KV: kv };
+  const s = await __test.signSession(env, 60);
+  assert.equal(await __test.verifySession(env, s.token), true);
+  assert.equal(await __test.verifySession(env, s.token), true);
+  assert.equal(await __test.verifySession(env, s.token), true);
+  assert.equal(devGets, 0, 'signSession 已缓存存活，重复校验不应再读 session:dev');
+});
+
 test('注销写 KV 失败时抛错，不假装吊销成功', async () => {
   const env = {
     MASTER_KEY: MASTER,

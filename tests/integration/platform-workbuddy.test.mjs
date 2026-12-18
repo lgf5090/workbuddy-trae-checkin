@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHarness, cookieHeader, futureJwt, jsonResponse } from './helpers.mjs';
+import { createHarness, cookieHeader, futureJwt, jsonResponse, MASTER_KEY, INFO } from './helpers.mjs';
+import { __test } from '../../src/index.js';
 
 function wbMock() {
   let checked = false;
@@ -300,6 +301,13 @@ test('WorkBuddy 登录轮询幂等：成功后重复轮询返回同一结果而�
   });
   const first = await (await poll()).json();
   assert.equal(first.status, 'ok');
+  // 扫码成功要直接带回账号快照，前端可立即合入列表，不必等 KV /list 追上
+  assert.ok(first.account, '首次成功响应应包含账号快照');
+  assert.equal(first.account.id, first.id);
+  assert.equal(first.account.label, first.label);
+  assert.equal(first.account.regionName, '国内版');
+  assert.equal(first.account.lastState, 'new');
+  assert.equal(first.account.enabled, true);
 
   // 多标签页或在途请求会在会话被删之后再问一次：必须拿到同一份成功结果，
   // 否则前端会把「登录成功」覆盖成「登录会话已过期」。
@@ -308,6 +316,7 @@ test('WorkBuddy 登录轮询幂等：成功后重复轮询返回同一结果而�
   const again = await second.json();
   assert.equal(again.status, 'ok');
   assert.equal(again.id, first.id);
+  assert.deepEqual(again.account, first.account, '幂等快照也要带同一份账号信息');
 
   const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
   assert.equal(list.accounts.length, 1, '重复轮询不应产生第二条账号');
@@ -472,4 +481,290 @@ test('今日已签的账号走快路径：账号锁被占用时仍然直接跳�
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.equal(data.state, 'skipped', '今日已签的账号不应为了跳过而抢账号锁');
+});
+
+test('WorkBuddy 国际版签到：v5.12.5 请求头 + 新字段 + 余额与最早过期时间', async (t) => {
+  let checked = false;
+  const seen = [];
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      seen.push({ host: u.hostname, path: u.pathname, headers: request.headers });
+      if (u.hostname !== 'www.workbuddy.ai') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
+      if (u.pathname === '/v2/billing/meter/checkin-activity-status') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            active: true,
+            today_checked_in: checked,
+            cumulative_days: checked ? 3 : 2,
+            streak_days: checked ? 3 : 2,
+            ...(checked ? { today_credit: 25 } : {}),
+          },
+        });
+      }
+      if (u.pathname === '/v2/billing/meter/daily-checkin') {
+        checked = true;
+        return jsonResponse({
+          code: 0,
+          data: { credit: 25, bonus_credit: 50, cumulative_days: 3, streak_days: 3, tomorrow_credit: 25 },
+        });
+      }
+      if (u.pathname === '/billing/meter/get-user-resource-summary') {
+        return jsonResponse({ code: 0, data: { Packages: [{ PackageCode: 'p-free', CycleRemainCapacity: 100 }] } });
+      }
+      if (u.pathname === '/billing/meter/get-user-resource-free-packages') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            Accounts: [
+              {
+                ResourceId: 'r1',
+                CapacityType: 1,
+                CycleCapacityRemainPrecise: 80,
+                DeductionEndTime: '2030-01-01T16:00:00Z',
+              },
+            ],
+          },
+        });
+      }
+      if (u.pathname === '/billing/meter/get-user-resource-paid-packages') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            Accounts: [
+              {
+                ResourceId: 'r2',
+                CapacityType: 4,
+                SlicePeriodUsageDetails: [{ SlicePeriodCapacityRemainPrecise: 20 }],
+                ExpiredTime: '2030-02-01T00:00:00Z',
+              },
+              // 与免费包重复的 ResourceId 应被去重，不能重复累计
+              {
+                ResourceId: 'r1',
+                CapacityType: 1,
+                CycleCapacityRemainPrecise: 80,
+                DeductionEndTime: '2030-01-01T16:00:00Z',
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const accessToken = futureJwt({ sub: 'intl-jwt' });
+  await h.seedAccount('wb', {
+    id: 'wb-intl-1',
+    label: 'WB 国际版',
+    region: 'intl',
+    uid: 'uid-intl-1',
+    accessToken,
+    refreshToken: 'rt-intl',
+    lastState: 'new',
+  });
+
+  const res = await h.fetch('/wb/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'wb-intl-1' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'checked');
+  assert.equal(data.points, 75, '基础 25 + 累签加赠 50 应合并为实际到账');
+  assert.equal(data.streak, 3);
+  assert.match(data.msg, /含加赠 50/);
+  assert.match(data.msg, /本月累计 3 天/);
+  assert.match(data.msg, /明日可领 25/);
+
+  const statusReq = seen.find((x) => x.path === '/v2/billing/meter/checkin-activity-status');
+  assert.ok(statusReq, '应调用签到状态接口');
+  assert.equal(statusReq.headers.get('x-user-id'), 'uid-intl-1');
+  assert.equal(statusReq.headers.get('x-domain'), 'www.workbuddy.ai');
+  assert.equal(statusReq.headers.get('x-client-version'), '5.12.5');
+  assert.equal(statusReq.headers.get('x-client-platform'), 'windows');
+  assert.equal(statusReq.headers.get('x-client-product'), 'workbuddy-ai');
+  assert.equal(statusReq.headers.get('x-product'), 'SaaS');
+  assert.match(statusReq.headers.get('x-request-id') || '', /^[0-9a-f]{32}$/);
+  assert.equal(statusReq.headers.get('accept-language'), 'zh');
+  assert.equal(statusReq.headers.get('authorization'), 'Bearer ' + accessToken);
+  assert.match(statusReq.headers.get('user-agent') || '', /^workbuddy-ai\/5\.12\.5 /);
+  const claimReq = seen.find((x) => x.path === '/v2/billing/meter/daily-checkin');
+  assert.equal(claimReq.headers.get('x-user-id'), 'uid-intl-1');
+  const balReq = seen.find((x) => x.path === '/billing/meter/get-user-resource-summary');
+  assert.ok(balReq, '应查询国际版积分余额');
+  assert.equal(balReq.headers.get('x-user-id'), 'uid-intl-1');
+
+  const list = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  const acct = list.accounts[0];
+  assert.equal(acct.regionName, '国际版');
+  assert.equal(acct.signedToday, true);
+  assert.equal(acct.streak, 3);
+  assert.equal(acct.credits, 100);
+  assert.equal(acct.creditsExpiring, 80);
+  assert.equal(acct.creditsExpireDate, '2030-01-02', '到期日按北京时间归属日期');
+
+  const info = await (await h.fetch('/wb/api/info?id=wb-intl-1', { headers: cookieHeader(cookie) })).json();
+  assert.equal(info.ok, true);
+  assert.equal(info.checkedToday, true);
+  assert.equal(info.active, true);
+  assert.equal(info.streak, 3);
+  assert.equal(info.credits, 100);
+  assert.equal(info.expiring, 80);
+  assert.equal(info.expireDate, '2030-01-02');
+});
+
+test('WorkBuddy 国际版令牌导入：X-User-Id 刷新、令牌轮换、域名切换与去重', async (t) => {
+  const refreshCalls = [];
+  const statusHosts = [];
+  let refreshCount = 0;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/v2/plugin/auth/token/refresh') {
+        refreshCalls.push({ host: u.hostname, headers: request.headers, body: await request.text() });
+        if ((request.headers.get('x-refresh-token') || '') === 'rt-bad') {
+          return jsonResponse({ code: 401, msg: 'invalid refresh token' }, 401);
+        }
+        refreshCount++;
+        return jsonResponse({
+          code: 0,
+          data: {
+            accessToken: futureJwt({ sub: 'imported-sub' }),
+            refreshToken: 'rt-rotated-' + refreshCount,
+            domain: 'alt.workbuddy.ai',
+          },
+        });
+      }
+      if (u.hostname === 'alt.workbuddy.ai' && u.pathname === '/v2/billing/meter/checkin-activity-status') {
+        statusHosts.push(u.hostname);
+        return jsonResponse({
+          code: 0,
+          data: { active: true, today_checked_in: true, cumulative_days: 5 },
+        });
+      }
+      if (u.hostname === 'alt.workbuddy.ai' && u.pathname.startsWith('/billing/meter/')) {
+        return jsonResponse({ code: 0, data: {} });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.hostname + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
+
+  const bad = await h.fetch('/wb/api/import', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ uid: '', refreshToken: 'rt-origin' }),
+  });
+  assert.equal(bad.status, 400);
+  const badDomain = await h.fetch('/wb/api/import', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ uid: 'uid-import', refreshToken: 'rt-origin', domain: '127.0.0.1' }),
+  });
+  assert.equal(badDomain.status, 400, '内网地址不能作为自定义域名');
+  const badToken = await h.fetch('/wb/api/import', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ uid: 'uid-import', refreshToken: 'rt-bad' }),
+  });
+  assert.equal(badToken.status, 502);
+
+  const first = await h.fetch('/wb/api/import', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ uid: 'uid-import', refreshToken: 'rt-origin', label: '导入号' }),
+  });
+  assert.equal(first.status, 200);
+  const created = await first.json();
+  assert.equal(created.ok, true);
+  assert.equal(created.region, 'intl');
+  assert.equal(created.domain, 'alt.workbuddy.ai');
+  assert.ok(created.account, '导入响应应包含账号快照');
+  assert.equal(created.account.id, created.id);
+  assert.equal(created.account.label, '导入号');
+  assert.equal(created.account.regionName, '国际版');
+
+  const call = refreshCalls.find((c) => c.headers.get('x-refresh-token') === 'rt-origin');
+  assert.ok(call, '导入应先调用刷新接口验证令牌');
+  assert.equal(call.host, 'www.workbuddy.ai');
+  assert.equal(call.headers.get('x-user-id'), 'uid-import');
+  assert.equal(call.headers.get('x-auth-refresh-source'), 'plugin');
+  assert.equal(call.headers.get('x-client-version'), '5.12.5');
+  assert.equal(call.headers.get('x-domain'), 'www.workbuddy.ai');
+
+  const raw = await h.kv.get('wb:acct:' + created.id, 'text');
+  const opened = await __test._openRecord(MASTER_KEY, INFO.wb, raw, 'acct:' + created.id);
+  assert.equal(opened.uid, 'uid-import');
+  assert.equal(opened.region, 'intl');
+  assert.equal(opened.refreshToken, 'rt-rotated-1', '轮换后的 refreshToken 必须落盘');
+  assert.equal(opened.domain, 'alt.workbuddy.ai', '刷新响应返回的域名要保存并用于后续请求');
+
+  // 同一账号再次导入只更新原记录，不产生第二条
+  const again = await h.fetch('/wb/api/import', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ uid: 'uid-import', refreshToken: 'rt-origin-2', label: '导入号2' }),
+  });
+  assert.equal(again.status, 200);
+  const againData = await again.json();
+  assert.equal(againData.id, created.id);
+  const list0 = await (await h.fetch('/wb/api/list', { headers: cookieHeader(cookie) })).json();
+  assert.equal(list0.accounts.length, 1);
+  assert.equal(list0.accounts[0].regionName, '国际版');
+
+  // 后续签到应使用刷新返回的新域名，并带 X-User-Id
+  const run = await h.fetch('/wb/api/run-one', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ id: created.id }),
+  });
+  assert.equal(run.status, 200);
+  const result = await run.json();
+  assert.equal(result.state, 'already');
+  assert.equal(result.streak, 5);
+  assert.deepEqual(statusHosts, ['alt.workbuddy.ai']);
+});
+
+test('WorkBuddy 国际版 active=false 记为无活动，不提交签到', async (t) => {
+  let claimCalls = 0;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.pathname === '/v2/billing/meter/checkin-activity-status') {
+        return jsonResponse({ code: 0, data: { active: false, today_checked_in: false } });
+      }
+      if (u.pathname === '/v2/billing/meter/daily-checkin') {
+        claimCalls++;
+        return jsonResponse({ code: 0, data: { credit: 25 } });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await h.seedAccount('wb', {
+    id: 'wb-intl-inactive',
+    label: 'WB 国际无活动',
+    region: 'intl',
+    uid: 'uid-inactive',
+    accessToken: futureJwt({ sub: 'inactive' }),
+    refreshToken: 'rt',
+    lastState: 'new',
+  });
+  const res = await h.fetch('/wb/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'wb-intl-inactive' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'inactive');
+  assert.match(data.msg, /签到活动未开启/);
+  assert.equal(claimCalls, 0);
 });

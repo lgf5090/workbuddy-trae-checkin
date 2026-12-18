@@ -2,20 +2,18 @@
  * 入口路由：控制台 / 管理接口 / 模块转发
  */
 import { effectiveVersions } from '../config/upstream.js';
-import { SESSION_TTL, checkAdmin, checkLoginRate, clearLoginRate, cookieValue, edgeLoginLimit, guardAdmin, rateLimitIp, recordLoginFailure, requireCron, revokeSessions, safeEqual, sessionCookie, signSession } from '../core/auth.js';
+import { PLATFORM_KEYS } from '../config/platforms.js';
+import { SESSION_TTL, checkAdmin, checkLoginRate, clearLoginRate, cookieValue, edgeLoginLimit, guardAdmin, invalidateSessionDev, rateLimitIp, recordLoginFailure, requireCron, revokeSessions, safeEqual, sessionCookie, signSession, trustedCtx } from '../core/auth.js';
 import { QQ_OPENID_HELPER, isEmailAddress, isPublicHttpsUrl, loadNotifyConfigStrict, notifyChannels, notifyConfigForUi, notifyManualFailure, notifyRun, openidHelperSha256, saveNotifyConfig, sendLoginAlertThrottled } from '../core/notify.js';
-import { SELF_ORIGIN_KEY, checkCrossSite, rememberSelfOrigin } from '../core/self-origin.js';
+import { SELF_ORIGIN_KEY, checkCrossSite, readSelfOriginValue, rememberSelfOrigin } from '../core/self-origin.js';
 import { masterKeyCandidates, oldMasterKeys } from '../lib/crypto.js';
-import { _dec, b64urlDecode } from '../lib/encoding.js';
+import { _dec, b64urlDecode, randomHex } from '../lib/encoding.js';
 import { MAX_BODY_BYTES, json, readBody } from '../lib/http.js';
 import { friendlyError, logError, logEvent } from '../lib/log.js';
-import { Doubao } from '../platforms/doubao.js';
-import { Qoder } from '../platforms/qoder.js';
-import { Trae } from '../platforms/trae.js';
-import { WorkBuddy } from '../platforms/workbuddy.js';
+import { runBudgetMs } from '../lib/runtime.js';
 import { IMPORT_BATCH, backupIterations, backupPassphraseLenOk, backupPassphraseOk, decryptBackup, encryptBackup, exportAllAccounts, importAllAccounts } from './backup.js';
 import { runCronJob } from './cron.js';
-import { doubaoEnv, qoderEnv, setAllAccountsEnabled, traeEnv, wbEnv } from './env.js';
+import { PLATFORM_RUNTIME, setAllAccountsEnabled } from './env.js';
 import { migrateMasterKey } from './rekey.js';
 import { runAll } from './run.js';
 import { buildStats } from './stats.js';
@@ -127,14 +125,16 @@ export default {
         // 外部调度器（cron-job.org / GitHub Actions / curl）通常 30~60 秒就超时：
         // 同步跑完再返回，账号多时客户端会先断开。改成后台执行 + 立即 202，
         // 结果写进 system:cron:last，由 /api/version 与统计页查看。
-        ctx.waitUntil(runCronJob(env, 'external'));
+        ctx.waitUntil(runCronJob(env, 'external', ctx));
         return json({ accepted: true }, 202);
       }
 
       // 扫码登录只保留已鉴权的 /trae/api/login/claim（粘贴回调地址）；
       // 未鉴权的 /oauth/callback 已移除，避免账号注入与 host SSRF。
 
-      if (path === '/api/ping' && (method === 'GET' || method === 'POST')) {
+      if (path === '/api/ping') {
+        // 登录接口只接受 POST：避免密码出现在 GET 查询/日志/代理缓存场景（Cookie 探测走 /api/session）
+        if (method !== 'POST') return json({ error: '登录接口请使用 POST' }, 405);
         // 登录接口在鉴权前只接受很小的 JSON；大包直接拒绝，避免先把内存读满再丢弃。
         // header 缺失或不可信（chunked）时由 readBody 的流式上限兜底。
         const cl = Number(request.headers.get('content-length') || 0);
@@ -150,7 +150,7 @@ export default {
         }
         const rl = await checkLoginRate(env, ip);
         if (rl.blocked) return json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429);
-        const body = method === 'POST' ? await readBody(request, 64 * 1024) : {};
+        const body = await readBody(request, 64 * 1024);
         if (!body) return json({ error: '登录请求体格式错误' }, 400);
         const pwd = String(body.password || '');
         // Header 里的 X-Admin-Token / Authorization 也是密码候选：
@@ -186,8 +186,16 @@ export default {
           return json({ ok: true, via: a.via });
         }
         logEvent(env, 'info', 'login.success', { ip: rateLimitIp(ip) });
+        let s;
+        try {
+          s = await signSession(env, SESSION_TTL, request.headers.get('user-agent') || '');
+        } catch (e) {
+          logEvent(env, 'error', 'session.register_failed', {
+            error: String((e && e.message) || e),
+          });
+          return json({ error: '登录会话登记失败，请稍后重试' }, 503);
+        }
         await clearLoginRate(env, ip);
-        const s = await signSession(env, SESSION_TTL, request.headers.get('user-agent') || '');
         rememberSelfOrigin(env, ctx, url.origin);
         return json({ ok: true, exp: s.exp, sid: s.sid }, 200, {
           'Set-Cookie': sessionCookie(s.token, { secure: url.protocol === 'https:' }),
@@ -237,12 +245,14 @@ export default {
             const r = await env.KV.list({ prefix: 'session:dev:', cursor });
             for (const k of r.keys) {
               const sid = String(k.name).slice('session:dev:'.length);
-              const raw = await env.KV.get(k.name).catch(() => null);
-              if (!raw) continue;
-              try {
-                const d = JSON.parse(raw);
-                sessions.push({ sid, iat: d.iat, exp: d.exp, ua: d.ua || '', current: sid === currentSid });
-              } catch { /* 坏记录跳过 */ }
+              // 优先用 list 返回的 metadata，避免逐个 get 的 N+1 串行读；老记录没有 metadata 再回退读值
+              let d = k.metadata && typeof k.metadata === 'object' ? k.metadata : null;
+              if (!d) {
+                const raw = await env.KV.get(k.name).catch(() => null);
+                if (!raw) continue;
+                try { d = JSON.parse(raw); } catch { continue; }
+              }
+              sessions.push({ sid, iat: d.iat, exp: d.exp, ua: d.ua || '', current: sid === currentSid });
             }
             cursor = r.list_complete ? null : r.cursor;
           } while (cursor);
@@ -259,9 +269,11 @@ export default {
         if (!body) return json({ error: '请求体JSON格式错误' }, 400);
         const sid = String(body.sid || '').trim();
         if (!sid) return json({ error: '缺少 sid' }, 400);
+        if (!/^[0-9a-f]{16}$/.test(sid)) return json({ error: 'sid 格式不正确' }, 400);
         if (env.KV) {
           try {
             await env.KV.delete('session:dev:' + sid);
+            invalidateSessionDev(env, sid);
           } catch (e) {
             logEvent(env, 'error', 'session.revoke_failed', {
               sid,
@@ -310,7 +322,17 @@ export default {
         }
         const cronRaw = String(env.CRON_PLATFORMS || '').trim();
         if (!cronRaw) {
-          warnings.push('未配置 CRON_PLATFORMS：Qoder 专属 Cron 仍按硬编码 "20 2 * * *" 判断，改了 Cron 表达式会导致四个平台全跑');
+          warnings.push('未配置 CRON_PLATFORMS：Qoder 专属 Cron 仍按硬编码 "20 2 * * *" 判断，改了 Cron 表达式会导致所有平台全跑');
+        }
+        const hasSelfBinding = !!(env.SELF && typeof env.SELF.fetch === 'function');
+        if (!String(env.WORKER_URL || '').trim() && !hasSelfBinding) {
+          let learned = '';
+          try {
+            learned = env.KV ? readSelfOriginValue(await env.KV.get(SELF_ORIGIN_KEY)) : '';
+          } catch { /* 读不到按未学习处理 */ }
+          if (!learned) {
+            warnings.push('未配置 WORKER_URL 且未绑定 SELF：管理员首次登录前 Cron 无法发起分片自请求，只能本地处理每平台首批账号');
+          }
         }
         let lastCron = null;
         try {
@@ -333,6 +355,7 @@ export default {
             qoder: ['QODER_CLIENT_VERSION', 'QODER_CLIENT_VERSION_CN', 'QODER_CLIENT_VERSION_INTL'],
             doubao: ['无：账号记录里的旧 clientVersion 已忽略，统一用 UPSTREAM_VERSIONS.doubao'],
             trae: ['无：客户端升级后需要改 UPSTREAM_VERSIONS.trae'],
+            minimax: ['MINIMAX_DESKTOP_VERSION'],
           },
           cronPlatforms: {
             configured: !!cronRaw,
@@ -436,7 +459,49 @@ export default {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         const force = url.searchParams.get('force') === '1';
-        return json(await runAll(env, url.origin, force));
+        // 改为后台任务 + 立即 202：同步等待几分钟容易被浏览器/代理断连并让用户误判失败
+        const jobId = randomHex(8);
+        const startedAt = Date.now();
+        const deadline = startedAt + runBudgetMs(env);
+        if (env.KV) {
+          await env.KV.put('system:job:' + jobId, JSON.stringify({
+            id: jobId, status: 'running', at: startedAt, force,
+          }), { expirationTtl: 3600 }).catch(() => null);
+        }
+        ctx.waitUntil((async () => {
+          try {
+            const result = await runAll(env, url.origin, force, null, { deadline, ctx });
+            if (env.KV) {
+              await env.KV.put('system:job:' + jobId, JSON.stringify({
+                id: jobId, status: 'done', at: Date.now(), startedAt, result,
+              }), { expirationTtl: 3600 }).catch(() => null);
+            }
+          } catch (e) {
+            logError(env, 'runall.job_failed', e, { jobId });
+            if (env.KV) {
+              await env.KV.put('system:job:' + jobId, JSON.stringify({
+                id: jobId, status: 'error', at: Date.now(), startedAt,
+                error: friendlyError(e) || '全部签到失败',
+              }), { expirationTtl: 3600 }).catch(() => null);
+            }
+          }
+        })());
+        return json({ accepted: true, jobId }, 202);
+      }
+
+      if (path.startsWith('/api/jobs/') && method === 'GET') {
+        const a = await guardAdmin(request, env);
+        if (!a.ok) return a.res;
+        const jobId = String(path.slice('/api/jobs/'.length) || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!jobId) return json({ error: '缺少 jobId' }, 400);
+        if (!env.KV) return json({ error: '未绑定 KV' }, 500);
+        const raw = await env.KV.get('system:job:' + jobId).catch(() => null);
+        if (!raw) return json({ error: '任务不存在或已过期' }, 404);
+        try {
+          return json(JSON.parse(raw));
+        } catch {
+          return json({ error: '任务记录损坏' }, 500);
+        }
       }
 
       // 本机脚本：用 WebSocket 抓 user_openid（不需要域名/备案）。
@@ -572,40 +637,30 @@ export default {
             { label: '示例失败号', state: 'error', msg: '签到失败 code=9074（示例，用来演示失败账户展示）' },
           ] },
           doubao: { results: [{ label: '示例豆包', state: 'checked', msg: '领取成功 +200 额度' }] },
+          mm: { results: [{ label: '示例 MiniMax', state: 'checked', msg: '签到成功，+400 积分（第 1 天）' }] },
         };
         const r = await notifyRun(env, demo, only ? [only] : null);
         return json({ ...r, channels: only ? [only] : Object.keys(ch) });
       }
 
       // 平台命名空间：/trae/api/* → 模块内的 /api/*
-      if (path === '/trae' || path === '/wb' || path === '/qoder' || path === '/doubao') {
+      if (path === '/trae' || path === '/wb' || path === '/qoder' || path === '/doubao' || path === '/mm') {
         return Response.redirect(url.origin + '/', 302);
       }
       // /cron 和「全部签到」走 runAll() 统一通知；手动单平台/单账号签到也在这里
       // 补一条失败通知（同一账号当天只推一次），否则页面里看到「签到失败」不会发 Bark。
-      const PLATFORM_FORWARD = [
-        ['/trae/', 5, Trae, traeEnv],
-        ['/wb/', 3, WorkBuddy, wbEnv],
-        ['/qoder/', 6, Qoder, qoderEnv],
-        ['/doubao/', 7, Doubao, doubaoEnv],
-      ];
-      for (const [prefix, sliceLen, mod, envFn] of PLATFORM_FORWARD) {
+      const PLATFORM_FORWARD = PLATFORM_KEYS.map((key) => ['/' + key + '/', PLATFORM_RUNTIME[key][0], PLATFORM_RUNTIME[key][1]]);
+      for (const [prefix, mod, envFn] of PLATFORM_FORWARD) {
         if (!path.startsWith(prefix)) continue;
-        const subPath = path.slice(sliceLen) || '/';
+        const subPath = path.slice(prefix.length - 1) || '/';
         // 内部令牌只允许命中单账号/分片批量入口，不暴露给普通管理 API。
         const allowInternal = (subPath === '/api/run-one' || subPath === '/api/run-batch') && method === 'POST';
         const a = await guardAdmin(request, env, { allowInternal });
         if (!a.ok) return a.res;
-        let fwd = request;
-        if (a.via !== 'password') {
-          // 会话令牌/内部密钥只在入口有效；转发给模块前换成 ADMIN_TOKEN
-          const h = new Headers(request.headers);
-          h.set('X-Admin-Token', String(env.ADMIN_TOKEN || ''));
-          fwd = new Request(request, { headers: h });
-        }
         // 不再加外层账号锁：模块 run-one 已经在 runSigninLocked 里用账号锁串行化，
         // 外层锁键名不同、互不感知，只会多出 3~4 次 KV 写。
-        const res = await mod.fetch(repath(fwd, subPath), envFn(env), ctx);
+        // 转发时用进程内 Symbol 标记内部调用，不再把 ADMIN_TOKEN 明文塞进请求头。
+        const res = await mod.fetch(repath(request, subPath), envFn(env), trustedCtx(ctx));
         const platform = prefix.replace(/^\/|\/$/g, '');
         // 手动签到失败同样要推送；run-batch 是内部分片，由 run-all/cron 汇总，不重复发
         if (method === 'POST' && (subPath === '/api/run' || subPath === '/api/run-one')) {
@@ -621,6 +676,7 @@ export default {
 
       return json({ error: 'not found' }, 404);
     } catch (e) {
+      if (e && e.expose && e.status && e.status < 500) return json({ error: e.message }, e.status);
       // 未鉴权请求也能到这里：不要把内部错误原文回显出去，日志里保留完整堆栈
       logError(env, 'request.error', e, { method, path });
       return json({ error: '服务器内部错误' }, 500);
@@ -629,7 +685,7 @@ export default {
 
   /** Cloudflare Cron Trigger：按 cron 选择平台，统一走 runAll（含通知） */
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runCronJob(env, String(event?.cron || '')));
+    ctx.waitUntil(runCronJob(env, String(event?.cron || ''), ctx));
   },
 };
 

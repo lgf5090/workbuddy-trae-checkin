@@ -1,7 +1,7 @@
 /**
  * 平台共用管道：账号存储 / 列表 / 批量执行 / 统计埋点 / 模块路由
  */
-import { requireAdmin, signSelfToken } from './auth.js';
+import { MODULE_AUTH, signSelfToken } from './auth.js';
 import { FAIL_STATES, STAT_OK_STATES, STAT_TTL, mergeFailStreak, mergeStatState } from './state.js';
 import { invalidateStatsCache } from './stats-cache.js';
 import { _openRecordWithKeys, _sealRecord, oldMasterKeys } from '../lib/crypto.js';
@@ -40,6 +40,9 @@ function makePlatformKit(spec) {
   const acctKey = (id) => `acct:${id}`;
   const deletedKey = (id) => `deleted:${id}`;
   const ACCT_PREFIX = acctKey('');
+  /* 签到期间记录最后一次成功写入的账号对象：签到结束合并 failStreak 时直接基于内存对象写回，
+     不再做「写后立即回读 KV」——KV 最终一致下回读可能拿到旧快照，覆盖刚轮换的一次性令牌。 */
+  const signinTrackers = new Map(); // acctId -> { last: object|null }
 
   const sealRecord = (env, obj, aad) => _sealRecord(masterKey(env), info, obj, aad);
   // 解密允许历史密钥：轮换 MASTER_KEY 后，旧记录仍能读，写入继续用当前密钥
@@ -155,16 +158,21 @@ function makePlatformKit(spec) {
         if (fresh.enabled === false) {
           return { id: fresh.id, label: fresh.label, state: 'disabled', msg: '账号已停用，本次签到已跳过' };
         }
-        const r = await signin(env, fresh, opts);
-        // 失败计数也在锁内合并：锁外「读最新→写回」会与并发签到互相覆盖。
-        // signin 已经把最新记录写回 KV，这里只补 failStreak，且只在变化时写。
-        if (r && r.state && r.state !== 'busy') {
-          const latest = await getAccount(env, acct.id).catch(() => null);
-          if (latest) {
-            const { was, next } = mergeFailStreak(latest, r.state);
+        const tracker = { last: null };
+        signinTrackers.set(acct.id, tracker);
+        let r;
+        try {
+          r = await signin(env, fresh, opts);
+          // 失败计数也在锁内合并：直接改签到时最后成功写出的内存对象再落盘，
+          // 不做「写后回读 KV」——那会拿到旧快照并覆盖刚轮换的 refreshToken / 签到结果。
+          if (r && r.state && r.state !== 'busy') {
+            const target = tracker.last || fresh;
+            const { was, next } = mergeFailStreak(target, r.state);
             r.failStreak = next;
-            if (next !== was) await putAccount(env, latest);
+            if (next !== was) await putAccount(env, target);
           }
+        } finally {
+          if (signinTrackers.get(acct.id) === tracker) signinTrackers.delete(acct.id);
         }
         return r;
       });
@@ -238,9 +246,21 @@ function makePlatformKit(spec) {
    * 位图一个月一个键，recordStats 只改成功那一位，不再重写整月明细。
    * 结果缓存 5 分钟：连签天数不会频繁变化，列表页不必每次都打 7 次 KV。
    */
-  let _streakCache = { at: 0, value: new Map() };
+  /* 连签缓存按 KV 命名空间隔离（WeakMap），避免测试/多绑定环境之间串缓存 */
+  const _streakCaches = new WeakMap();
+  function streakCacheOf(env) {
+    const key = env && env.KV;
+    if (!key) return null;
+    let c = _streakCaches.get(key);
+    if (!c) {
+      c = { at: 0, value: new Map() };
+      _streakCaches.set(key, c);
+    }
+    return c;
+  }
   async function statStreaks(env, now = Date.now()) {
-    if (Date.now() - _streakCache.at < 300000) return _streakCache.value;
+    const streakCache = streakCacheOf(env);
+    if (streakCache && Date.now() - streakCache.at < 300000) return streakCache.value;
     const today = bjDay(now);
     const months = [];
     const cur = new Date(now + 8 * 3600e3);
@@ -316,16 +336,37 @@ function makePlatformKit(spec) {
       }
       if (streak) out.set(id, streak);
     }
-    _streakCache = { at: Date.now(), value: out };
+    if (streakCache) {
+      streakCache.at = Date.now();
+      streakCache.value = out;
+    }
     return out;
+  }
+
+  /**
+   * 删除 tombstone 检查：读失败先短暂重试；仍失败就抛错，不能把瞬时 KV 错误
+   * 当成「账号已删除」而静默放弃写入（否则令牌轮换后的新 refreshToken 会丢）。
+   */
+  async function isDeleted(env, id) {
+    let lastErr;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return !!(await kv(env).get(deletedKey(id)));
+      } catch (e) {
+        lastErr = e;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+      }
+    }
+    const reason = String((lastErr && lastErr.message) || lastErr || '未知错误');
+    logEvent(env, 'error', 'account.tombstone_read_failed', { platform, account: id, error: reason });
+    recordMetric(env, 'account_error', [platform, 'tombstone_read'], [1]);
+    throw new Error('读取账号删除标记失败，已放弃本次写入：' + reason);
   }
 
   async function putAccount(env, acct) {
     const key = acctKey(acct.id);
     // 删除后的短 TTL tombstone：正在跑的签到不能把已删除账号重新写回来。
-    // 读失败按「已删除」处理：宁可这次不写，也不复活一个刚删掉的账号。
-    const deleted = await kv(env).get(deletedKey(acct.id)).catch(() => '1');
-    if (deleted) return false;
+    if (await isDeleted(env, acct.id)) return false;
     const text = await sealRecord(env, acct, key);
     // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，按 UTF-8 字节数判断，
     // 超了先截短说明文字，还超就直接留空（宁可少显示一行，也不能写失败）
@@ -335,9 +376,21 @@ function makePlatformKit(spec) {
     if (size() > 1000) meta = { ...meta, lastMsg: '' };
     // 封印（HKDF + AES-GCM）期间可能有人删了这个账号：写回前再确认一次，
     // 把「读 tombstone → 封印 → 写回」的窗口收窄到最后一次读。
-    const deletedNow = await kv(env).get(deletedKey(acct.id)).catch(() => '1');
-    if (deletedNow) return false;
-    await kv(env).put(key, text, { metadata: meta });
+    if (await isDeleted(env, acct.id)) return false;
+    try {
+      await kv(env).put(key, text, { metadata: meta });
+    } catch (e) {
+      logEvent(env, 'error', 'account.persist_failed', {
+        platform,
+        account: acct.id,
+        error: String((e && e.message) || e),
+      });
+      recordMetric(env, 'account_error', [platform, 'persist'], [1]);
+      throw e;
+    }
+    // 记录签到期间最后成功写出的对象（供 failStreak 合并复用同一份内存快照）
+    const activeTracker = signinTrackers.get(acct.id);
+    if (activeTracker) activeTracker.last = acct;
     // 维护去重索引：令牌轮换不影响稳定 uid / sessionid；失败不影响账号本身
     if (indexOf) {
       try {
@@ -403,8 +456,9 @@ function makePlatformKit(spec) {
     // busy 只是「这轮没轮到」，不能覆盖当天已有的签到状态
     const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy');
     if (!rows.length) return;
-    _streakCache = { at: 0, value: new Map() };
-    invalidateStatsCache();
+    const sc = streakCacheOf(env);
+    if (sc) { sc.at = 0; sc.value = new Map(); }
+    invalidateStatsCache(env);
     const key = 'stat:' + day;
     // 只读改写当天：账号多时也只是一天的数据，不会随月份增长
     const apply = async () => {
@@ -521,6 +575,28 @@ function makePlatformKit(spec) {
     return data.results;
   }
 
+  /** 签到抛异常时把 error 状态与失败计数落盘；单账号与批量路径共用同一口径 */
+  async function persistSigninException(env, acct, e) {
+    const msg = friendlyError(e) || String(e);
+    acct.lastState = 'error';
+    acct.lastMsg = msg;
+    acct.lastRun = Date.now();
+    try {
+      await trackFailStreak(env, acct, 'error', true, {
+        lastState: acct.lastState,
+        lastMsg: acct.lastMsg,
+        lastRun: acct.lastRun,
+      });
+    } catch (err) {
+      logEvent(env, 'error', 'signin.exception_persist_failed', {
+        platform,
+        account: acct.id,
+        error: String((err && err.message) || err),
+      });
+    }
+    return { id: acct.id, label: acct.label, state: 'error', msg };
+  }
+
   /** 本地兜底：只在一个分片内执行，避免父调用把所有账号的上游请求都揽下来 */
   async function runIdsLocally(env, ids, force, deadline = 0) {
     const results = [];
@@ -532,8 +608,9 @@ function makePlatformKit(spec) {
         results.push({ id, label, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
         continue;
       }
+      let acct = null;
       try {
-        const acct = await getAccount(env, id);
+        acct = await getAccount(env, id);
         if (!acct) {
           results.push({ id, label, state: 'error', msg: '账号不存在' });
           continue;
@@ -542,7 +619,11 @@ function makePlatformKit(spec) {
         const r = await runSigninLocked(env, acct, { force });
         results.push(r);
       } catch (e) {
-        results.push({ id, label, state: 'error', msg: friendlyError(e) });
+        if (acct) {
+          results.push(await persistSigninException(env, acct, e));
+        } else {
+          results.push({ id, label, state: 'error', msg: friendlyError(e) });
+        }
       }
     }
     return results;
@@ -569,11 +650,15 @@ function makePlatformKit(spec) {
   async function handleRun(request, env, force) {
     const list = await listEnabledAccounts(env);
     const origin = new URL(request.url).origin;
-    const deadline = Date.now() + runBudgetMs(env);
+    // 与上层共享整轮截止时间（runAll / cron 传入），避免每层各自重新计 240s 导致总时长超标
+    const rawDeadline = Number(env.RUN_DEADLINE);
+    const sharedDeadline = Number.isFinite(rawDeadline) && rawDeadline > 0 ? rawDeadline : Infinity;
+    const deadline = Math.min(Date.now() + runBudgetMs(env), sharedDeadline);
     const chunks = [];
     const batch = runBatchSize(env, platform);
     for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
     let fallbackUsed = false;
+    let selfSkipped = false;
     const parentBudget = runParentSubreqBudget(env);
     let dispatched = 0;
 
@@ -611,6 +696,7 @@ function makePlatformKit(spec) {
         });
       } catch (e) {
         if (fallbackUsed) {
+          selfSkipped = true;
           // 已经本地跑过一个分片：继续兜底会把父调用的子请求配额吃光，
           // 剩余分片明确标记为待处理，留到下一轮。
           logEvent(env, 'warn', 'self_request.skipped', {
@@ -646,8 +732,11 @@ function makePlatformKit(spec) {
       checked: results.filter((r) => r.state === 'checked').length,
       already: results.filter((r) => r.state === 'already' || r.state === 'skipped').length,
       failed: results.filter((r) => FAIL_STATES.has(String(r.state || ''))).length,
-      cooling: results.filter((r) => ['rate', 'cooldown', 'pending'].includes(r.state)).length,
-      skipped: results.filter((r) => r.state === 'busy').length,
+      cooling: results.filter((r) => ['rate', 'cooldown'].includes(r.state)).length,
+      pending: results.filter((r) => r.state === 'pending' || r.state === 'confirming').length,
+      skipped: results.filter((r) => r.state === 'skipped').length,
+      busy: results.filter((r) => r.state === 'busy').length,
+      ...(selfSkipped ? { warning: '分片自请求不可用，仅本地处理了首批账号，剩余账号留到下一轮（建议配置 WORKER_URL 或 SELF 绑定）' } : {}),
       results,
     });
   }
@@ -678,15 +767,7 @@ function makePlatformKit(spec) {
       r = await runSigninLocked(env, acct, { force });
     } catch (e) {
       logEvent(env, 'error', 'signin.exception', { platform, account: id, error: String((e && e.message) || e) });
-      acct.lastState = 'error';
-      acct.lastMsg = friendlyError(e) || String(e);
-      acct.lastRun = Date.now();
-      await trackFailStreak(env, acct, 'error', true, {
-        lastState: acct.lastState,
-        lastMsg: acct.lastMsg,
-        lastRun: acct.lastRun,
-      });
-      r = { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
+      r = await persistSigninException(env, acct, e);
     }
     if (r.failStreak == null) r.failStreak = Number(acct.failStreak) || 0;
     if (withStats) await recordStats(env, [r]);
@@ -706,8 +787,10 @@ function makePlatformKit(spec) {
     // 带到新 metadata 之后自然就出现在列表里，避免一次性全量解密触发 1102。
     const needHead = need.slice(0, LIST_DECRYPT_CAP);
     const pendingIds = need.slice(LIST_DECRYPT_CAP).map((m) => m.id);
+    const pendingSet = new Set(pendingIds);
     const loaded = new Map();
     const brokenIds = [];
+    const brokenSet = new Set();
     const needMigrate = [];
     if (needHead.length) {
       const settled = await Promise.allSettled(needHead.map((m) => getAccount(env, m.id)));
@@ -716,7 +799,10 @@ function makePlatformKit(spec) {
           loaded.set(needHead[i].id, publicAccount(s.value, now, today));
           needMigrate.push(needHead[i].id);
         } else {
-          brokenIds.push(needHead[i].id);
+          if (!brokenSet.has(needHead[i].id)) {
+            brokenSet.add(needHead[i].id);
+            brokenIds.push(needHead[i].id);
+          }
         }
       });
     }
@@ -742,7 +828,10 @@ function makePlatformKit(spec) {
       const a = metaOk ? m.metadata : loaded.get(m.id);
       if (!a) {
         // 还没轮到解密的旧记录不算损坏，别把它们误报成「无法解密」
-        if (!pendingIds.includes(m.id) && !brokenIds.includes(m.id)) brokenIds.push(m.id);
+        if (!pendingSet.has(m.id) && !brokenSet.has(m.id)) {
+          brokenSet.add(m.id);
+          brokenIds.push(m.id);
+        }
         continue;
       }
       // today / signedToday / ranToday 跨天会过期，按当前时间重新判定
@@ -805,7 +894,7 @@ function makePlatformKit(spec) {
     if (!ids.length) return json({ error: '缺少 ids' }, 400);
     const removed = [];
     const failed = [];
-    for (const id of ids) {
+    await runPool(ids, 4, async (id) => {
       try {
         const locked = await withAccountLock(env, id, async (old) => {
           await kv(env).put(deletedKey(id), '1', { expirationTtl: 86400 });
@@ -820,7 +909,7 @@ function makePlatformKit(spec) {
       } catch {
         failed.push(id);
       }
-    }
+    });
     logEvent(env, 'info', 'accounts.bulk_remove', { platform, removed: removed.length, failed: failed.length });
     return json({ ok: true, removed, failed });
   }
@@ -862,10 +951,10 @@ function makePlatformKit(spec) {
       let updated = 0;
       let unchanged = 0;
       let busy = 0;
-      for (const m of list) {
+      await runPool(list, 4, async (m) => {
         // metadata 里已有 enabled：状态没变的账号直接跳过，省掉整把锁的 KV 开销
         const meta = m.metadata && typeof m.metadata === 'object' ? m.metadata : null;
-        if (meta && (meta.enabled !== false) === enabled) { unchanged++; continue; }
+        if (meta && (meta.enabled !== false) === enabled) { unchanged++; return; }
         const r = await withAccountLock(env, m.id, async (acct) => {
           if (!acct) return 'gone';
           if ((acct.enabled !== false) === enabled) return 'unchanged';
@@ -876,7 +965,7 @@ function makePlatformKit(spec) {
         if (r.busy) busy++;
         else if (r.value === 'updated') updated++;
         else unchanged++;
-      }
+      });
       return json({ ok: true, all: true, enabled, total: list.length, updated, unchanged, busy });
     }
 
@@ -933,12 +1022,12 @@ function makeModuleFetch({ routes }) {
     const method = request.method.toUpperCase();
     try {
       if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
-      const a = requireAdmin(request, env);
-      if (!a.ok) return a.res;
+      if (!(ctx && ctx[MODULE_AUTH] === true)) return json({ error: 'forbidden' }, 403);
       const hit = routes[method + ' ' + path];
       if (!hit) return json({ error: 'not found' }, 404);
       return await hit(request, env, url);
     } catch (e) {
+      if (e && e.expose && e.status && e.status < 500) return json({ error: e.message }, e.status);
       // 与顶层 500 保持一致：不把内部错误回显给调用方，详细原因只写进结构化日志
       logEvent(env, 'error', 'module.exception', { path, method, error: String(e && e.message || e) });
       return json({ error: '服务器内部错误' }, 500);

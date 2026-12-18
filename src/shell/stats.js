@@ -2,7 +2,8 @@
  * 积分统计聚合
  */
 import { STATE_DONE, STATE_FAIL, STATE_SUCCESS, mergeStatState } from '../core/state.js';
-import { getStatsCache, setStatsCache } from '../core/stats-cache.js';
+import { PLATFORMS } from '../config/platforms.js';
+import { statsCacheOf } from '../core/stats-cache.js';
 import { bjDay } from '../lib/encoding.js';
 import { logEvent, recordMetric } from '../lib/log.js';
 import { runPool } from '../lib/runtime.js';
@@ -14,12 +15,7 @@ import { runPool } from '../lib/runtime.js';
 /* 不再回查平台接口，所以打开统计页不会消耗任何签到配额。                */
 /* ------------------------------------------------------------------ */
 
-const STAT_PLATFORMS = [
-  { key: 'trae', name: 'Trae' },
-  { key: 'wb', name: 'WorkBuddy' },
-  { key: 'qoder', name: 'Qoder' },
-  { key: 'doubao', name: '豆包' },
-];
+const STAT_PLATFORMS = PLATFORMS.map((p) => ({ key: p.key, name: p.label }));
 
 /* 成功 / 失败 / 其它（无活动、冷却）三类，成功率只算前两类 */
 const STAT_OK = new Set([...STATE_SUCCESS, ...STATE_DONE]);
@@ -98,9 +94,9 @@ async function buildStats(env, days) {
   if (!env.KV) throw new Error('未绑定 KV：统计需要 KV 命名空间');
   const n = Math.min(Math.max(Number(days) || 30, 1), 180);
   const cacheKey = String(n);
-  const cached = getStatsCache();
-  if (Date.now() - cached.at < 120000 && cached.key === cacheKey && cached.value) {
-    return cached.value;
+  const statsCache = statsCacheOf(env);
+  if (statsCache && Date.now() - statsCache.at < 120000 && statsCache.key === cacheKey && statsCache.value) {
+    return statsCache.value;
   }
   const list = dayRange(n);
   const months = Array.from(new Set(list.map((d) => d.slice(0, 7))));
@@ -330,7 +326,11 @@ async function buildStats(env, days) {
     accounts,
     generatedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
   };
-  setStatsCache({ at: Date.now(), key: cacheKey, value: result });
+  if (statsCache) {
+    statsCache.at = Date.now();
+    statsCache.key = cacheKey;
+    statsCache.value = result;
+  }
   return result;
 }
 

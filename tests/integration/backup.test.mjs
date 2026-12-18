@@ -49,7 +49,7 @@ test('导出加密备份，导入到不同 MASTER_KEY 的部署后账号可用',
   assert.equal(text.includes('doubao-secret-cookie'), false, '备份里不能出现明文 Cookie');
   const envelope = JSON.parse(text);
   assert.equal(envelope.format, 'signin-backup-v1');
-  assert.deepEqual(envelope.counts, { trae: 1, wb: 0, qoder: 0, doubao: 1 });
+  assert.deepEqual(envelope.counts, { trae: 1, wb: 0, qoder: 0, doubao: 1, mm: 0 });
 
   const h2 = await createHarness({ bindings: { MASTER_KEY: NEW_KEY } });
   t.after(() => h2.dispose());

@@ -1,8 +1,11 @@
 /**
  * 外壳：绑定适配（KV 前缀隔离）/ 平台模块清单 / 全局启停
  */
+import { trustedCtx } from '../core/auth.js';
+import { PLATFORM_KEYS } from '../config/platforms.js';
 import { friendlyError } from '../lib/log.js';
 import { Doubao } from '../platforms/doubao.js';
+import { MiniMax } from '../platforms/minimax.js';
 import { Qoder } from '../platforms/qoder.js';
 import { Trae } from '../platforms/trae.js';
 import { WorkBuddy } from '../platforms/workbuddy.js';
@@ -172,29 +175,49 @@ function doubaoEnv(env) {
     SELF: env.SELF,
   };
 }
-function platformModules(env) {
-  return [
-    ['trae', Trae, traeEnv(env)],
-    ['wb', WorkBuddy, wbEnv(env)],
-    ['qoder', Qoder, qoderEnv(env)],
-    ['doubao', Doubao, doubaoEnv(env)],
-  ];
+const PLATFORM_RUNTIME = {
+  trae: [Trae, traeEnv],
+  wb: [WorkBuddy, wbEnv],
+  qoder: [Qoder, qoderEnv],
+  doubao: [Doubao, doubaoEnv],
+  mm: [MiniMax, mmEnv],
+};
+
+function mmEnv(env) {
+  return {
+    MM_KV: kvFor(env, 'mm:'),
+    MM_MASTER_KEY: env.MASTER_KEY,
+    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
+    ADMIN_TOKEN: env.ADMIN_TOKEN,
+    CRON_SECRET: env.CRON_SECRET,
+    INTERNAL_SECRET: env.INTERNAL_SECRET,
+    SESSION_SECRET: env.SESSION_SECRET,
+    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
+    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
+    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
+    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
+    LOG_LEVEL: env.LOG_LEVEL,
+    METRICS: env.METRICS,
+    SELF: env.SELF,
+    MINIMAX_DESKTOP_VERSION: env.MINIMAX_DESKTOP_VERSION,
+  };
 }
 
-/** 全局启停：依次调用四个平台的 /api/enable（内部 ADMIN_TOKEN 鉴权） */
+function platformModules(env) {
+  return PLATFORM_KEYS.map((key) => [key, PLATFORM_RUNTIME[key][0], PLATFORM_RUNTIME[key][1](env)]);
+}
+
+/** 全局启停：依次调用各平台的 /api/enable（进程内受信调用） */
 async function setAllAccountsEnabled(env, ctx, enabled) {
   const out = {};
   for (const [key, mod, e] of platformModules(env)) {
     try {
       const req = new Request('https://internal/api/enable', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Admin-Token': String(env.ADMIN_TOKEN || ''),
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ all: true, enabled }),
       });
-      const res = await mod.fetch(req, e, ctx);
+      const res = await mod.fetch(req, e, trustedCtx(ctx));
       out[key] = await res.json();
     } catch (err) {
       out[key] = { error: friendlyError(err) };
@@ -203,4 +226,4 @@ async function setAllAccountsEnabled(env, ctx, enabled) {
   return out;
 }
 
-export { doubaoEnv, kvFor, kvRetry, kvScope, missingKV, platformModules, qoderEnv, setAllAccountsEnabled, traeEnv, wbEnv };
+export { PLATFORM_RUNTIME, doubaoEnv, kvFor, kvRetry, kvScope, missingKV, mmEnv, platformModules, qoderEnv, setAllAccountsEnabled, traeEnv, wbEnv };

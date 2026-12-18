@@ -50,6 +50,7 @@ function statsPayload() {
       wb: 0,
       qoder: 0,
       doubao: 0,
+      mm: 0,
       trae_ok: total ? 1 : 0,
       trae_fail: 0,
       wb_ok: 0,
@@ -58,6 +59,8 @@ function statsPayload() {
       qoder_fail: 0,
       doubao_ok: 0,
       doubao_fail: 0,
+      mm_ok: 0,
+      mm_fail: 0,
     });
   }
   return {
@@ -82,6 +85,7 @@ function statsPayload() {
       { key: 'wb', name: 'WorkBuddy', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
       { key: 'qoder', name: 'Qoder', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
       { key: 'doubao', name: '豆包', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
+      { key: 'mm', name: 'MiniMax Code', points: 0, share: 0, ok: 0, fail: 0, rate: null, failRate: null },
     ],
     days,
     accounts: [
@@ -105,6 +109,21 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     lastRename: null,
     lastRemove: null,
     lastRunOne: null,
+    lastWbImport: null,
+    wbAccounts: [],
+    wbLoginPollCalls: 0,
+    qoderAccounts: [],
+    qoderLoginPollCalls: 0,
+    mmAccounts: [],
+    mmLoginPollCalls: 0,
+    dbQrStartBody: null,
+    dbQrPollCalls: 0,
+    dbSmsSendBody: null,
+    dbSmsVerifyBody: null,
+    dbAddBody: null,
+    dbAccounts: [],
+    dbModeBody: null,
+    lastDbRename: null,
     runCalls: 0,
   };
 
@@ -132,13 +151,309 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
       return json({ telegram: {}, qq: {}, bark: {}, email: {} });
     }
     if (path === '/api/notify/test') return json({ ok: true });
+    if (path === '/api/run-all') return json({ accepted: true, jobId: 'job-e2e' }, 202);
+    if (path === '/api/jobs/job-e2e') {
+      state.jobPolls = (state.jobPolls || 0) + 1;
+      if (state.jobPolls < 2) return json({ id: 'job-e2e', status: 'running' });
+      return json({
+        id: 'job-e2e',
+        status: 'done',
+        result: {
+          trae: { results: [{ id: 'a0', label: 'E2E-0', state: 'checked', points: 100 }] },
+          wb: { results: [] },
+          qoder: { results: [] },
+          doubao: { results: [] },
+          mm: { results: [] },
+        },
+      });
+    }
+    if (path === '/api/maintenance/rekey') {
+      return json({ dryRun: true, notify: { migrated: 1 }, platforms: {} });
+    }
 
     if (path === '/trae/api/list') return json(listPayload(state.accounts));
-    if (path === '/wb/api/list' || path === '/qoder/api/list' || path === '/doubao/api/list') {
+    if (path === '/wb/api/list') return json(listPayload(state.wbAccounts));
+    if (path === '/mm/api/list') return json(listPayload(state.mmAccounts || []));
+    if (path === '/qoder/api/list' || path === '/doubao/api/list') {
       const extra = path.startsWith('/qoder')
         ? { machine: { cn: { configured: false, source: 'none' }, intl: { configured: false, source: 'none' } }, envKeys: [] }
         : {};
-      return json({ ...listPayload([]), ...extra });
+      const accounts = path === '/doubao/api/list' ? (state.dbAccounts || []) : (state.qoderAccounts || []);
+      return json({ ...listPayload(accounts), ...extra });
+    }
+
+    if (path === '/qoder/api/login/start') {
+      return json({ ok: true, nonce: 'qoder-nonce-e2e', region: 'cn', regionName: '国内版', authUrl: 'about:blank' });
+    }
+    if (path === '/qoder/api/login/poll') {
+      state.qoderLoginPollCalls++;
+      const account = {
+        id: 'qoder-login-1',
+        label: 'Qoder 新号',
+        region: 'cn',
+        regionName: '国内版',
+        lastState: 'new',
+        lastMsg: '授权完成，尚未运行',
+        lastRun: null,
+        lastOkDate: null,
+        totalSigned: 0,
+        enabled: true,
+        cooldownUntil: 0,
+        failStreak: 0,
+        today: TODAY,
+        signedToday: false,
+        ranToday: false,
+        machine: { own: false, configured: false, source: 'none' },
+        totalCredit: 0,
+        credits: null,
+        lastCredit: null,
+      };
+      return json({ status: 'ok', id: account.id, label: account.label, region: 'cn', account });
+    }
+    if (path === '/trae/api/login/claim') {
+      const account = {
+        id: 'trae-login-1',
+        label: 'Trae 新号',
+        lastState: 'new',
+        lastMsg: '扫码登录，尚未运行',
+        lastRun: null,
+        lastOkDate: null,
+        totalSigned: 0,
+        enabled: true,
+        cooldownUntil: 0,
+        failStreak: 0,
+        today: TODAY,
+        signedToday: false,
+        ranToday: false,
+        lastCredit: null,
+        creditVerified: true,
+        plan: null,
+        credits: null,
+        totalCredit: 0,
+        hasKeys: true,
+        hasDevice: true,
+      };
+      return json({ ok: true, id: account.id, label: account.label, account });
+    }
+
+    if (path === '/wb/api/login/start') {
+      return json({ ok: true, state: 'st-e2e', authUrl: 'about:blank', region: 'intl', regionName: '国际版' });
+    }
+    if (path === '/wb/api/login/poll') {
+      state.wbLoginPollCalls++;
+      return json({
+        status: 'ok',
+        id: 'wb-login-1',
+        label: '扫码新号',
+        region: 'intl',
+        account: {
+          id: 'wb-login-1',
+          label: '扫码新号',
+          region: 'intl',
+          regionName: '国际版',
+          lastState: 'new',
+          lastMsg: '尚未运行',
+          lastRun: null,
+          lastOkDate: null,
+          totalSigned: 0,
+          enabled: true,
+          cooldownUntil: 0,
+          failStreak: 0,
+          today: TODAY,
+          signedToday: false,
+          ranToday: false,
+          streak: null,
+          total: null,
+          lastCredit: null,
+          credits: null,
+          creditsExpiring: null,
+          creditsExpireDate: null,
+        },
+      });
+    }
+
+    if (path === '/mm/api/login/start') {
+      return json({
+        ok: true,
+        nonce: 'mm-nonce-e2e',
+        region: 'cn',
+        regionName: '国内版',
+        authUrl: 'about:blank',
+        userCode: 'ABCD-EFGH',
+        expiresIn: 600,
+        interval: 5,
+      });
+    }
+    if (path === '/mm/api/login/poll') {
+      state.mmLoginPollCalls++;
+      return json({
+        status: 'ok',
+        id: 'mm-login-1',
+        label: 'MiniMax 新号',
+        region: 'cn',
+        account: {
+          id: 'mm-login-1',
+          label: 'MiniMax 新号',
+          region: 'cn',
+          regionName: '国内版',
+          lastState: 'new',
+          lastMsg: '授权完成，尚未运行',
+          lastRun: null,
+          lastOkDate: null,
+          totalSigned: 0,
+          enabled: true,
+          cooldownUntil: 0,
+          failStreak: 0,
+          today: TODAY,
+          signedToday: false,
+          ranToday: false,
+          streak: null,
+          dayNo: null,
+          lastCredit: null,
+          totalCredit: 0,
+          tokenExpiresAt: 0,
+        },
+      });
+    }
+
+    if (path === '/doubao/api/rename') {
+      state.lastDbRename = body;
+      // 故意不更新 dbAccounts，模拟 KV 列表最终一致：改名后立刻拉列表仍是旧备注
+      return json({ ok: true, id: body.id, label: body.label });
+    }
+    if (path === '/doubao/api/mode') {
+      state.dbModeBody = body;
+      const acct = (state.dbAccounts || []).find((a) => a.id === body.id);
+      if (acct) acct.autoClaim = body.autoClaim === true;
+      return json({ ok: true, id: body.id, autoClaim: body.autoClaim === true });
+    }
+    if (path === '/doubao/api/add') {
+      state.dbAddBody = body;
+      const label = (body && body.label) || '豆包 Cookie 新号';
+      const account = {
+        id: 'db-cookie-1',
+        label,
+        kind: (body && body.kind) || 'doubao',
+        kindName: '豆包工作',
+        autoClaim: false,
+        lastState: 'new',
+        lastMsg: '已添加，尚未运行',
+        lastRun: null,
+        lastOkDate: null,
+        totalSigned: 0,
+        enabled: true,
+        cooldownUntil: 0,
+        failStreak: 0,
+        today: TODAY,
+        signedToday: false,
+        ranToday: false,
+        streak: null,
+        total: null,
+        lastCredit: null,
+        totalCredit: 0,
+        credits: null,
+        creditsExpiring: null,
+        creditsExpireDate: null,
+      };
+      return json({ ok: true, account });
+    }
+    if (path === '/doubao/api/login/sms/send') {
+      state.dbSmsSendBody = body;
+      return json({
+        ok: true,
+        nonce: 'db-sms-nonce-e2e',
+        retryAfter: 60,
+        mobileMasked: '186****6392',
+        expiresIn: 600,
+        message: '验证码已发送，请查收短信',
+      });
+    }
+    if (path === '/doubao/api/login/sms/verify') {
+      state.dbSmsVerifyBody = body;
+      const label = (state.dbSmsSendBody && state.dbSmsSendBody.label) || '豆包短信新号';
+      const account = {
+        id: 'db-sms-1',
+        label,
+        kind: (state.dbSmsSendBody && state.dbSmsSendBody.kind) || 'doubao',
+        kindName: '豆包工作',
+        autoClaim: false,
+        lastState: 'new',
+        lastMsg: '已添加，尚未运行',
+        lastRun: null,
+        lastOkDate: null,
+        totalSigned: 0,
+        enabled: true,
+        cooldownUntil: 0,
+        failStreak: 0,
+        today: TODAY,
+        signedToday: false,
+        ranToday: false,
+        streak: null,
+        total: null,
+        lastCredit: null,
+        totalCredit: 0,
+        credits: null,
+        creditsExpiring: null,
+        creditsExpireDate: null,
+      };
+      return json({ ok: true, id: account.id, label: account.label, kind: account.kind, account });
+    }
+
+    if (path === '/doubao/api/login/qr/start') {
+      state.dbQrStartBody = body;
+      return json({
+        ok: true,
+        nonce: 'db-nonce-e2e',
+        qrImage: 'data:image/png;base64,AAAA',
+        interval: 1500,
+        expiresIn: 240,
+        message: '请用手机「豆包」App 扫码并确认登录',
+      });
+    }
+    if (path === '/doubao/api/login/qr/poll') {
+      state.dbQrPollCalls++;
+      if (state.dbQrPollCalls === 1) {
+        return json({ status: 'scanned', message: '已扫码，请在手机上确认登录' });
+      }
+      const label = (state.dbQrStartBody && state.dbQrStartBody.label) || '豆包扫码新号';
+      const account = {
+        id: 'db-login-1',
+        label,
+        kind: (state.dbQrStartBody && state.dbQrStartBody.kind) || 'doubao',
+        kindName: '豆包工作',
+        autoClaim: false,
+        lastState: 'new',
+        lastMsg: '已添加，尚未运行',
+        lastRun: null,
+        lastOkDate: null,
+        totalSigned: 0,
+        enabled: true,
+        cooldownUntil: 0,
+        failStreak: 0,
+        today: TODAY,
+        signedToday: false,
+        ranToday: false,
+        streak: null,
+        total: null,
+        lastCredit: null,
+        totalCredit: 0,
+        credits: null,
+        creditsExpiring: null,
+        creditsExpireDate: null,
+      };
+      return json({ status: 'ok', id: account.id, label: account.label, kind: account.kind, account });
+    }
+
+    if (path === '/wb/api/import') {
+      state.lastWbImport = body;
+      return json({
+        ok: true,
+        id: 'wb-new',
+        label: body.label || '导入号',
+        region: 'intl',
+        regionName: '国际版',
+        domain: body.domain || 'www.workbuddy.ai',
+      });
     }
 
     if (path === '/trae/api/enable') {
@@ -209,6 +524,52 @@ test('登录后加载列表：搜索与分页可用，事件委托不丢', async
   expect(errors).toEqual([]);
 });
 
+test('搜索支持中文状态、地区与类型文案', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.accounts = [
+    { ...traeAccount(0), label: '失败号', lastState: 'error', lastMsg: '上游 5xx', ranToday: true },
+    { ...traeAccount(1), label: '成功号', signedToday: true, lastState: 'checked' },
+  ];
+  state.wbAccounts = [
+    {
+      id: 'wb-cn', label: '国内号', region: 'cn', regionName: '国内版', lastState: 'new',
+      lastMsg: '尚未运行', lastRun: null, lastOkDate: null, totalSigned: 0, enabled: true,
+      cooldownUntil: 0, failStreak: 0, today: TODAY, signedToday: false, ranToday: false,
+      streak: null, total: null, lastCredit: null, credits: null,
+      creditsExpiring: null, creditsExpireDate: null,
+    },
+    {
+      id: 'wb-intl', label: '国际号', region: 'intl', regionName: '国际版', lastState: 'new',
+      lastMsg: '尚未运行', lastRun: null, lastOkDate: null, totalSigned: 0, enabled: true,
+      cooldownUntil: 0, failStreak: 0, today: TODAY, signedToday: false, ranToday: false,
+      streak: null, total: null, lastCredit: null, credits: null,
+      creditsExpiring: null, creditsExpireDate: null,
+    },
+  ];
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(2);
+
+  await page.fill('[data-search="trae"]', '已签');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(1);
+  await expect(page.locator('#list-trae')).toContainText('成功号');
+  await page.fill('[data-search="trae"]', '失败');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(1);
+  await expect(page.locator('#list-trae')).toContainText('失败号');
+  await page.fill('[data-search="trae"]', '');
+
+  await page.click('.tab[data-tab="wb"]');
+  await expect(page.locator('#list-wb tbody tr')).toHaveCount(2);
+  await page.fill('[data-search="wb"]', '国内版');
+  await expect(page.locator('#list-wb tbody tr')).toHaveCount(1);
+  await expect(page.locator('#list-wb')).toContainText('国内号');
+  await page.fill('[data-search="wb"]', '国际版');
+  await expect(page.locator('#list-wb tbody tr')).toHaveCount(1);
+  await expect(page.locator('#list-wb')).toContainText('国际号');
+  expect(errors).toEqual([]);
+});
+
 test('行内开关、右键菜单改名与删除在重渲染后仍然可用', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
@@ -256,6 +617,9 @@ test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) 
   await page.click('[data-run="trae"]');
   await expect.poll(() => state.runCalls).toBe(1);
   await expect(page.locator('#toast')).toContainText('Trae：新签 1 个');
+  // 执行完成后按钮仍保留图标且文字恢复
+  await expect(page.locator('[data-run="trae"] svg')).toHaveCount(1);
+  await expect(page.locator('[data-run="trae"]')).toContainText('立即签到');
 
   // 通知弹窗打开/关闭
   await page.click('#notifyOpen');
@@ -268,6 +632,8 @@ test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) 
   await expect(page.locator('#panel-stats')).toBeVisible();
   await expect(page.locator('#statBody')).toContainText('区间合计');
   await expect(page.locator('#cntStats')).toHaveText('21/21');
+  // 今日 10 分：y 轴上限应为 15 而不是多加一档变成 20
+  await expect(page.locator('#statBody .chart-wrap svg')).toContainText('15');
   expect(errors).toEqual([]);
 });
 
@@ -295,6 +661,32 @@ test('排序作用于全量数据：降序时第 2 页的最新账号排到第 1
   expect(errors).toEqual([]);
 });
 
+test('「本次」列按到账积分排序且升序/降序生效', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.accounts = [
+    { ...traeAccount(0), label: '无到账', signedToday: false, lastState: 'new', lastMsg: '', lastCredit: null },
+    { ...traeAccount(1), label: '一百', signedToday: true, lastState: 'checked', lastCredit: 100 },
+    { ...traeAccount(2), label: '五十', signedToday: true, lastState: 'checked', lastCredit: 50 },
+  ];
+  await page.goto('/');
+  const rows = page.locator('#list-trae tbody tr');
+  await expect(rows).toHaveCount(3);
+
+  const th = page.locator('#list-trae th.sortable[data-sort="gain"]');
+  await th.click();
+  await expect(rows.nth(0)).toContainText('无到账');
+  await expect(rows.nth(1)).toContainText('五十');
+  await expect(rows.nth(2)).toContainText('一百');
+
+  await th.click();
+  await expect(rows.nth(0)).toContainText('一百');
+  await expect(rows.nth(1)).toContainText('五十');
+  await expect(rows.nth(2)).toContainText('无到账');
+  expect(errors).toEqual([]);
+});
+
 test('移动端可以用下拉框排序（表头在窄屏时被隐藏）', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
@@ -314,15 +706,35 @@ test('移动端可以用下拉框排序（表头在窄屏时被隐藏）', async
   expect(errors).toEqual([]);
 });
 
+test('全部签到走后台任务 202 + 轮询进度，完成后恢复按钮并展示汇总', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+
+  await page.click('#runAll');
+  await expect.poll(() => state.jobPolls || 0).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('#toast')).toContainText('全部签到完成：新签 1 个');
+  await expect(page.locator('#runAll')).toBeEnabled();
+  await expect(page.locator('#runAll .btn-label')).toHaveText('全部签到');
+  expect(errors).toEqual([]);
+});
+
 test('可访问性：关闭按钮、输入框与对话框都有可读名称，登录区是真正的表单', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   await installMocks(page);
   await page.goto('/');
 
-  // 跳转链接 + main 地标
+  // 跳转链接 + main 地标（登录后可见，且有 tab/tabpanel 语义与初始 aria-current）
   await expect(page.locator('a.skip')).toHaveCount(1);
+  expect(await page.locator('a.skip').getAttribute('hidden')).toBeNull();
   await expect(page.locator('main#mainView')).toHaveCount(1);
+  await expect(page.locator('.tab[data-tab="trae"]')).toHaveAttribute('role', 'tab');
+  await expect(page.locator('.tab[data-tab="trae"]')).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('#panel-trae')).toHaveAttribute('role', 'tabpanel');
+  await expect(page.locator('#wbQrStatus')).toHaveAttribute('role', 'status');
 
   // 通知弹窗里的关闭按钮与输入框
   await page.click('#notifyOpen');
@@ -403,6 +815,16 @@ test('移动端 375px：表格不撑破视口，批量操作栏可滚动', async
   await page.locator('input[data-sel]').first().check();
   await expect(page.locator('#bulkBar-trae')).toBeVisible();
   await expect(page.locator('#bulkCnt-trae')).toContainText('已选 1');
+  // 移动端卡片标题样式落在备注单元格（而不是复选框列）
+  const labStyle = await page.evaluate(() => {
+    const td = globalThis.document.querySelector('#list-trae td.labcell');
+    const cs = globalThis.window.getComputedStyle(td);
+    const before = globalThis.window.getComputedStyle(td, '::before');
+    return { border: cs.borderBottomWidth, fontSize: cs.fontSize, beforeDisplay: before.display };
+  });
+  expect(labStyle.border).toBe('1px');
+  expect(labStyle.fontSize).toBe('14px');
+  expect(labStyle.beforeDisplay).toBe('none');
   expect(errors).toEqual([]);
 });
 
@@ -426,6 +848,333 @@ test('桌面侧边栏可收起为图标栏，并在刷新后保持选择', async
 
   await page.click('#sidebarCollapse');
   await expect(page.locator('#app')).toHaveAttribute('data-sidebar', 'expanded');
+  expect(errors).toEqual([]);
+});
+
+test('WorkBuddy 扫码成功后列表立即显示新账号，不受 KV 列表缓存延迟影响', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('popup', (p) => p.close().catch(() => {}));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="wb"]');
+  await expect(page.locator('#list-wb .empty')).toBeVisible();
+
+  // 模拟扫码登录成功，但 KV 列表随后仍旧返回空数组（最终一致延迟）
+  await page.click('#wbQr');
+  await expect(page.locator('#list-wb tbody tr')).toHaveCount(1, { timeout: 8000 });
+  await expect(page.locator('#list-wb')).toContainText('扫码新号');
+  await expect(page.locator('#list-wb')).toContainText('国际版');
+  expect(state.wbLoginPollCalls).toBeGreaterThan(0);
+  expect(state.wbAccounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
+  expect(errors).toEqual([]);
+});
+
+test('WorkBuddy 国际版令牌导入表单可提交并清空', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="wb"]');
+  await expect(page.locator('#panel-wb')).toBeVisible();
+
+  await page.fill('#wbImpLabel', '导入测试');
+  await page.fill('#wbImpUid', 'uid-e2e');
+  await page.fill('#wbImpToken', 'rt-e2e');
+  await page.fill('#wbImpDomain', 'www.workbuddy.ai');
+  await page.click('#wbImport');
+
+  await expect.poll(() => state.lastWbImport).toEqual({
+    label: '导入测试',
+    uid: 'uid-e2e',
+    refreshToken: 'rt-e2e',
+    domain: 'www.workbuddy.ai',
+  });
+  await expect(page.locator('#wbImpUid')).toHaveValue('');
+  await expect(page.locator('#wbImpToken')).toHaveValue('');
+  await expect(page.locator('#wbImport')).toHaveText('导入国际版账号');
+  expect(errors).toEqual([]);
+});
+
+test('Qoder 授权成功后列表立即显示新账号，不受 KV 列表缓存延迟影响', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('popup', (p) => p.close().catch(() => {}));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="qoder"]');
+  await expect(page.locator('#panel-qoder')).toBeVisible();
+  await expect(page.locator('#list-qoder .empty')).toBeVisible();
+
+  await page.click('#qoderAddCn');
+  await expect(page.locator('#list-qoder tbody tr')).toHaveCount(1, { timeout: 8000 });
+  await expect(page.locator('#list-qoder')).toContainText('Qoder 新号');
+  expect(state.qoderLoginPollCalls).toBeGreaterThan(0);
+  expect(state.qoderAccounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
+  expect(errors).toEqual([]);
+});
+
+test('Trae 粘贴回调绑定成功后列表立即显示新账号，不受 KV 列表缓存延迟影响', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.accounts = [];
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await expect(page.locator('#list-trae .empty')).toBeVisible();
+
+  await page.fill('#traeQrUrl', 'http://127.0.0.1:17388/?authCode=code-e2e&loginTraceID=trace-e2e');
+  await page.click('#traeQrClaim');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(1, { timeout: 8000 });
+  await expect(page.locator('#list-trae')).toContainText('Trae 新号');
+  expect(state.accounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
+  expect(errors).toEqual([]);
+});
+
+test('备份弹窗内打开的确认框显示在最上层且可点击，关闭后焦点回到触发按钮', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('#backupOpen');
+  await expect(page.locator('#backupModal')).toBeVisible();
+
+  await page.click('#rekeyBtn');
+  await expect(page.locator('#uiModal')).toBeVisible();
+  await expect(page.locator('#uiModalText')).toContainText('将把 1 条记录');
+  // 确认框必须在最上层：其确定按钮位置命中的元素属于 #uiModal
+  const onTop = await page.evaluate(() => {
+    const btn = globalThis.document.getElementById('uiModalOk');
+    const r = btn.getBoundingClientRect();
+    const el = globalThis.document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !!(el && el.closest('#uiModal'));
+  });
+  expect(onTop).toBe(true);
+  // 焦点应位于确认框内
+  const focusInUi = await page.evaluate(() => !!(globalThis.document.activeElement && globalThis.document.activeElement.closest('#uiModal')));
+  expect(focusInUi).toBe(true);
+
+  // Esc 只关闭最上层的确认框，父弹窗仍在，焦点回到触发按钮
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#uiModal')).toBeHidden();
+  await expect(page.locator('#backupModal')).toBeVisible();
+  await expect(page.locator('#rekeyBtn')).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test('MiniMax Code 设备码授权成功后列表立即显示账号', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('popup', (p) => p.close().catch(() => {}));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="mm"]');
+  await expect(page.locator('#panel-mm')).toBeVisible();
+  await expect(page.locator('#list-mm .empty')).toBeVisible();
+
+  await page.click('#mmAdd');
+  await expect(page.locator('#mmQrStatus')).toContainText('ABCD-EFGH');
+  await expect(page.locator('#list-mm tbody tr')).toHaveCount(1, { timeout: 10000 });
+  await expect(page.locator('#list-mm')).toContainText('MiniMax 新号');
+  await expect(page.locator('#list-mm')).toContainText('国内版');
+  expect(state.mmLoginPollCalls).toBeGreaterThan(0);
+  expect(state.mmAccounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
+  expect(errors).toEqual([]);
+});
+
+test('备注编辑期间后台刷新不丢数据：编辑结束后自动补渲染', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.accounts = [{ ...traeAccount(1), id: 'a1', label: '旧名' }];
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(1);
+
+  await page.click('.pen[data-rename="trae|a1"]');
+  await expect(page.locator('#list-trae .lab-edit')).toBeVisible();
+  await page.fill('#list-trae .lab-edit', '新名');
+
+  // 编辑中后台刷新带来新数据（改名 + 新增账号）：此刻不能打断输入
+  state.accounts = [
+    { ...traeAccount(1), id: 'a1', label: '后台更新名' },
+    { ...traeAccount(2), id: 'a2', label: '新增号' },
+  ];
+  await page.evaluate(() => globalThis.load('trae'));
+  await expect(page.locator('#list-trae .lab-edit')).toBeVisible();
+  await expect(page.locator('#list-trae .lab-edit')).toHaveValue('新名');
+
+  // 取消编辑后，把被延迟的后台刷新渲染出来，数据不丢
+  await page.press('#list-trae .lab-edit', 'Escape');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(2);
+  await expect(page.locator('#list-trae')).toContainText('后台更新名');
+  await expect(page.locator('#list-trae')).toContainText('新增号');
+  expect(errors).toEqual([]);
+});
+
+test('豆包修改备注实时生效，且编辑中后台刷新不打断输入', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.dbAccounts = [{
+    id: 'db-rename-1',
+    label: '旧备注',
+    kind: 'work',
+    kindName: '豆包工作',
+    autoClaim: false,
+    lastState: 'new',
+    lastMsg: '已添加，尚未运行',
+    lastRun: null,
+    lastOkDate: null,
+    totalSigned: 0,
+    enabled: true,
+    cooldownUntil: 0,
+    failStreak: 0,
+    today: TODAY,
+    signedToday: false,
+    ranToday: false,
+    streak: null,
+    total: null,
+    lastCredit: null,
+    totalCredit: 0,
+    credits: null,
+  }];
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="doubao"]');
+  await expect(page.locator('#list-doubao')).toContainText('旧备注');
+
+  await page.click('.pen[data-rename="doubao|db-rename-1"]');
+  await expect(page.locator('#list-doubao .lab-edit')).toBeVisible();
+  // 模拟后台定时刷新：编辑中的输入框不能被列表重绘冲掉
+  await page.evaluate(() => globalThis.load('doubao'));
+  await expect(page.locator('#list-doubao .lab-edit')).toBeVisible();
+
+  await page.fill('#list-doubao .lab-edit', '新备注');
+  await page.press('#list-doubao .lab-edit', 'Enter');
+  await expect.poll(() => state.lastDbRename).toEqual({ id: 'db-rename-1', label: '新备注' });
+  // 列表接口仍返回旧备注（KV 延迟），本地要立即显示新备注
+  await expect(page.locator('#list-doubao')).toContainText('新备注');
+  await expect(page.locator('#list-doubao')).not.toContainText('旧备注');
+
+  // 再次手动刷新列表，服务端仍是旧值，本地覆盖仍要保住新备注
+  await page.click('[data-refresh="doubao"]');
+  await expect(page.locator('#list-doubao')).toContainText('新备注');
+  expect(errors).toEqual([]);
+});
+
+test('豆包账号菜单可以开启自动领取', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.dbAccounts = [{
+    id: 'db-1',
+    label: '豆包自动',
+    kind: 'work',
+    kindName: '豆包工作',
+    autoClaim: false,
+    lastState: 'available',
+    lastMsg: '今日可领取 +200 额度；该账号未开启自动领取',
+    lastRun: `${TODAY}T08:00:00 +08:00`,
+    lastOkDate: null,
+    totalSigned: 0,
+    enabled: true,
+    cooldownUntil: 0,
+    failStreak: 0,
+    today: TODAY,
+    signedToday: false,
+    ranToday: true,
+    lastCredit: 200,
+    totalCredit: 0,
+    credits: null,
+  }];
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="doubao"]');
+  await expect(page.locator('#list-doubao')).toContainText('豆包自动');
+  const toggleIcon = await page.locator('[data-mode="db-1"] svg').boundingBox();
+  expect(toggleIcon.width).toBeLessThanOrEqual(14);
+  expect(toggleIcon.height).toBeLessThanOrEqual(14);
+  await page.click('[data-more="doubao|db-1"]');
+  await expect(page.locator('#ctxMenu')).toBeVisible();
+  await expect(page.locator('#ctxAuto')).toBeVisible();
+  await expect(page.locator('#ctxAutoText')).toHaveText('开启自动领取');
+  await page.click('#ctxAuto');
+  await expect(page.locator('#uiModal')).toBeVisible();
+  await page.click('#uiModalOk');
+  await expect.poll(() => state.dbModeBody).toEqual({ id: 'db-1', autoClaim: true });
+  await expect(page.locator('[data-one="doubao|db-1|0"]')).toContainText('签到');
+  expect(errors).toEqual([]);
+});
+
+test('豆包粘贴 Cookie 添加成功后列表立即显示新账号', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="doubao"]');
+  await expect(page.locator('#panel-doubao')).toBeVisible();
+  await page.fill('#dbLabel', 'Cookie 测试');
+  await page.selectOption('#dbKind', 'work');
+  await page.fill('#dbCookie', 'sessionid=sid-cookie-e2e; sessionid_ss=sid-cookie-e2e');
+  await page.click('#dbAdd');
+  await expect(page.locator('#list-doubao')).toContainText('Cookie 测试', { timeout: 10000 });
+  expect(state.dbAddBody).toEqual({
+    label: 'Cookie 测试',
+    kind: 'work',
+    cookie: 'sessionid=sid-cookie-e2e; sessionid_ss=sid-cookie-e2e',
+    autoClaim: false,
+  });
+  expect(errors).toEqual([]);
+});
+
+test('豆包短信验证码登录发送验证码并立即保存账号', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="doubao"]');
+  await expect(page.locator('#panel-doubao')).toBeVisible();
+  await page.fill('#dbLabel', '短信测试');
+  await page.selectOption('#dbKind', 'work');
+  await page.fill('#dbPhone', '13800138000');
+  await page.click('#dbSmsSend');
+  await expect(page.locator('#dbSmsBox')).toBeVisible();
+  await expect(page.locator('#dbSmsStatus')).toContainText('验证码已发送');
+  await page.fill('#dbSmsCode', '123456');
+  await page.click('#dbSmsVerify');
+  await expect(page.locator('#list-doubao')).toContainText('短信测试', { timeout: 10000 });
+  await expect(page.locator('#dbSmsStatus')).toContainText('登录成功');
+  expect(state.dbSmsSendBody).toEqual({ mobile: '13800138000', kind: 'work', label: '短信测试', autoClaim: false });
+  expect(state.dbSmsVerifyBody).toEqual({ nonce: 'db-sms-nonce-e2e', code: '123456' });
+  expect(errors).toEqual([]);
+});
+
+test('豆包扫码登录显示二维码并立即保存账号', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="doubao"]');
+  await expect(page.locator('#panel-doubao')).toBeVisible();
+  await page.fill('#dbLabel', '扫码测试');
+  await page.selectOption('#dbKind', 'work');
+  await page.click('#dbQrAdd');
+  await expect(page.locator('#dbQrBox')).toBeVisible();
+  await expect(page.locator('#dbQrImg')).toHaveAttribute('src', 'data:image/png;base64,AAAA');
+  await expect(page.locator('#dbQrImg')).toBeVisible();
+  await expect(page.locator('#dbQrStatus')).toContainText('已扫码', { timeout: 6000 });
+  await expect(page.locator('#list-doubao')).toContainText('扫码测试', { timeout: 10000 });
+  await expect(page.locator('#dbQrStatus')).toContainText('登录成功');
+  expect(state.dbQrStartBody).toEqual({ kind: 'work', label: '扫码测试', autoClaim: false });
+  expect(state.dbQrPollCalls).toBeGreaterThanOrEqual(2);
   expect(errors).toEqual([]);
 });
 

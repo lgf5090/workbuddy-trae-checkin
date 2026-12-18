@@ -23,6 +23,8 @@ jobs:
       - run: find src -name '*.js' -print0 | xargs -0 -n1 node --check
       - run: npm run lint
       - run: npm test
+      - run: npm run test:coverage
+      - run: npm run check:bundle
 
   e2e:
     runs-on: ubuntu-latest

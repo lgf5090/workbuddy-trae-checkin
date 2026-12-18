@@ -21,8 +21,15 @@ function json(data, status = 200, extraHeaders) {
 const MAX_BODY_BYTES = 1024 * 1024;
 
 async function readBody(request, limit = MAX_BODY_BYTES) {
-  const raw = await readRawBounded(request, limit);
-  if (raw === null) return null;
+  const detail = await _readRawBounded(request, limit);
+  if (detail.tooLarge) {
+    const err = new Error('请求体过大（上限 ' + Math.max(1, Math.ceil(limit / 1024)) + 'KB）');
+    err.status = 413;
+    err.expose = true;
+    throw err;
+  }
+  if (!detail.ok) return null;
+  const raw = detail.text;
   try {
     return raw ? JSON.parse(raw) : {};
   } catch {
@@ -32,11 +39,18 @@ async function readBody(request, limit = MAX_BODY_BYTES) {
 
 /** 流式读取原始请求体：超过 limit 立刻中止并返回 null（验签前先算摘要也走这里） */
 async function readRawBounded(request, limit = MAX_BODY_BYTES) {
+  const r = await _readRawBounded(request, limit);
+  return r.ok ? r.text : null;
+}
+
+
+async function _readRawBounded(request, limit = MAX_BODY_BYTES) {
   try {
     const stream = request.body;
     if (!stream || typeof stream.getReader !== 'function') {
       const raw = await request.text();
-      return raw.length > limit ? null : raw;
+      if (raw.length > limit) return { ok: false, tooLarge: true };
+      return { ok: true, text: raw };
     }
     const reader = stream.getReader();
     const chunks = [];
@@ -47,7 +61,7 @@ async function readRawBounded(request, limit = MAX_BODY_BYTES) {
       total += value.byteLength;
       if (total > limit) {
         await reader.cancel().catch(() => {});
-        return null;
+        return { ok: false, tooLarge: true };
       }
       chunks.push(value);
     }
@@ -57,9 +71,9 @@ async function readRawBounded(request, limit = MAX_BODY_BYTES) {
       buf.set(c, off);
       off += c.byteLength;
     }
-    return _dec.decode(buf);
+    return { ok: true, text: _dec.decode(buf) };
   } catch {
-    return null;
+    return { ok: false };
   }
 }
 

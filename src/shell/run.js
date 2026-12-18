@@ -2,38 +2,42 @@
  * 批量执行：单平台 / 全部平台
  */
 import { collectFreshFailures, commitFailureMarks, notifyRun } from '../core/notify.js';
+import { trustedCtx } from '../core/auth.js';
 import { logEvent, recordMetric, redactNotifyError } from '../lib/log.js';
 import { runBudgetMs, runPool } from '../lib/runtime.js';
 import { platformModules } from './env.js';
 
 /** 以内部请求的方式驱动某个平台的 /api/run，拿到它的汇总 */
-async function runPlatform(mod, env, origin, force) {
+async function runPlatform(mod, env, origin, force, deadline = 0, ctx = null) {
   // origin 缺失（刚部署、还没人登录过）时用占位域名走模块内部逻辑；
   // 模块里的自请求会失败并降级为直接执行，不会因为拿不到域名整批失败。
   const base = String(origin || '').trim() || 'http://internal';
   const target = new URL('/api/run' + (force ? '?force=1' : ''), base);
   const req = new Request(target.toString(), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': String(env.ADMIN_TOKEN || '') },
+    headers: { 'Content-Type': 'application/json' },
     body: '{}',
   });
-  const res = await mod.fetch(req, env, { waitUntil() {} });
+  const runEnv = deadline ? { ...env, RUN_DEADLINE: deadline } : env;
+  const res = await mod.fetch(req, runEnv, trustedCtx(ctx));
   const data = await res.json().catch(() => ({ error: 'HTTP ' + res.status }));
   return data;
 }
-async function runAll(env, origin, force, keys = null) {
+async function runAll(env, origin, force, keys = null, opts = {}) {
   const startedAt = Date.now();
   const out = {};
   const all = platformModules(env);
   const picked = keys ? all.filter(([k]) => keys.includes(k)) : all;
-  const deadline = Date.now() + runBudgetMs(env);
-  // 四平台并行（并发 2）：串行时最坏总时长会超过 Cron 的 15 分钟墙钟。
+  // 整轮共享一个截止时间：所有平台都不能超过它（而不是每个平台重新计 240s）。
+  const rawDeadline = Number(opts.deadline);
+  const deadline = Number.isFinite(rawDeadline) && rawDeadline > 0 ? rawDeadline : Date.now() + runBudgetMs(env);
+  // 五平台并行（并发 2）：串行时最坏总时长会超过 Cron 的 15 分钟墙钟。
   const done = await runPool(picked, 2, async ([key, mod, e]) => {
     if (Date.now() >= deadline) {
       return [key, { error: '本次运行时间预算已到，留到下一轮' }];
     }
     try {
-      return [key, await runPlatform(mod, e, origin, force)];
+      return [key, await runPlatform(mod, e, origin, force, deadline, opts.ctx)];
     } catch (err) {
       return [key, { error: err.message || String(err) }];
     }

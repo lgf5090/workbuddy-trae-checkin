@@ -3,6 +3,7 @@
  */
 import { _openRecordWithKeys, masterKeyCandidates } from '../lib/crypto.js';
 import { _dec, _enc, b64decode, b64encode } from '../lib/encoding.js';
+import { runPool } from '../lib/runtime.js';
 import { kvFor, platformModules } from './env.js';
 import { REKEY_PLATFORMS } from './rekey.js';
 
@@ -99,24 +100,29 @@ async function exportAllAccounts(env) {
   const accounts = {};
   for (const [platform, prefix, info] of REKEY_PLATFORMS) {
     const kv = kvFor(env, prefix);
-    const rows = [];
+    const ids = [];
     let cursor;
     do {
       const page = await kv.list({ prefix: 'acct:', cursor });
       for (const k of page.keys) {
         const id = String(k.name || '').slice('acct:'.length);
-        if (!id) continue;
-        const raw = await kv.get('acct:' + id).catch(() => null);
-        if (!raw) continue;
-        try {
-          const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
-          rows.push({ ...opened.obj, id });
-        } catch {
-          /* 解不开的坏记录不导出，避免整包失败 */
-        }
+        if (id) ids.push(id);
       }
       cursor = page.list_complete ? null : page.cursor;
     } while (cursor);
+    const rows = [];
+    // 并发读取+解密（账号多时明显缩短耗时）；坏记录跳过，不影响整包
+    await runPool(ids, 8, async (id) => {
+      const raw = await kv.get('acct:' + id).catch(() => null);
+      if (!raw) return;
+      try {
+        const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
+        rows.push({ ...opened.obj, id });
+      } catch {
+        /* 解不开的坏记录不导出，避免整包失败 */
+      }
+    });
+    rows.sort((a, b) => String(a.id).localeCompare(String(b.id)));
     accounts[platform] = rows;
   }
   return accounts;
@@ -124,7 +130,7 @@ async function exportAllAccounts(env) {
 
 /** 导入账号：按 id 覆盖写入当前 MASTER_KEY，并清掉删除 tombstone；metadata 由列表渐进重建 */
 /** 单次导入最多处理多少条：一次调用里解密 + 重新加密太多条会吃掉 10ms CPU 预算 */
-const IMPORT_BATCH = 100;
+const IMPORT_BATCH = 20;
 
 /**
  * 导入账号。

@@ -6,11 +6,12 @@ import { clipNotifyText, isEmailAddress, isPublicHttpsUrl, nvOpen, nvOpenDetaile
 import { makePlatformKit } from './core/platform-kit.js';
 import { normalizeSelfOrigin, readSelfOriginValue } from './core/self-origin.js';
 import { mergeFailStreak, mergeStatState } from './core/state.js';
-import { _openRecord, _openRecordWithKeys, _sealRecord, hashHex, masterKeyCandidates, oldMasterKeys } from './lib/crypto.js';
+import { _openRecord, _openRecordWithKeys, _sealRecord, hashHex, masterKeyCandidates, md5Hex, oldMasterKeys } from './lib/crypto.js';
 import { readRawBounded } from './lib/http.js';
 import { logEvent, recordMetric, redactNotifyError, sanitizeInspect } from './lib/log.js';
 import { jwtExp, runBatchSize, runBatchTimeoutMs, runBudgetMs, runPool, withKvLock } from './lib/runtime.js';
 import { Qoder } from './platforms/qoder.js';
+import { normalizeQrImage } from './platforms/doubao.js';
 import { Trae } from './platforms/trae.js';
 import { backupPassphraseOk, decryptBackup, encryptBackup, exportAllAccounts, importAllAccounts } from './shell/backup.js';
 import { cronPlatforms } from './shell/cron.js';
@@ -31,6 +32,7 @@ export const __test = {
   tally,
   summarizeResult,
   buildStats,
+  md5Hex,
   _sealRecord,
   _openRecord,
   signSession,
@@ -66,6 +68,7 @@ export const __test = {
   withKvLock,
   cronPlatforms,
   makePlatformKit,
+  normalizeQrImage,
   // 性能缓存测试钩子（只暴露无密钥的内部函数）
   traeImportPrivateKey: Trae.__test.importPrivateKey,
   qoderMachineIdentityFor: Qoder.__test.machineIdentityFor,

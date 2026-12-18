@@ -1,19 +1,20 @@
 /**
- * 统计结果缓存
+ * 统计缓存：按 KV 命名空间隔离（WeakMap），避免不同环境相互影响
  */
-
-/** 统计结果缓存 2 分钟：签到后统计页会被反复打开，不必每次都重读几百个 KV 键。 */
-let cache = { at: 0, key: '', value: null };
-
-/** recordStats 写入时清掉缓存，保证签到后第一次请求拿到最新数据。 */
-export function invalidateStatsCache() {
-  cache = { at: 0, key: '', value: null };
+const _statsCaches = new WeakMap();
+function statsCacheOf(env) {
+  const key = env && env.KV;
+  if (!key) return null;
+  let c = _statsCaches.get(key);
+  if (!c) {
+    c = { at: 0, key: '', value: null };
+    _statsCaches.set(key, c);
+  }
+  return c;
+}
+function invalidateStatsCache(env) {
+  const c = statsCacheOf(env);
+  if (c) { c.at = 0; c.key = ''; c.value = null; }
 }
 
-export function getStatsCache() {
-  return cache;
-}
-
-export function setStatsCache(next) {
-  cache = next;
-}
+export { statsCacheOf, invalidateStatsCache };

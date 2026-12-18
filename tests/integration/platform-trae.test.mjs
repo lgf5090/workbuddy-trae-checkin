@@ -221,8 +221,7 @@ test('Trae claim 只有 HTTP 401 没有业务 code 时也会刷新令牌重试',
 
 test('Trae 账户信息刷新失败时采用并发写入的新令牌', async (t) => {
   const expired = futureJwt({ sub: 'old', exp: Math.floor(Date.now() / 1000) - 3600 });
-  let h;
-  h = await createHarness({
+  const h = await createHarness({
     outbound: async (request) => {
       const u = new URL(request.url);
       if (u.hostname === 'api.trae.com.cn') {

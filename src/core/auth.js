@@ -189,13 +189,26 @@ async function signSession(env, ttlSec = SESSION_TTL, ua = '') {
   const payload = b64urlEncode(_enc.encode(JSON.stringify({ v: 1, iat, exp, sid })));
   const key = await _sessionKey(env);
   const sig = await crypto.subtle.sign('HMAC', key, _enc.encode(payload));
-  // 登记到 KV：TTL 与会话一致，吊销时直接删掉这个键
+  // 登记到 KV：TTL 与会话一致，吊销时直接删掉这个键。
+  // verifySession 要求这条记录存在，登记失败必须让登录失败（不能签发随后必然 401 的会话）。
   if (env.KV) {
     try {
-      await env.KV.put('session:dev:' + sid, JSON.stringify({ iat, exp, ua: String(ua || '').slice(0, 120) }), {
+      const meta = { iat, exp, ua: String(ua || '').slice(0, 120) };
+      await env.KV.put('session:dev:' + sid, JSON.stringify(meta), {
         expirationTtl: ttlSec + 60,
+        metadata: meta,
       });
-    } catch { /* 登记失败不影响登录，只是无法按设备吊销 */ }
+      const cache = sessionDevCacheOf(env);
+      if (cache) {
+        if (cache.size > 512) cache.clear();
+        cache.set(sid, { exp, at: Date.now() });
+      }
+    } catch (e) {
+      const err = new Error('会话登记失败，请稍后重试');
+      err.code = 'SESSION_REGISTER_FAILED';
+      err.cause = e;
+      throw err;
+    }
   }
   return { token: payload + '.' + b64urlEncode(sig), exp, iat, sid };
 }
@@ -241,10 +254,22 @@ async function verifySession(env, token) {
     if (Number(data.exp || 0) <= Date.now()) return false;
     const floor = await sessionFloor(env);
     if (Number(data.iat || 0) < floor) return false;
-    // 按设备吊销：sid 不在 KV 里说明该会话已被单独踢掉
+    // 按设备吊销：sid 不在 KV 里说明该会话已被单独踢掉；命中 15 秒进程内缓存时免读 KV
     if (data.sid && env.KV) {
+      const cache = sessionDevCacheOf(env);
+      const hit = cache && cache.get(String(data.sid));
+      if (hit && hit.exp > Date.now() && Date.now() - hit.at < SESSION_DEV_CACHE_MS) {
+        return true;
+      }
       const alive = await env.KV.get('session:dev:' + data.sid).catch(() => null);
-      if (alive === null) return false;
+      if (alive === null) {
+        if (cache) cache.delete(String(data.sid));
+        return false;
+      }
+      if (cache) {
+        if (cache.size > 512) cache.clear();
+        cache.set(String(data.sid), { exp: Number(data.exp || 0), at: Date.now() });
+      }
     }
     return true;
   } catch {
@@ -408,15 +433,6 @@ function requireCron(request, env) {
   return { ok: true };
 }
 
-/** 平台模块内部的自请求鉴权：只认 ADMIN_TOKEN（模块间用 INTERNAL_SECRET 在网关层换过） */
-function requireAdmin(request, env) {
-  const given =
-    request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
-  if (!safeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
-  return { ok: true };
-}
 
 /** 管理员鉴权 + 按 IP 限流：guardAdmin 只接受会话；内部路径显式 allowInternal。 */
 async function guardAdmin(request, env, { allowInternal = false } = {}) {
@@ -446,4 +462,30 @@ async function guardAdmin(request, env, { allowInternal = false } = {}) {
   return { ok: false, res: json({ error: '登录已失效，请重新登录' }, 401) };
 }
 
-export { LOGIN_GLOBAL_MAX, LOGIN_GLOBAL_WINDOW_SEC, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SEC, SESSION_TTL, _internalKey, _internalKeyCache, _sessionFloor, _sessionKey, _sessionKeyCache, authToken, bodyDigest, checkAdmin, checkLoginRate, clearLoginRate, cookieValue, edgeLoginLimit, expandIpv6, guardAdmin, internalSecret, pbkdf2HmacKey, rateLimitIp, recordLoginFailure, requireAdmin, requireCron, revokeSessions, safeEqual, sessionCookie, sessionFloor, signSelfToken, signSession, verifySelfToken, verifySession };
+
+const MODULE_AUTH = Symbol('module-auth');
+function trustedCtx(ctx) {
+  return {
+    [MODULE_AUTH]: true,
+    waitUntil: (p) => (ctx && typeof ctx.waitUntil === 'function' ? ctx.waitUntil(p) : Promise.resolve(p)),
+    passThroughOnException: () => { if (ctx && typeof ctx.passThroughOnException === 'function') ctx.passThroughOnException(); },
+  };
+}
+
+const _sessionDevCache = new WeakMap();
+const SESSION_DEV_CACHE_MS = 15000;
+function sessionDevCacheOf(env) {
+  if (!env || !env.KV) return null;
+  let m = _sessionDevCache.get(env.KV);
+  if (!m) {
+    m = new Map();
+    _sessionDevCache.set(env.KV, m);
+  }
+  return m;
+}
+function invalidateSessionDev(env, sid) {
+  const m = env && env.KV ? _sessionDevCache.get(env.KV) : null;
+  if (m) m.delete(String(sid || ''));
+}
+
+export { LOGIN_GLOBAL_MAX, LOGIN_GLOBAL_WINDOW_SEC, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SEC, SESSION_TTL, _internalKey, _internalKeyCache, _sessionFloor, _sessionKey, _sessionKeyCache, authToken, bodyDigest, checkAdmin, checkLoginRate, clearLoginRate, cookieValue, edgeLoginLimit, expandIpv6, guardAdmin, internalSecret, pbkdf2HmacKey, rateLimitIp, recordLoginFailure, requireCron, revokeSessions, safeEqual, sessionCookie, sessionFloor, signSelfToken, signSession, verifySelfToken, verifySession, MODULE_AUTH, trustedCtx, invalidateSessionDev };

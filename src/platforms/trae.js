@@ -196,7 +196,7 @@ function importPrivateKey(pem, pubPem) {
 async function ecSign(pem, data, pubPem) {
   const key = await importPrivateKey(pem, pubPem);
   const raw = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, data));
-  let r = bytesToBig(raw.subarray(0, 32));
+  const r = bytesToBig(raw.subarray(0, 32));
   let s = bytesToBig(raw.subarray(32));
   if (s > P256_N >> 1n) s = P256_N - s; // 低 s 归一化
   return b64encode(derSig(bigToBytes(r), bigToBytes(s)));
@@ -505,20 +505,10 @@ const kit = makePlatformKit({
   }),
 });
 
-const sealRecord = kit.sealRecord;
-const openRecord = kit.openRecord;
-const listAccounts = kit.listAccounts;
-const getAccount = kit.getAccount;
-const putAccount = kit.putAccount;
-const findByIndex = kit.findByIndex;
-const handleList = kit.handleList;
-const handleRemove = kit.handleRemove;
-const handleBulkRemove = kit.handleBulkRemove;
-const handleRename = kit.handleRename;
-const handleEnable = kit.handleEnable;
-const handleRun = kit.handleRun;
-const handleRunOne = kit.handleRunOne;
-const handleRunBatch = kit.handleRunBatch;
+const {
+  sealRecord, openRecord, listAccounts, getAccount, putAccount, findByIndex,
+  handleList, handleRemove, handleBulkRemove, handleRename, handleEnable, handleRun, handleRunOne, handleRunBatch,
+} = kit;
 
 /* ------------------------------------------------------------------ */
 /* 时间与账号状态辅助                                                   */
@@ -1287,7 +1277,7 @@ async function completeLogin(env, sess, p) {
   });
   const refreshToken = r.tokens.refreshToken;
   const via = r.tag;
-  let nick = p.name || r.name || '';
+  const nick = p.name || r.name || '';
 
   // 都拿不到就回落到设备后缀，用户可在控制台点「备注」自己改
   const label = String(nick || p.uid || '').trim() || `Trae-${String(sess.deviceId || '').slice(-4)}`;
@@ -1306,7 +1296,9 @@ async function completeLogin(env, sess, p) {
   sess.via = via;
   sess.error = '';
   await putLoginSession(env, sess);
-  return { ok: true, label: acct.label, id: acct.id, via };
+  // 返回完整账号快照：KV 列表读取可能滞后，前端先乐观插入再等列表追平
+  const snapshot = kit.publicAccount(acct, Date.now(), bjDay());
+  return { ok: true, label: acct.label, id: acct.id, via, account: snapshot };
 }
 
 /** 第一步：生成设备身份 + PKCE + 授权链接 */
@@ -1432,7 +1424,7 @@ async function handleLoginClaim(request, env) {
 
   try {
     const r = await completeLogin(env, sess, p);
-    return json({ ok: true, label: r.label, id: r.id, via: r.via });
+    return json({ ok: true, label: r.label, id: r.id, via: r.via, ...(r.account ? { account: r.account } : {}) });
   } catch (e) {
     sess.status = 'error';
     sess.error = e.message;

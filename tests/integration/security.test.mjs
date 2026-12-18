@@ -132,7 +132,7 @@ test('超限请求体被流式截断，不会先读进内存再丢弃', async (t
   } catch {
     status = 'reset';
   }
-  assert.ok(status === 401 || status === 'reset', 'status=' + status);
+  assert.ok(status === 401 || status === 413 || status === 'reset', 'status=' + status);
 
   // 实例仍然健康，后续请求不受影响
   assert.equal((await h.fetch('/health')).status, 200);
@@ -228,7 +228,7 @@ test('有效会话不受 IP 登录锁定影响（防 NAT 连坐 DoS）', async (
 
   // 持有有效会话的请求应正常通过（不被 IP 锁连坐）
   const ok = await h.fetch('/api/ping', {
-    method: 'GET',
+    method: 'POST',
     headers: { ...cookieHeader(cookie) },
   });
   assert.equal(ok.status, 200);

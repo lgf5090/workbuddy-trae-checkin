@@ -131,25 +131,39 @@ async function withKvLock(kv, name, fn, ttlMs = 45000) {
     // 写失败同样按 busy 处理：之前「写失败就继续」会让两个调用方都以为拿到了锁。
     return { ok: false, busy: true };
   }
-  // 回读确认：两个并发调用都写入后，只有最后写入者能读回自己的 token。
-  // KV 最终一致，给两次机会；仍读不到自己的 token 就按 busy 让调用方重试。
-  let mine = false;
-  for (let i = 0; i < 2 && !mine; i++) {
-    try {
-      const raw = await kv.get(key);
-      mine = !!raw && JSON.parse(raw).token === token;
-    } catch {
-      return { ok: false, busy: true };
+  // 回读确认：KV 是最终一致的，put 之后立刻 get 可能仍返回旧的 null（缓存未刷新），
+  // 这是正常现象，不能因此判成 busy —— 否则线上会误报「另一个任务正在处理该账号」，
+  // 而且锁会残留到 TTL 过期（账号锁 5 分钟）。只有读回的值明确属于别的 token，
+  // 才说明并发写者抢到了锁。
+  try {
+    const raw = await kv.get(key);
+    if (raw) {
+      let seen = '';
+      try {
+        seen = String((JSON.parse(raw) || {}).token || '');
+      } catch {
+        seen = '';
+      }
+      if (seen && seen !== token) return { ok: false, busy: true };
     }
-    if (!mine) await new Promise((r) => setTimeout(r, 50));
+  } catch {
+    /* 读回失败按乐观成功处理：锁已经写入，让 finally 负责释放 */
   }
-  if (!mine) return { ok: false, busy: true };
   try {
     return { ok: true, value: await fn() };
   } finally {
     try {
       const raw = await kv.get(key);
-      if (raw && JSON.parse(raw).token === token) await kv.delete(key);
+      let keep = false;
+      if (raw) {
+        try {
+          keep = String((JSON.parse(raw) || {}).token || '') !== token;
+        } catch {
+          keep = false;
+        }
+      }
+      // raw 为 null 很可能是缓存尚未刷新（刚 put 成功），直接尝试删除，避免锁残留 5 分钟
+      if (!keep) await kv.delete(key);
     } catch { /* 释放失败等 TTL 过期 */ }
   }
 }

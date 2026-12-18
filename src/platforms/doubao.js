@@ -3,16 +3,39 @@
  */
 import { UPSTREAM_VERSIONS } from '../config/upstream.js';
 import { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit } from '../core/platform-kit.js';
-import { hashHex } from '../lib/crypto.js';
-import { bjDay } from '../lib/encoding.js';
+import { hashHex, md5Hex } from '../lib/crypto.js';
+import { _enc, b64encode, bjDay, randomHex } from '../lib/encoding.js';
 import { json, readBody } from '../lib/http.js';
 import { friendlyError, sanitizeInspect } from '../lib/log.js';
-import { withKvLock } from '../lib/runtime.js';
+import { fetchWithTimeout, withKvLock } from '../lib/runtime.js';
 
 
 /* ================================================================== */
 /* 模块四：豆包 / 豆包工作 —— Cookie + campaign 查询 / 领取 */
 /* ================================================================== */
+
+const QR_IMAGE_HOSTS = ['byteimg.com', 'douyinpic.com', 'bytedance.com', 'bytecdn.cn', 'doubao.com', 'pstatp.com', 'snssdk.com'];
+
+async function normalizeQrImage(image) {
+  const raw = String(image || '').trim();
+  if (!raw) return '';
+  if (/^data:image\//i.test(raw)) return raw;
+  if (!/^https?:\/\//i.test(raw)) return 'data:image/png;base64,' + raw;
+  let u;
+  try { u = new URL(raw); } catch { throw new Error('二维码地址不合法'); }
+  if (u.protocol !== 'https:') throw new Error('二维码地址必须使用 HTTPS');
+  const host = u.hostname.toLowerCase();
+  if (!QR_IMAGE_HOSTS.some((h) => host === h || host.endsWith('.' + h))) {
+    throw new Error('二维码图片域名不在白名单内');
+  }
+  const res = await fetchWithTimeout(raw, {}, 8000);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!/^image\//.test(ct)) throw new Error('返回内容不是图片');
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (!buf.length || buf.length > 512 * 1024) throw new Error('二维码图片过大或为空');
+  return 'data:' + ct + ';base64,' + b64encode(buf);
+}
 
 const Doubao = (() => {
 const BASE = 'https://www.doubao.com';
@@ -25,9 +48,16 @@ const EP = {
 const V3_GROUP = 'pc_incentive_task_mvp_v3';
 const CLIENT_VERSION = UPSTREAM_VERSIONS.doubao.client;
 const RUNTIME_VERSION = UPSTREAM_VERSIONS.doubao.runtime;
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36';
+const CHROMIUM_VERSION = UPSTREAM_VERSIONS.doubao.chromium;
+const DOUBAO_AID = UPSTREAM_VERSIONS.doubao.aid;
+const CHANNEL = UPSTREAM_VERSIONS.doubao.channel;
+const VERSION_CODE = UPSTREAM_VERSIONS.doubao.versionCode;
+// 桌面端活动页按 UA 里是否带 SamanthaDoubao 判定客户端环境；缺了可能被 UI 拦或风控
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/' +
+  CHROMIUM_VERSION + ' Safari/537.36 SamanthaDoubao/' + CLIENT_VERSION;
 const COOLDOWN_MIN = 30;
-const OFFICIAL_CODE = 710010702;   // 需要官方活动页 SDK；继续重试只会浪费当天机会
+const OFFICIAL_CODE = 710010702;   // 每日开放窗口未到 / 请求风控拒绝 / 旧请求缺参，统一视为可重试
+const OFFICIAL_RETRY_MS = 10 * 60 * 1000; // 710010702 最少隔 10 分钟再试，避免反复提交消耗当天机会
 
 /* ---------------- 加密 / 账号存储：委托共享管道 ---------------- */
 
@@ -67,19 +97,10 @@ const kit = makePlatformKit({
   }),
 });
 
-const listAccounts = kit.listAccounts;
-const getAccount = kit.getAccount;
-const putAccount = kit.putAccount;
-const publicAccount = kit.publicAccount;
-const findByIndex = kit.findByIndex;
-const handleList = kit.handleList;
-const handleRemove = kit.handleRemove;
-const handleBulkRemove = kit.handleBulkRemove;
-const handleRename = kit.handleRename;
-const handleEnable = kit.handleEnable;
-const handleRun = kit.handleRun;
-const handleRunOne = kit.handleRunOne;
-const handleRunBatch = kit.handleRunBatch;
+const {
+  listAccounts, getAccount, putAccount, publicAccount, findByIndex,
+  handleList, handleRemove, handleBulkRemove, handleRename, handleEnable, handleRun, handleRunOne, handleRunBatch,
+} = kit;
 
 /* ---------------- Cookie ---------------- */
 
@@ -101,35 +122,54 @@ const hasSession = (pairs) => !!(pairs.sessionid || pairs.sessionid_ss);
 
 /* ---------------- HTTP ---------------- */
 
+/**
+ * 每个账号一套稳定的数字设备号。
+ * 官方客户端 query 的 device_id / fp=verify_<device_id> 必须是数字；
+ * 历史记录里可能存过 verify_ 前缀或自定义串，这类值直接忽略，按 sessionid 确定性派生，
+ * 避免多个账号共用同一设备身份。
+ */
+function derivedDeviceId(acct) {
+  const saved = String(acct.deviceId || '').trim();
+  if (/^\d{8,21}$/.test(saved)) return saved;
+  const pairs = parseCookie(acct.cookie).pairs;
+  const seed = pairs.sessionid || pairs.sessionid_ss || String(acct.id || 'doubao-anon');
+  const hex = md5Hex('doubao-device:' + seed);
+  let digits = '';
+  for (const ch of hex) {
+    digits += String(parseInt(ch, 16) % 10);
+    if (digits.length >= 16) break;
+  }
+  return digits.padStart(16, '0');
+}
+
 function queryParams(acct) {
+  const deviceId = derivedDeviceId(acct);
   const p = new URLSearchParams({
-    aid: '1044603',
-    real_aid: '1044603',
+    version_code: VERSION_CODE,
+    language: 'zh',
     device_platform: 'web',
-    version_code: '20800',
-    samantha_web: '1',
-    web_platform: 'desktop',
     doubao_device_platform: 'desktop',
-    client_platform: 'pc_client',
+    aid: DOUBAO_AID,
+    real_aid: DOUBAO_AID,
     pkg_type: 'release_version',
-    runtime: 'web',
-    runtime_version: RUNTIME_VERSION,
+    device_id: deviceId,
     // 版本号统一取当前常量：账号记录里的旧 clientVersion 只是历史残留，
     // 继续沿用会让升级后的 UPSTREAM_VERSIONS 对老账号永远不生效。
     pc_version: CLIENT_VERSION,
     doubao_pc_version: CLIENT_VERSION,
-    'use-olympus-account': '1',
-    language: 'zh',
     region: 'CN',
     sys_region: 'CN',
+    samantha_web: '1',
+    web_platform: 'desktop',
+    'use-olympus-account': '1',
+    runtime: 'web',
+    runtime_version: RUNTIME_VERSION,
+    client_platform: 'pc_client',
+    chromium_version: CHROMIUM_VERSION,
+    channel: CHANNEL,
+    fp: 'verify_' + deviceId,
   });
-  if (acct.deviceId) {
-    p.set('device_id', acct.deviceId);
-    p.set('fp', 'verify_' + acct.deviceId);
-  } else if (acct.fingerprint) {
-    p.set('fp', acct.fingerprint);
-  }
-  if (acct.webId) p.set('web_id', acct.webId);
+  if (acct.webId && /^\d{8,21}$/.test(String(acct.webId).trim())) p.set('web_id', String(acct.webId).trim());
   return p;
 }
 
@@ -238,15 +278,21 @@ function collectTasks(value, group, out = [], depth = 0) {
       if (!item) continue;
       const rowGroup = String(row.campaign_group_code || cur || group).trim();
       const info = row.daily_checkin;
-      const daily = !!(info && typeof info === 'object' && typeof info.checked_in_today === 'boolean');
-      const checked = daily && info.checked_in_today === true;
-      const reward = daily && info.reward && typeof info.reward === 'object' ? info.reward : null;
+      const taskKind = String(row.task_kind || '').trim();
+      const isDailySignin = item === 'daily_signin' || taskKind === 'daily_signin';
+      const hasDailyInfo = !!(info && typeof info === 'object' && typeof info.checked_in_today === 'boolean');
+      // 2026-11 起部分返回只带 task_status 不带 daily_checkin；
+      // 两种口径都认，避免把「能签」误判成「没有签到任务」。
+      const daily = hasDailyInfo || (isDailySignin && row.task_status !== undefined && row.task_status !== null);
+      const taskStatus = row.task_status !== undefined && row.task_status !== null ? Number(row.task_status) : null;
+      const checked = daily && (hasDailyInfo ? info.checked_in_today === true : taskStatus === 3);
+      const reward = hasDailyInfo && info.reward && typeof info.reward === 'object' ? info.reward : null;
       const summaries = Array.isArray(row.reward_summaries) ? row.reward_summaries[0] : null;
       const rawPoints = (reward && reward.reward_amount) ?? (summaries && summaries.reward_amount) ?? null;
       const nPoints = Number(rawPoints);
       // 缺字段是「不知道」，0 是「到账 0」，别混成一个数
       const points = rawPoints == null || rawPoints === '' || !Number.isFinite(nPoints) ? null : nPoints;
-      const streak = daily ? Number(info.continuous_days ?? 0) || 0 : 0;
+      const streak = daily ? Number((hasDailyInfo && info.continuous_days) ?? 0) || 0 : 0;
       const task = {
         key: item,
         group: rowGroup,
@@ -268,19 +314,31 @@ function collectTasks(value, group, out = [], depth = 0) {
   return out;
 }
 
+/**
+ * 读取签到状态。
+ * 豆包电脑版 2.36.x 的活动页直接调 `/alice/ug/campaign/v3/detail/`；
+ * `/alice/user/launch` 在新版里经常返回空 group 或 710010702，不能作为唯一入口，
+ * 否则会把正常账号误判成「没有活动」。这里先查 v3 详情，失败再回退 launch 发现活动组。
+ */
 async function probeAccount(acct) {
-  const launch = await fetchLaunch(acct);
-  if (!launch.group) {
-    return {
-      ok: false,
-      state: 'inactive',
-      msg: '活动组未下发：可能是 Cloudflare 出口 IP 不在中国大陆，或该账号没有活动',
-      group: '',
-      tasks: [],
-    };
+  let group = V3_GROUP;
+  let detail = null;
+  try {
+    detail = await fetchDetail(acct, group);
+  } catch (e) {
+    if (e && (e.state === 'token_dead' || e.state === 'rate')) throw e;
+    let launch = null;
+    try {
+      launch = await fetchLaunch(acct);
+    } catch (le) {
+      if (le && (le.state === 'token_dead' || le.state === 'rate')) throw le;
+      throw e;
+    }
+    if (!launch.group || launch.group === V3_GROUP) throw e;
+    group = launch.group;
+    detail = await fetchDetail(acct, group);
   }
-  const detail = await fetchDetail(acct, launch.group);
-  const tasks = collectTasks(detail.json?.data || detail.json, launch.group).filter((t) => t.daily);
+  const tasks = collectTasks(detail.json?.data || detail.json, group).filter((t) => t.daily);
   if (!tasks.length) {
     const raw = JSON.stringify(detail.json || {});
     const looksLikeCampaign = /campaign|task|milestone/i.test(raw);
@@ -289,8 +347,8 @@ async function probeAccount(acct) {
       state: 'inactive',
       msg: looksLikeCampaign
         ? '活动详情结构未识别：接口返回了 campaign 数据，但没有每日签到字段'
-        : '没有每日签到任务：豆包工作/企业号通常没有，或活动未投放',
-      group: launch.group,
+        : '当前账号没有每日签到任务（活动未投放，或飞书企业号不参与）',
+      group,
       tasks,
     };
   }
@@ -299,7 +357,7 @@ async function probeAccount(acct) {
       ok: false,
       state: 'wait',
       msg: '存在多个每日签到任务，已停止自动领取',
-      group: launch.group,
+      group,
       tasks,
     };
   }
@@ -312,7 +370,7 @@ async function probeAccount(acct) {
       : (task.points != null
           ? '今日可领取 +' + task.points + ' 额度'
           : '今日可领取（上游未返回到账额度）'),
-    group: launch.group,
+    group,
     task,
     tasks,
   };
@@ -331,7 +389,12 @@ async function signinOne(env, acct, { force = false } = {}) {
   if (!force && Number(acct.cooldownUntil || 0) > now) {
     return { ...base, state: 'cooldown', msg: '限流冷却中' };
   }
-  // 710010702 / 待确认 当天不再提交，避免重复领取把当天机会耗掉
+  // 710010702 不再锁死整天：只做 10 分钟节流，窗口开放后还能重试
+  if (!force && acct.lastState === 'official' && Number(acct.lastAttemptAt || 0) > 0
+      && now - Number(acct.lastAttemptAt) < OFFICIAL_RETRY_MS) {
+    return { ...base, state: 'official', msg: acct.lastMsg || '签到暂未开放（710010702），稍后重试' };
+  }
+  // 待确认 / 回执业务错误当天不再提交，避免重复领取把当天机会耗掉
   const burnGuard = acct.noClaimDate === today;
 
   let result;
@@ -362,7 +425,7 @@ async function signinOne(env, acct, { force = false } = {}) {
       acct.lastMsg = probe.msg + '；该账号未开启自动领取';
       result = { ...base, state: 'available', msg: acct.lastMsg };
     } else if (burnGuard) {
-      // 保留当天第一次被熔断的真实原因，避免所有情况都显示“需客户端”
+      // 保留当天第一次被熔断的真实原因，避免所有情况都显示「待开放」
       acct.lastState = acct.noClaimState || 'official';
       acct.lastMsg = acct.noClaimMsg || '今天已经提交过领取（或需要电脑版），为避免重复消耗当天机会，不再重试';
       result = { ...base, state: acct.lastState, msg: acct.lastMsg };
@@ -378,12 +441,34 @@ async function signinOne(env, acct, { force = false } = {}) {
       if (cb.rate) throw failError('领取被限流（429），稍后重试', 'rate');
 
       if (cb.code === OFFICIAL_CODE || bizCode === OFFICIAL_CODE) {
-        acct.noClaimDate = today;
-        acct.noClaimState = 'official';
-        acct.noClaimMsg = '领取被拒（710010702）：需要豆包电脑版客户端发起；今天不要再重试，避免作废当天额度';
-        acct.lastState = 'official';
-        acct.lastMsg = acct.noClaimMsg;
-        result = { ...base, state: 'official', msg: acct.lastMsg };
+        // 710010702 不能直接当成「需要客户端 / 今天没戏」：实测它可能是每日开放窗口未到、
+        // 通用风控拒绝或请求参数未对齐。先回读详情确认是否已到账；未到账只做 10 分钟节流，
+        // 不再锁死整天（否则 08:10 的定时任务会把一整天机会直接判没）。
+        let landed = null;
+        try {
+          const again = await fetchDetail(acct, probe.task.group);
+          const rows = collectTasks(again.json?.data || again.json, probe.task.group);
+          const t = rows.find((x) => x.daily && x.key === probe.task.key);
+          if (t && t.checked) landed = t;
+        } catch {
+          /* 回读失败按待重试处理 */
+        }
+        acct.lastAttemptAt = now;
+        acct.noClaimDate = '';
+        acct.noClaimState = '';
+        acct.noClaimMsg = '';
+        if (landed) {
+          acct.lastState = 'already';
+          acct.lastOkDate = today;
+          acct.lastStreak = landed.streak;
+          if (acct.lastCredit == null && landed.points != null) acct.lastCredit = landed.points;
+          acct.lastMsg = '今日已签到' + (landed.streak ? '（连续 ' + landed.streak + ' 天）' : '');
+          result = { ...base, state: 'already', msg: acct.lastMsg };
+        } else {
+          acct.lastState = 'official';
+          acct.lastMsg = '签到暂未开放或请求被风控（710010702）：每日开放时间会漂移，稍后可再试';
+          result = { ...base, state: 'official', msg: acct.lastMsg };
+        }
       } else if (bizCode != null && bizCode !== 0) {
         acct.noClaimDate = today;
         acct.noClaimState = 'error';
@@ -395,6 +480,17 @@ async function signinOne(env, acct, { force = false } = {}) {
         acct.lastState = 'error';
         acct.lastMsg = '领取失败（HTTP ' + claim.status + '）' + (cb.msg ? ' · ' + cb.msg : '');
         result = { ...base, state: 'error', msg: acct.lastMsg };
+      } else if (receipt.checked_in === true && receipt.idempotent === true) {
+        // 幂等命中：今天已经被其它端/前一次提交签过，不能重复累计到账额度
+        const streak = Number(receipt.continuous_days) > 0 ? Number(receipt.continuous_days) : (probe.task.streak || 0);
+        acct.lastState = 'already';
+        acct.lastOkDate = today;
+        acct.lastStreak = streak;
+        acct.lastMsg = '今日已签到（幂等命中）' + (streak ? '（连续 ' + streak + ' 天）' : '');
+        acct.noClaimDate = '';
+        acct.noClaimState = '';
+        acct.noClaimMsg = '';
+        result = { ...base, state: 'already', msg: acct.lastMsg, points: 0 };
       } else if (receipt.checked_in === true) {
         // 回执只代表动作被接受，必须再用详情确认 checked_in_today
         let confirmed = false;
@@ -460,6 +556,551 @@ async function signinOne(env, acct, { force = false } = {}) {
 
 /* ---------------- 对外字段 ---------------- */
 
+
+/* ---------------- 扫码登录：passport 协议（纯 HTTP） ---------------- */
+
+const QR_BASE = BASE;
+const QR_AID = '497858'; // 豆包 Web 端 aid；桌面客户端 aid=582478 裸调缺 ttwid/csrf 会拿不到会话
+const QR_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
+const QR_CSRF = '/passport/safe/csrf_token/';
+const QR_CODE = '/passport/web/get_qrcode/';
+const QR_CHECK = '/passport/web/check_qrconnect/';
+const QR_LOGIN_TTL = 300;
+const QR_EXPIRE_MS = 240000;
+const QR_STATUS = {
+  new: 'waiting', '1': 'waiting', '0': 'waiting',
+  scanning: 'scanned', scanned: 'scanned', '2': 'scanned', '5': 'scanned',
+  confirmed: 'confirmed', success: 'confirmed', '3': 'confirmed', '6': 'confirmed',
+  expired: 'expired', '4': 'expired', '7': 'expired',
+  canceled: 'canceled', cancelled: 'canceled', '8': 'canceled',
+};
+
+function absorbSetCookies(headers, jar) {
+  let list = [];
+  if (typeof headers.getSetCookie === 'function') {
+    list = headers.getSetCookie();
+  } else {
+    const raw = headers.get('set-cookie');
+    if (raw) list = raw.split(/,(?=\s*[^;,=\s]+=)/);
+  }
+  for (const line of list) {
+    const [pair] = String(line).split(';');
+    const i = pair.indexOf('=');
+    if (i <= 0) continue;
+    const k = pair.slice(0, i).trim();
+    const v = pair.slice(i + 1).trim();
+    if (k) jar[k] = v;
+  }
+}
+
+const jarHeader = (jar) => Object.entries(jar || {}).map(([k, v]) => k + '=' + v).join('; ');
+
+async function qrFetch(url, jar, extraHeaders = {}) {
+  const headers = {
+    'user-agent': QR_UA,
+    accept: 'application/json, text/plain, */*',
+    referer: 'https://www.doubao.com/chat/login',
+    origin: 'https://www.doubao.com',
+    ...extraHeaders,
+  };
+  const cookie = jarHeader(jar);
+  if (cookie) headers.cookie = cookie;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+    const res = await fetch(url, { method: 'GET', headers, redirect: 'manual', signal: ctrl.signal });
+    absorbSetCookies(res.headers, jar);
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 手动跟随重定向，逐跳收集 Set-Cookie（sessionid 常挂在中间跳） */
+async function qrGet(url, jar, extraHeaders = {}, { follow = true, maxRedirects = 8 } = {}) {
+  let cur = url;
+  let res;
+  for (let i = 0; i <= maxRedirects; i++) {
+    res = await qrFetch(cur, jar, extraHeaders);
+    const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : '';
+    if (!follow || !loc) break;
+    await res.arrayBuffer().catch(() => null);
+    cur = new URL(loc, cur).toString();
+  }
+  return res;
+}
+
+async function qrReadJson(res) {
+  const text = await res.text();
+  try {
+    return { text, json: text ? JSON.parse(text) : null };
+  } catch {
+    return { text, json: null };
+  }
+}
+
+async function handleQrStart(request, env) {
+  const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+  const kind = body.kind === 'work' ? 'work' : 'doubao';
+  const jar = {};
+  try {
+    // 1. 访问首页暖会话，拿到 ttwid 等基础 Cookie
+    try {
+      const home = await qrGet(QR_BASE + '/', jar, {}, { follow: true, maxRedirects: 5 });
+      await home.arrayBuffer().catch(() => null);
+    } catch { /* 首页失败仍尝试 csrf 端点 */ }
+    // 2. 取 passport CSRF token
+    let csrf = jar.passport_csrf_token || jar.passport_csrf_token_default || '';
+    if (!csrf) {
+      const r = await qrGet(QR_BASE + QR_CSRF + '?aid=' + QR_AID, jar, {}, { follow: true, maxRedirects: 3 });
+      const parsed = await qrReadJson(r);
+      csrf = String(parsed.json?.data?.passport_csrf_token || '');
+      csrf = csrf || jar.passport_csrf_token || jar.passport_csrf_token_default || '';
+    }
+    if (!csrf) return json({ error: '获取豆包登录 CSRF 失败，请稍后重试' }, 502);
+
+    // 3. 出码：next + aid=497858，必须带 csrf 头与全量 Cookie
+    const qrRes = await qrGet(
+      QR_BASE + QR_CODE + '?next=' + encodeURIComponent('https://www.doubao.com') + '&aid=' + QR_AID,
+      jar,
+      { 'x-tt-passport-csrf-token': csrf },
+      { follow: true, maxRedirects: 3 },
+    );
+    const parsed = await qrReadJson(qrRes);
+    const data = parsed.json?.data || {};
+    const token = String(data.token || '');
+    let image = String(data.base64_image || data.qrcode || data.qrcode_url || '');
+    const errCode = data.error_code ?? parsed.json?.error_code ?? 0;
+    if (!qrRes.ok || (errCode !== 0 && errCode !== '0') || !token) {
+      const why = String(data.description || parsed.json?.message || ('HTTP ' + qrRes.status)).slice(0, 160);
+      return json({ error: '获取豆包二维码失败：' + why }, 502);
+    }
+    try {
+      image = await normalizeQrImage(image);
+    } catch (e) {
+      return json({ error: '获取豆包二维码图片失败：' + String((e && e.message) || e) }, 502);
+    }
+    const nonce = randomHex(16);
+    const key = 'login:qr:' + nonce;
+    const sess = {
+      token,
+      csrf,
+      jar,
+      kind,
+      label: String(body.label || '').trim().slice(0, 40),
+      autoClaim: body.autoClaim === true,
+      expiresAt: Date.now() + QR_EXPIRE_MS,
+      interval: 1500,
+    };
+    await env.DOUBAO_KV.put(key, await kit.sealRecord(env, sess, key), { expirationTtl: QR_LOGIN_TTL });
+    return json({
+      ok: true,
+      nonce,
+      qrImage: image,
+      interval: 1500,
+      expiresIn: Math.floor(QR_EXPIRE_MS / 1000),
+      message: '请用手机「豆包」App 扫码并确认登录',
+    });
+  } catch (e) {
+    return json({ error: e.message || String(e) }, 502);
+  }
+}
+
+async function handleQrPoll(request, env) {
+  const url = new URL(request.url);
+  const nonce = String(url.searchParams.get('nonce') || '').trim();
+  if (!nonce) return json({ error: '缺少 nonce' }, 400);
+  const key = 'login:qr:' + nonce;
+  const raw = await env.DOUBAO_KV.get(key);
+  if (!raw) {
+    const done = await env.DOUBAO_KV.get('login:qr:done:' + nonce);
+    if (done) {
+      try {
+        const d = JSON.parse(done);
+        return json({ status: 'ok', id: d.id, label: d.label, kind: d.kind, ...(d.account ? { account: d.account } : {}) });
+      } catch { /* 快照损坏按过期处理 */ }
+    }
+    return json({ status: 'expired', error: '二维码会话已过期，请刷新二维码' });
+  }
+  let sess;
+  try {
+    sess = await kit.openRecord(env, raw, key);
+  } catch {
+    return json({ error: '二维码会话损坏，请刷新二维码' }, 400);
+  }
+  if (!sess || !sess.token) {
+    await env.DOUBAO_KV.delete(key).catch(() => null);
+    return json({ status: 'expired', error: '二维码会话不完整，请刷新二维码' });
+  }
+  if (Number(sess.expiresAt || 0) <= Date.now()) {
+    await env.DOUBAO_KV.delete(key).catch(() => null);
+    return json({ status: 'expired', error: '二维码已过期，请刷新二维码' });
+  }
+  const jar = sess.jar && typeof sess.jar === 'object' ? sess.jar : {};
+  const headers = sess.csrf ? { 'x-tt-passport-csrf-token': sess.csrf } : {};
+  let parsed;
+  try {
+    const checkRes = await qrGet(
+      QR_BASE + QR_CHECK + '?next=' + encodeURIComponent('https://www.doubao.com') +
+        '&token=' + encodeURIComponent(sess.token) + '&aid=' + QR_AID,
+      jar,
+      headers,
+      { follow: true, maxRedirects: 3 },
+    );
+    parsed = await qrReadJson(checkRes);
+  } catch (e) {
+    return json({ status: 'waiting', message: '轮询状态失败：' + (e.message || String(e)) });
+  }
+  const data = parsed.json?.data || {};
+  const stage = QR_STATUS[String(data.status ?? '').toLowerCase().trim()] || 'waiting';
+  const remain = Math.max(60, Math.ceil((Number(sess.expiresAt) - Date.now()) / 1000));
+  sess.jar = jar;
+  const saveSession = async () => {
+    const sealed = await kit.sealRecord(env, sess, key);
+    return env.DOUBAO_KV.put(key, sealed, { expirationTtl: Math.min(QR_LOGIN_TTL, remain + 30) }).catch(() => null);
+  };
+
+  if (stage === 'waiting' || stage === 'scanned') {
+    await saveSession().catch(() => null);
+    return json({ status: stage, message: stage === 'scanned' ? '已扫码，请在手机上确认登录' : '等待扫码' });
+  }
+  if (stage === 'expired' || stage === 'canceled') {
+    await env.DOUBAO_KV.delete(key).catch(() => null);
+    return json({ status: stage, error: stage === 'canceled' ? '登录已取消，请刷新二维码' : '二维码已过期，请刷新二维码' });
+  }
+
+  // confirmed：服务端下发 redirect_url，会话 Cookie 常在跳转链中间返回
+  const redirect = String(data.redirect_url || data.next_url || '');
+  if (redirect) {
+    try {
+      const rr = await qrGet(redirect, jar, {}, { follow: true, maxRedirects: 10 });
+      await rr.arrayBuffer().catch(() => null);
+    } catch { /* 即便跳转失败也检查已有 Cookie */ }
+  }
+  const cookie = jarHeader(jar);
+  const pairs = parseCookie(cookie).pairs;
+  if (!hasSession(pairs)) {
+    await saveSession().catch(() => null);
+    return json({ error: '登录确认未返回会话 Cookie，请刷新二维码重试' }, 400);
+  }
+
+  const addReq = new Request('https://internal.local/doubao/api/add', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      label: sess.label || '',
+      kind: sess.kind === 'work' ? 'work' : 'doubao',
+      autoClaim: sess.autoClaim === true,
+      cookie,
+    }),
+  });
+  let addRes;
+  try {
+    addRes = await handleAdd(addReq, env);
+  } catch (e) {
+    return json({ error: e.message || String(e) }, 502);
+  }
+  const addData = await addRes.json().catch(() => null);
+  if (!addRes.ok || !addData || !addData.ok) {
+    return json({ error: (addData && addData.error) || '登录成功但保存账号失败' }, addRes.status >= 400 ? addRes.status : 502);
+  }
+  const acct = addData.account;
+  await env.DOUBAO_KV.put(
+    'login:qr:done:' + nonce,
+    JSON.stringify({ id: acct.id, label: acct.label, kind: acct.kind, account: acct }),
+    { expirationTtl: QR_LOGIN_TTL },
+  ).catch(() => null);
+  await env.DOUBAO_KV.delete(key).catch(() => null);
+  return json({ status: 'ok', id: acct.id, label: acct.label, kind: acct.kind, account: acct });
+}
+
+/* ---------------- 短信登录：passport 协议（纯 HTTP） ---------------- */
+
+const SMS_ORIGIN = 'https://accounts.doubao.com';
+const SMS_AID = QR_AID;
+const SMS_APP_KEY = '2094abfcccefaeaffd24c622475fba10';
+const SMS_TTL = 600; // 验证码登录会话 10 分钟
+
+function xorMix(raw) {
+  const bytes = _enc.encode(String(raw));
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += (bytes[i] ^ 0x05).toString(16).padStart(2, '0');
+  return out;
+}
+
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest('SHA-256', _enc.encode(String(text)));
+  let out = '';
+  for (const b of new Uint8Array(buf)) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+/** 归一化手机号：11 位大陆手机号或带 +区号，返回 "+86 13800138000" 这种给 passport 的形态 */
+function normalizeSmsMobile(raw) {
+  const cleaned = String(raw || '').trim().replace(/[\s\-()\t]/g, '');
+  if (cleaned.startsWith('+')) {
+    const rest = cleaned.slice(1);
+    if (!/^\d{6,18}$/.test(rest)) return '';
+    if (rest.startsWith('86') && rest.length === 13) return '+86 ' + rest.slice(2);
+    return '+' + rest;
+  }
+  if (/^1\d{10}$/.test(cleaned)) return '+86 ' + cleaned;
+  return '';
+}
+
+function maskSmsMobile(mobile) {
+  const digits = String(mobile || '').replace(/\D/g, '').slice(-11);
+  if (digits.length < 7) return '';
+  return digits.slice(0, 3) + '****' + digits.slice(-4);
+}
+
+function smsBaseQuery() {
+  return [
+    ['account_app_language', 'zh-CN'],
+    ['account_sdk_source', 'web'],
+    ['aid', SMS_AID],
+    ['is_from_ttaccountsdk', '1'],
+    ['language', 'zh'],
+    ['passport_jssdk_type', 'lite'],
+    ['passport_jssdk_version', '5.1.4'],
+  ];
+}
+
+async function smsFetch(url, jar, { method = 'GET', headers = {}, body = null } = {}) {
+  const h = {
+    'user-agent': QR_UA,
+    accept: 'application/json, text/javascript',
+    origin: SMS_ORIGIN,
+    referer: SMS_ORIGIN + '/',
+    ...headers,
+  };
+  const cookie = jarHeader(jar);
+  if (cookie) h.cookie = cookie;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+    const res = await fetch(url, { method, headers: h, body, redirect: 'manual', signal: ctrl.signal });
+    absorbSetCookies(res.headers, jar);
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function smsBootstrapCsrf(jar) {
+  let csrf = jar.passport_csrf_token || jar.passport_csrf_token_default || '';
+  if (csrf) return csrf;
+  try {
+    const res = await smsFetch(
+      SMS_ORIGIN + QR_CSRF + '?aid=' + SMS_AID + '&account_sdk_source=web',
+      jar,
+      { headers: { accept: 'application/json, text/javascript' } },
+    );
+    const parsed = await qrReadJson(res);
+    csrf = String(parsed.json?.data?.passport_csrf_token || '');
+  } catch { /* 下面回退 Cookie */ }
+  return csrf || jar.passport_csrf_token || jar.passport_csrf_token_default || '';
+}
+
+async function smsSignedRequest(pathname, bodyPairs, jar, csrf) {
+  const query = smsBaseQuery().slice().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const body = bodyPairs.slice().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const qStr = query.map(([k, v]) => k + '=' + v).join('&');
+  const bStr = body.map(([k, v]) => k + '=' + v).join('&');
+  const sign = await sha256Hex(qStr + '&' + bStr + '&app_key=' + SMS_APP_KEY);
+  const qs = xorMix(query.map(([k]) => k).join(','));
+  const fullQuery = query.concat([['qs', qs], ['sign', sign]]);
+  const url = SMS_ORIGIN + pathname + '?' + new URLSearchParams(fullQuery).toString();
+  return smsFetch(url, jar, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'x-tt-passport-csrf-token': csrf,
+    },
+    body: new URLSearchParams(body).toString(),
+  });
+}
+
+function smsErrorInfo(data, rawText, fallback) {
+  const errCode = data && data.error_code != null ? Number(data.error_code) : -1;
+  const captcha = String((data && data.captcha) || '').trim();
+  const raw = String(rawText || '');
+  if ([1104, 1105, 1402, 4037, 4038].includes(errCode) || captcha || raw.includes('verify_decision')) {
+    return { message: '触发豆包安全校验（风控/图形滑块），请改用扫码登录', code: 'SMS_RISK' };
+  }
+  if (errCode === 2156) return { message: '触发豆包零信任安全环境校验 (2156)，请改用扫码登录', code: 'SMS_RISK' };
+  if (errCode === 2191) return { message: '当前账号要求强制扫码验证，请改用扫码登录', code: 'SMS_RISK' };
+  if (errCode === 1454) return { message: '该手机号关联多个豆包子账号，暂不支持短信选号，请改用扫码登录', code: 'SMS_MULTI_ACCOUNT' };
+  if (errCode === 7) return { message: '豆包短信登录请求过于频繁，请稍后再试', code: 'SMS_RATE' };
+  if (errCode === 1203) return { message: '验证码错误或已过期，请检查后重试', code: 'SMS_CODE_INVALID' };
+  if (errCode === 1003) return { message: '手机号格式错误，请检查后重试', code: 'SMS_BAD_MOBILE' };
+  const desc = String((data && data.description) || fallback || '短信登录失败').trim();
+  if (Number.isFinite(errCode) && errCode > 0) return { message: desc + ' (' + errCode + ')', code: 'SMS_UPSTREAM' };
+  return { message: desc, code: 'SMS_UPSTREAM' };
+}
+
+function smsIsPassportHost(host) {
+  const h = String(host || '').toLowerCase();
+  return h === 'doubao.com' || h.endsWith('.doubao.com') ||
+    h === 'bytedance.com' || h.endsWith('.bytedance.com') ||
+    h === 'snssdk.com' || h.endsWith('.snssdk.com');
+}
+
+/** 短信登录成功后的 redirect_url 多跳跟随，逐跳收集会话 Cookie（sessionid 常挂在中间跳） */
+async function followLoginRedirects(rawUrl, jar, maxHops = 6) {
+  let cur = String(rawUrl || '').trim();
+  for (let i = 0; i < maxHops && cur; i++) {
+    let u;
+    try { u = new URL(cur); } catch { break; }
+    if (u.protocol !== 'https:' || !smsIsPassportHost(u.hostname)) break;
+    let res;
+    try {
+      res = await smsFetch(u.toString(), jar, {
+        headers: {
+          accept: 'text/html,application/xhtml+xml,*/*',
+          origin: BASE,
+          referer: BASE + '/',
+        },
+      });
+    } catch { break; }
+    const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : '';
+    await res.arrayBuffer().catch(() => null);
+    if (!loc) break;
+    try { cur = new URL(loc, u).toString(); } catch { break; }
+  }
+}
+
+async function handleSmsSend(request, env) {
+  const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+  const mobile = normalizeSmsMobile(body.mobile);
+  if (!mobile) return json({ error: '请输入有效的手机号（11 位大陆手机号或带 + 区号）' }, 400);
+  const jar = {};
+  try {
+    const csrf = await smsBootstrapCsrf(jar);
+    if (!csrf) return json({ error: '获取豆包登录 CSRF 失败，请稍后重试' }, 502);
+    const res = await smsSignedRequest('/passport/web/send_code/', [
+      ['fixed_mix_mode', '1'],
+      ['is6Digits', '1'],
+      ['mix_mode', '1'],
+      ['mobile', xorMix(mobile)],
+      ['type', xorMix('24')],
+    ], jar, csrf);
+    const parsed = await qrReadJson(res);
+    const val = parsed.json || {};
+    const data = val.data && typeof val.data === 'object' ? val.data : {};
+    const msg = String(val.message || '');
+    const errCode = data.error_code != null ? Number(data.error_code) : -1;
+    if (!(msg.toLowerCase() === 'success' || errCode === 0)) {
+      const mapped = smsErrorInfo(data, parsed.text, '发送验证码失败');
+      return json({ error: mapped.message, code: mapped.code }, 400);
+    }
+    const retryRaw = Number(data.retry_time);
+    const retryAfter = Number.isFinite(retryRaw) && retryRaw > 0
+      ? Math.min(180, Math.max(30, Math.round(retryRaw)))
+      : 60;
+    const nonce = randomHex(16);
+    const key = 'login:sms:' + nonce;
+    const sess = {
+      mobile,
+      jar,
+      csrf,
+      kind: body.kind === 'work' ? 'work' : 'doubao',
+      label: String(body.label || '').trim().slice(0, 40),
+      autoClaim: body.autoClaim === true,
+      createdAt: Date.now(),
+    };
+    await env.DOUBAO_KV.put(key, await kit.sealRecord(env, sess, key), { expirationTtl: SMS_TTL });
+    return json({
+      ok: true,
+      nonce,
+      retryAfter,
+      mobileMasked: maskSmsMobile(mobile),
+      expiresIn: SMS_TTL,
+      message: '验证码已发送，请查收短信',
+    });
+  } catch (e) {
+    return json({ error: '发送验证码失败：' + (e.message || String(e)) }, 502);
+  }
+}
+
+async function handleSmsVerify(request, env) {
+  const body = await readBody(request);
+  if (!body) return json({ error: '请求体JSON格式错误' }, 400);
+  const nonce = String(body.nonce || '').trim();
+  const code = String(body.code || '').trim().replace(/\s+/g, '');
+  if (!nonce) return json({ error: '缺少登录会话，请先发送验证码' }, 400);
+  if (!/^\d{4,8}$/.test(code)) return json({ error: '请输入 4-8 位短信验证码' }, 400);
+  const key = 'login:sms:' + nonce;
+  const raw = await env.DOUBAO_KV.get(key);
+  if (!raw) {
+    return json({ error: '验证码会话已过期，请重新发送验证码', code: 'SMS_SESSION_EXPIRED' }, 400);
+  }
+  let sess;
+  try {
+    sess = await kit.openRecord(env, raw, key);
+  } catch {
+    return json({ error: '验证码会话损坏，请重新发送验证码' }, 400);
+  }
+  if (!sess || !sess.mobile) {
+    await env.DOUBAO_KV.delete(key).catch(() => null);
+    return json({ error: '验证码会话不完整，请重新发送验证码' }, 400);
+  }
+  const jar = sess.jar && typeof sess.jar === 'object' ? sess.jar : {};
+  try {
+    const csrf = sess.csrf || await smsBootstrapCsrf(jar);
+    if (!csrf) return json({ error: '获取豆包登录 CSRF 失败，请重新发送验证码' }, 502);
+    const res = await smsSignedRequest('/passport/web/sms_login/', [
+      ['code', xorMix(code)],
+      ['fixed_mix_mode', '1'],
+      ['login_only', 'false'],
+      ['mix_mode', '1'],
+      ['mobile', xorMix(sess.mobile)],
+    ], jar, csrf);
+    const parsed = await qrReadJson(res);
+    const val = parsed.json || {};
+    const data = val.data && typeof val.data === 'object' ? val.data : {};
+    const msg = String(val.message || '');
+    const errCode = data.error_code != null ? Number(data.error_code) : -1;
+    if (!(msg.toLowerCase() === 'success' || errCode === 0)) {
+      await env.DOUBAO_KV.put(key, await kit.sealRecord(env, { ...sess, jar }, key), { expirationTtl: SMS_TTL }).catch(() => null);
+      const mapped = smsErrorInfo(data, parsed.text, '短信验证码登录失败');
+      return json({ error: mapped.message, code: mapped.code }, 400);
+    }
+    const redirect = String(data.redirect_url || data.next_url || '');
+    if (redirect) await followLoginRedirects(redirect, jar);
+    const cookie = jarHeader(jar);
+    const pairs = parseCookie(cookie).pairs;
+    if (!hasSession(pairs)) {
+      await env.DOUBAO_KV.put(key, await kit.sealRecord(env, { ...sess, jar }, key), { expirationTtl: SMS_TTL }).catch(() => null);
+      return json({ error: '短信验证通过，但未获取到豆包会话 Cookie，请重试或改用扫码登录' }, 502);
+    }
+    const addReq = new Request('https://internal.local/doubao/api/add', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        label: sess.label || '',
+        kind: sess.kind === 'work' ? 'work' : 'doubao',
+        autoClaim: sess.autoClaim === true,
+        cookie,
+      }),
+    });
+    const addRes = await handleAdd(addReq, env);
+    const addData = await addRes.json().catch(() => null);
+    if (!addRes.ok || !addData || !addData.ok) {
+      return json(
+        { error: (addData && addData.error) || '登录成功但保存账号失败' },
+        addRes.status >= 400 ? addRes.status : 502,
+      );
+    }
+    await env.DOUBAO_KV.delete(key).catch(() => null);
+    const acct = addData.account;
+    return json({ ok: true, id: acct.id, label: acct.label, kind: acct.kind, account: acct });
+  } catch (e) {
+    return json({ error: '验证码登录失败：' + (e.message || String(e)) }, 502);
+  }
+}
 
 async function handleAdd(request, env) {
   const body = await readBody(request);
@@ -703,22 +1344,35 @@ async function handleInspect(request, env) {
   }
   if (!acct) return json({ error: '没有可诊断的账号' }, 404);
   try {
-    const launch = await fetchLaunch(acct);
-    let detail = null;
-    let tasks = [];
-    if (launch.group) {
-      detail = await fetchDetail(acct, launch.group);
-      tasks = collectTasks(detail.json?.data || detail.json, launch.group);
+    // launch 仅作为诊断信息，失败不影响 v3/detail 只读查询
+    let launch = null;
+    try {
+      launch = await fetchLaunch(acct);
+    } catch (e) {
+      if (e && (e.state === 'token_dead' || e.state === 'rate')) throw e;
     }
+    let group = launch?.group || V3_GROUP;
+    let detail = null;
+    try {
+      detail = await fetchDetail(acct, group);
+    } catch (e) {
+      if (group !== V3_GROUP) {
+        group = V3_GROUP;
+        detail = await fetchDetail(acct, group);
+      } else {
+        throw e;
+      }
+    }
+    const tasks = collectTasks(detail.json?.data || detail.json, group);
     const daily = tasks.filter((t) => t.daily);
     const out = {
       label: acct.label,
       kind: acct.kind,
       autoClaim: !!acct.autoClaim,
-      group: launch.group,
+      group,
       dailyTasks: sanitizeInspect(daily),
       tasks: sanitizeInspect(tasks.slice(0, 12)),
-      launch: sanitizeInspect(launch.raw),
+      launch: launch ? sanitizeInspect(launch.raw) : null,
       detail: detail ? sanitizeInspect(detail.json) : null,
       fetchedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
     };
@@ -750,6 +1404,10 @@ const __mod = {
     routes: {
       'GET /api/list': handleList,
       'POST /api/add': handleAdd,
+      'POST /api/login/qr/start': handleQrStart,
+      'GET /api/login/qr/poll': handleQrPoll,
+      'POST /api/login/sms/send': handleSmsSend,
+      'POST /api/login/sms/verify': handleSmsVerify,
       'POST /api/cookie': handleCookie,
       'POST /api/mode': handleMode,
       'POST /api/remove': handleRemove,
@@ -772,4 +1430,4 @@ return {
 };
 })();
 
-export { Doubao };
+export { Doubao, normalizeQrImage };
