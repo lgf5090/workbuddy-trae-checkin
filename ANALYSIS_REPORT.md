@@ -443,6 +443,18 @@
 - 统计脚本核对：行数/字节、CSS 字号（14 种值）、媒体查询（8 个断点值及出现次数）、`backdrop-filter`（4 元素/8 声明）、z-index（10 个值）、`aria-live`（静态 2 处）、`aria-label`（70 处）、`aria-current`（HTML 0 / JS 4）、`innerHTML`（40 处）、`四个平台|四平台`（9 处）、`.nv-mask`（9 个）、`role="dialog"` 静态 0、`forced-colors` 0、`color-mix` 1、`dvh` 7、`100vh` 0、`visibilitychange` 0。
 - 外部事实核实（2026-12-18）：Cloudflare 官方文档确认 Workers Free 计划可使用 SQLite-backed Durable Objects（KV-backed 仅付费）；HTML 标准与 MDN 确认 `COOP: same-origin` 下 auxiliary browsing context 跨域导航会表现为对 opener 关闭。
 
+### 修复完成后的验证（保持单文件，逐项原子提交）
+
+- 仍保持 `worker.js` 单文件部署，未拆分代码；平台注册表、列表渲染、kit 别名等在文件内部收口。
+- `npm run lint`：通过（`eslint worker.js tests && node scripts/lint-page.mjs`，页面 JS 165,335 字符 ESLint 通过；ESLint 已启用 `no-var`、`prefer-const`、`eqeqeq`、`no-unused-vars=error`）。
+- `npm run test:unit`：**80/80** 通过（新增最终一致 KV、tombstone 读失败、批量异常落盘、共享 deadline、会话缓存、QR 图片白名单、SharedDeadline 等用例）。
+- `npm run test:integration`：**148/148** 通过（约 202s；新增 run-all 后台任务、首页安全响应头、登录接口 POST-only 等用例）。
+- `npm run test:e2e`：**26/26** 通过（约 60s；新增 Qoder/Trae 乐观新增、嵌套弹窗层级与焦点、中文搜索、「本次」排序、备注编辑期间延迟渲染、全部签到后台任务轮询等用例）。
+- `npm run test:coverage`：单元测试覆盖率脚本通过（worker.js 行覆盖约 60%；注：本机 Node 下对 Miniflare 集成测试叠加 `--experimental-test-coverage` 会出现偶发文件级失败，因此 CI 改为 `npm test` + 单元覆盖率）。
+- `npm run check:bundle`：通过，`wrangler deploy --dry-run` 产物 `worker.js` 755.8 KiB，gzip 198.0 KiB（阈值 1 MiB）。
+- 仓库卫生：4 张截图移至 `docs/images/` 并更新 README；`.workbuddy-ai/` 已从 git 取消跟踪并加入 `.gitignore`；新增 `wrangler` 限流注释、README 校验示例与安全建议。
+- 残余说明：S1（可选 TOTP / Cloudflare Access 第二因子）按报告定位为可选加固，已在 README 提示；S3（内部令牌防重放 `get→put` 非原子）受 KV 无 CAS 限制，彻底解决需迁移 Durable Object；S4（登录限流自增非原子）已保留并文档化边缘限流 `LOGIN_LIMITER` 必须配置。
+
 ---
 
 ## 十、上传报告逐条复核结论

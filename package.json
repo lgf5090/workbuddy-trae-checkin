@@ -10,7 +10,7 @@
     "test": "npm run test:unit && npm run test:integration",
     "test:unit": "node --test tests/unit/*.test.mjs",
     "test:integration": "node --test --test-concurrency=1 tests/integration/*.test.mjs",
-    "test:coverage": "node --test --test-concurrency=1 --experimental-test-coverage tests/unit/*.test.mjs tests/integration/*.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage tests/unit/*.test.mjs",
     "test:e2e": "playwright test",
     "test:e2e:install": "playwright install chromium",
     "check:bundle": "node scripts/check-bundle.mjs",

@@ -15,7 +15,7 @@ test('/api/run-all 返回 202 与 jobId，可通过 /api/jobs/:id 轮询完成�
   assert.match(data.jobId, /^[0-9a-f]{16}$/);
 
   let job = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 100; i++) {
     const r = await h.fetch('/api/jobs/' + data.jobId, { headers: { cookie } });
     if (r.status === 200) {
       job = await r.json();

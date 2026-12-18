@@ -22,6 +22,7 @@ jobs:
       - run: npm ci
       - run: node --check worker.js
       - run: npm run lint
+      - run: npm test
       - run: npm run test:coverage
       - run: npm run check:bundle
 
