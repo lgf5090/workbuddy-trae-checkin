@@ -8549,7 +8549,7 @@ function repath(request, path) {
 }
 
 /** 以内部请求的方式驱动某个平台的 /api/run，拿到它的汇总；deadline 为整轮共享截止时间 */
-async function runPlatform(mod, env, origin, force, deadline = 0) {
+async function runPlatform(mod, env, origin, force, deadline = 0, ctx = null) {
   // origin 缺失（刚部署、还没人登录过）时用占位域名走模块内部逻辑；
   // 模块里的自请求会失败并降级为直接执行，不会因为拿不到域名整批失败。
   const base = String(origin || '').trim() || 'http://internal';
@@ -8560,7 +8560,8 @@ async function runPlatform(mod, env, origin, force, deadline = 0) {
     body: '{}',
   });
   const runEnv = deadline ? { ...env, RUN_DEADLINE: deadline } : env;
-  const res = await mod.fetch(req, runEnv, { waitUntil() {} });
+  const runCtx = ctx || { waitUntil() {}, passThroughOnException() {} };
+  const res = await mod.fetch(req, runEnv, runCtx);
   const data = await res.json().catch(() => ({ error: 'HTTP ' + res.status }));
   return data;
 }
@@ -8948,7 +8949,7 @@ function cronPlatforms(env, cron) {
  * Cloudflare Cron Trigger 与外部 /cron 共用的一轮运行。
  * 结果写进 system:cron:last（/api/version 与统计页可见），调用方用 waitUntil 承接。
  */
-async function runCronJob(env, cron) {
+async function runCronJob(env, cron, ctx = null) {
   const startedAt = Date.now();
   logEvent(env, 'info', 'cron.start', { cron });
   try {
@@ -8967,7 +8968,7 @@ async function runCronJob(env, cron) {
     const keys = cronPlatforms(env, cron);
     const selfReady = !!(origin || (env.SELF && typeof env.SELF.fetch === 'function'));
     if (!selfReady) logEvent(env, 'warn', 'cron.no_self_origin', { cron });
-    const result = await runAll(env, origin, false, keys, { deadline: startedAt + runBudgetMs(env) });
+    const result = await runAll(env, origin, false, keys, { deadline: startedAt + runBudgetMs(env), ctx });
     const elapsed = Date.now() - startedAt;
     const notifyErrors = (result.notifyError && result.notifyError.length) || 0;
     logEvent(env, 'info', 'cron.done', {
@@ -9024,7 +9025,7 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
       return [key, { error: '本次运行时间预算已到，留到下一轮' }];
     }
     try {
-      return [key, await runPlatform(mod, e, origin, force, deadline)];
+      return [key, await runPlatform(mod, e, origin, force, deadline, opts.ctx)];
     } catch (err) {
       return [key, { error: err.message || String(err) }];
     }
@@ -13526,7 +13527,11 @@ function runAllNow(){
       });
       return loadAll();
     })
-    .catch(function(e){ showErr('trae', e); toast('全部签到失败：' + (e.message || e)); })
+    .catch(function(e){
+      const target = Object.prototype.hasOwnProperty.call(state.data, state.tab) && state.tab !== 'stats' ? state.tab : 'trae';
+      showErr(target, e);
+      toast('全部签到失败：' + (e.message || e));
+    })
     .then(function(){
       btn.disabled = false;
       if(btnLabel) btnLabel.textContent = '全部签到';
@@ -16417,7 +16422,7 @@ export default {
         // 外部调度器（cron-job.org / GitHub Actions / curl）通常 30~60 秒就超时：
         // 同步跑完再返回，账号多时客户端会先断开。改成后台执行 + 立即 202，
         // 结果写进 system:cron:last，由 /api/version 与统计页查看。
-        ctx.waitUntil(runCronJob(env, 'external'));
+        ctx.waitUntil(runCronJob(env, 'external', ctx));
         return json({ accepted: true }, 202);
       }
 
@@ -16756,7 +16761,7 @@ export default {
         }
         ctx.waitUntil((async () => {
           try {
-            const result = await runAll(env, url.origin, force, null, { deadline });
+            const result = await runAll(env, url.origin, force, null, { deadline, ctx });
             if (env.KV) {
               await env.KV.put('system:job:' + jobId, JSON.stringify({
                 id: jobId, state: 'done', at: Date.now(), startedAt, result,
@@ -16982,7 +16987,7 @@ export default {
 
   /** Cloudflare Cron Trigger：按 cron 选择平台，统一走 runAll（含通知） */
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runCronJob(env, String(event?.cron || '')));
+    ctx.waitUntil(runCronJob(env, String(event?.cron || ''), ctx));
   },
 };
 
