@@ -555,6 +555,9 @@ test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) 
   await page.click('[data-run="trae"]');
   await expect.poll(() => state.runCalls).toBe(1);
   await expect(page.locator('#toast')).toContainText('Trae：新签 1 个');
+  // 执行完成后按钮仍保留图标且文字恢复
+  await expect(page.locator('[data-run="trae"] svg')).toHaveCount(1);
+  await expect(page.locator('[data-run="trae"]')).toContainText('立即签到');
 
   // 通知弹窗打开/关闭
   await page.click('#notifyOpen');

@@ -13272,11 +13272,26 @@ function loadCronStatus(){
   }).catch(function(){ /* 状态读取失败不影响列表 */ });
 }
 
+/* 只更新按钮文字，保留里面的 svg 图标（runPlatform 之前直接改 textContent 会把图标清掉） */
+function setRunBtnText(btn, text){
+  if(!btn) return;
+  let span = btn.querySelector('.btn-label');
+  if(!span){
+    const icon = btn.querySelector('svg');
+    span = document.createElement('span');
+    span.className = 'btn-label';
+    btn.textContent = '';
+    if(icon) btn.appendChild(icon);
+    btn.appendChild(span);
+  }
+  span.textContent = text;
+}
+
 function runPlatform(p, force){
   const btns = document.querySelectorAll('[data-run="' + p + '"],[data-run-force="' + p + '"]');
   const prim = document.querySelector('[data-run="' + p + '"]');
   btns.forEach(function(b){ b.disabled = true; });
-  if(prim) prim.textContent = force ? '强制签到中…' : '签到中…';
+  setRunBtnText(prim, force ? '强制签到中…' : '签到中…');
   showErr(p, '');
   return api(force ? API_URL.runForce[p] : API_URL.run[p], { method:'POST', body:'{}' })
     .then(function(d){
@@ -13303,7 +13318,7 @@ function runPlatform(p, force){
     .catch(function(e){ showErr(p, e); toast(API_URL.name[p] + '：运行失败'); })
     .then(function(){
       btns.forEach(function(b){ b.disabled = false; });
-      if(prim) prim.textContent = p === 'doubao' ? '立即运行' : '立即签到';
+      setRunBtnText(prim, p === 'doubao' ? '立即运行' : '立即签到');
     });
 }
 
