@@ -1308,6 +1308,7 @@ function makePlatformKit(spec) {
     const batch = runBatchSize(env, platform);
     for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
     let fallbackUsed = false;
+    let selfSkipped = false;
     const parentBudget = runParentSubreqBudget(env);
     let dispatched = 0;
 
@@ -1345,6 +1346,7 @@ function makePlatformKit(spec) {
         });
       } catch (e) {
         if (fallbackUsed) {
+          selfSkipped = true;
           // 已经本地跑过一个分片：继续兜底会把父调用的子请求配额吃光，
           // 剩余分片明确标记为待处理，留到下一轮。
           logEvent(env, 'warn', 'self_request.skipped', {
@@ -1382,6 +1384,7 @@ function makePlatformKit(spec) {
       failed: results.filter((r) => FAIL_STATES.has(String(r.state || ''))).length,
       cooling: results.filter((r) => ['rate', 'cooldown', 'pending'].includes(r.state)).length,
       skipped: results.filter((r) => r.state === 'busy').length,
+      ...(selfSkipped ? { warning: '分片自请求不可用，仅本地处理了首批账号，剩余账号留到下一轮（建议配置 WORKER_URL 或 SELF 绑定）' } : {}),
       results,
     });
   }
@@ -8959,6 +8962,8 @@ async function runCronJob(env, cron) {
     // 只补 Qoder，它的活动 10:00 后才下发。
     // 映射由 CRON_PLATFORMS 配置；没配时回退到「'20 2 * * *' 只跑 Qoder」。
     const keys = cronPlatforms(env, cron);
+    const selfReady = !!(origin || (env.SELF && typeof env.SELF.fetch === 'function'));
+    if (!selfReady) logEvent(env, 'warn', 'cron.no_self_origin', { cron });
     const result = await runAll(env, origin, false, keys);
     const elapsed = Date.now() - startedAt;
     const notifyErrors = (result.notifyError && result.notifyError.length) || 0;
@@ -8978,6 +8983,7 @@ async function runCronJob(env, cron) {
         at: startedAt,
         cron,
         ok: true,
+        ...(selfReady ? {} : { warning: '未配置 WORKER_URL / SELF 且尚未学习到站点 origin：自请求可能不可用，仅本地处理首批账号' }),
         result: {
           trae: result.trae && result.trae.count,
           wb: result.wb && result.wb.count,
@@ -13333,7 +13339,7 @@ function loadCronStatus(){
     if(!c){ el.textContent = '定时任务状态：还没有 Cron 运行记录'; return; }
     const t = new Date(Number(c.at || 0) + 8*3600e3).toISOString().replace('T',' ').slice(0,16);
     el.textContent = '定时任务：' + (c.ok ? '最近一次成功' : '最近一次失败') + ' · ' + t
-      + (c.error ? ' · ' + c.error : '');
+      + (c.error ? ' · ' + c.error : '') + (c.warning ? ' · 注意：' + c.warning : '');
   }).catch(function(){ /* 状态读取失败不影响列表 */ });
 }
 
@@ -13375,8 +13381,10 @@ function runPlatform(p, force){
           + (skipped ? '，跳过 ' + skipped + ' 个已签' : '')
           + (already ? '，服务端已签 ' + already + ' 个' : '')
           + (avail ? '，可领取 ' + avail + ' 个（未开启自动领取）' : '')
-          + (pending ? '，待处理 ' + pending + ' 个' : ''));
+          + (pending ? '，待处理 ' + pending + ' 个' : '')
+          + (d.warning ? '；' + d.warning : ''));
       }
+      if(bad.length && d.warning) toast(API_URL.name[p] + '：' + d.warning);
       list.forEach(function(r){ noteRunResult(p, r); });
       return load(p);
     })
@@ -16529,7 +16537,17 @@ export default {
         }
         const cronRaw = String(env.CRON_PLATFORMS || '').trim();
         if (!cronRaw) {
-          warnings.push('未配置 CRON_PLATFORMS：Qoder 专属 Cron 仍按硬编码 "20 2 * * *" 判断，改了 Cron 表达式会导致四个平台全跑');
+          warnings.push('未配置 CRON_PLATFORMS：Qoder 专属 Cron 仍按硬编码 "20 2 * * *" 判断，改了 Cron 表达式会导致所有平台全跑');
+        }
+        const hasSelfBinding = !!(env.SELF && typeof env.SELF.fetch === 'function');
+        if (!String(env.WORKER_URL || '').trim() && !hasSelfBinding) {
+          let learned = '';
+          try {
+            learned = env.KV ? readSelfOriginValue(await env.KV.get(SELF_ORIGIN_KEY)) : '';
+          } catch { /* 读不到按未学习处理 */ }
+          if (!learned) {
+            warnings.push('未配置 WORKER_URL 且未绑定 SELF：管理员首次登录前 Cron 无法发起分片自请求，只能本地处理每平台首批账号');
+          }
         }
         let lastCron = null;
         try {
