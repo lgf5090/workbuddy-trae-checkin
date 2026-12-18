@@ -8040,7 +8040,8 @@ function htmlResponse(body, status = 200) {
       "default-src 'self' blob:; script-src 'self'; " +
       "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
       "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-    'Cross-Origin-Opener-Policy': 'same-origin',
+    // same-origin-allow-popups：保留跨窗口隔离能力，同时允许扫码登录弹窗跨域导航后仍能被打开方引用/关闭
+    'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
     'Cross-Origin-Resource-Policy': 'same-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
     'X-Content-Type-Options': 'nosniff',
@@ -13867,6 +13868,7 @@ function startTraeQr(){
         $('#traeQrStatus').textContent = '已打开登录页：扫码登录，页面跳到一个打不开的 127.0.0.1 地址后，复制地址栏的整段链接粘到下面。';
         /* 登录完成后弹窗就会被关掉，这时把光标送到输入框 */
         traeWatch = setInterval(function(){
+          if(document.hidden) return;
           if(!w || w.closed){
             clearInterval(traeWatch);
             traeWatch = null;
@@ -13964,6 +13966,7 @@ $('#wbQr').onclick = function(){
       let n = 0;
       let inflight = false, errs = 0;
       wbTimer = setInterval(function(){
+        if(document.hidden) return; // 页面在后台时暂停轮询，回前台后继续
         // 上游慢于 2.5 秒时不能让多个 poll 同时在途：第一个成功会删掉会话，
         // 第二个就会拿到 400，把「登录成功」覆盖成报错。
         if(inflight) return;
@@ -14074,6 +14077,7 @@ function bindQoderAdd(sel, region, regionName){
         let n = 0;
         let inflight = false, errs = 0;
         qoderTimer = setInterval(function(){
+          if(document.hidden) return; // 后台标签页暂停轮询
           if(inflight) return;
           if(n++ > 340){
             stopQoderQr();
@@ -14150,6 +14154,7 @@ $('#mmAdd').onclick = function(){
       let n = 0;
       let inflight = false, errs = 0;
       mmTimer = setInterval(function(){
+        if(document.hidden) return; // 后台标签页暂停轮询
         if(inflight) return;
         if(n++ > 300){
           stopMmQr();
@@ -14356,6 +14361,7 @@ function bindDoubaoAdd(){
           qrBtn.textContent = '刷新二维码';
           let n = 0, inflight = false, errs = 0;
           dbQrTimer = setInterval(function(){
+            if(document.hidden) return; // 后台标签页暂停轮询
             if(inflight) return;
             if(n++ > 200){
               stopDbQr();
