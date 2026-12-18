@@ -508,6 +508,52 @@ test('登录后加载列表：搜索与分页可用，事件委托不丢', async
   expect(errors).toEqual([]);
 });
 
+test('搜索支持中文状态、地区与类型文案', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.accounts = [
+    { ...traeAccount(0), label: '失败号', lastState: 'error', lastMsg: '上游 5xx', ranToday: true },
+    { ...traeAccount(1), label: '成功号', signedToday: true, lastState: 'checked' },
+  ];
+  state.wbAccounts = [
+    {
+      id: 'wb-cn', label: '国内号', region: 'cn', regionName: '国内版', lastState: 'new',
+      lastMsg: '尚未运行', lastRun: null, lastOkDate: null, totalSigned: 0, enabled: true,
+      cooldownUntil: 0, failStreak: 0, today: TODAY, signedToday: false, ranToday: false,
+      streak: null, total: null, lastCredit: null, credits: null,
+      creditsExpiring: null, creditsExpireDate: null,
+    },
+    {
+      id: 'wb-intl', label: '国际号', region: 'intl', regionName: '国际版', lastState: 'new',
+      lastMsg: '尚未运行', lastRun: null, lastOkDate: null, totalSigned: 0, enabled: true,
+      cooldownUntil: 0, failStreak: 0, today: TODAY, signedToday: false, ranToday: false,
+      streak: null, total: null, lastCredit: null, credits: null,
+      creditsExpiring: null, creditsExpireDate: null,
+    },
+  ];
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(2);
+
+  await page.fill('[data-search="trae"]', '已签');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(1);
+  await expect(page.locator('#list-trae')).toContainText('成功号');
+  await page.fill('[data-search="trae"]', '失败');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(1);
+  await expect(page.locator('#list-trae')).toContainText('失败号');
+  await page.fill('[data-search="trae"]', '');
+
+  await page.click('.tab[data-tab="wb"]');
+  await expect(page.locator('#list-wb tbody tr')).toHaveCount(2);
+  await page.fill('[data-search="wb"]', '国内版');
+  await expect(page.locator('#list-wb tbody tr')).toHaveCount(1);
+  await expect(page.locator('#list-wb')).toContainText('国内号');
+  await page.fill('[data-search="wb"]', '国际版');
+  await expect(page.locator('#list-wb tbody tr')).toHaveCount(1);
+  await expect(page.locator('#list-wb')).toContainText('国际号');
+  expect(errors).toEqual([]);
+});
+
 test('行内开关、右键菜单改名与删除在重渲染后仍然可用', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
