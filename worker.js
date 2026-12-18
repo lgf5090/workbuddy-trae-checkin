@@ -915,9 +915,21 @@ function makePlatformKit(spec) {
    * 位图一个月一个键，recordStats 只改成功那一位，不再重写整月明细。
    * 结果缓存 5 分钟：连签天数不会频繁变化，列表页不必每次都打 7 次 KV。
    */
-  let _streakCache = { at: 0, value: new Map() };
+  /* 连签缓存按 KV 命名空间隔离（WeakMap），避免测试/多绑定环境之间串缓存 */
+  const _streakCaches = new WeakMap();
+  function streakCacheOf(env) {
+    const key = env && env.KV;
+    if (!key) return null;
+    let c = _streakCaches.get(key);
+    if (!c) {
+      c = { at: 0, value: new Map() };
+      _streakCaches.set(key, c);
+    }
+    return c;
+  }
   async function statStreaks(env, now = Date.now()) {
-    if (Date.now() - _streakCache.at < 300000) return _streakCache.value;
+    const streakCache = streakCacheOf(env);
+    if (streakCache && Date.now() - streakCache.at < 300000) return streakCache.value;
     const today = bjDay(now);
     const months = [];
     const cur = new Date(now + 8 * 3600e3);
@@ -993,7 +1005,10 @@ function makePlatformKit(spec) {
       }
       if (streak) out.set(id, streak);
     }
-    _streakCache = { at: Date.now(), value: out };
+    if (streakCache) {
+      streakCache.at = Date.now();
+      streakCache.value = out;
+    }
     return out;
   }
 
@@ -1110,8 +1125,9 @@ function makePlatformKit(spec) {
     // busy 只是「这轮没轮到」，不能覆盖当天已有的签到状态
     const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy');
     if (!rows.length) return;
-    _streakCache = { at: 0, value: new Map() };
-    invalidateStatsCache();
+    const sc = streakCacheOf(env);
+    if (sc) { sc.at = 0; sc.value = new Map(); }
+    invalidateStatsCache(env);
     const key = 'stat:' + day;
     // 只读改写当天：账号多时也只是一天的数据，不会随月份增长
     const apply = async () => {
@@ -1384,8 +1400,10 @@ function makePlatformKit(spec) {
       checked: results.filter((r) => r.state === 'checked').length,
       already: results.filter((r) => r.state === 'already' || r.state === 'skipped').length,
       failed: results.filter((r) => FAIL_STATES.has(String(r.state || ''))).length,
-      cooling: results.filter((r) => ['rate', 'cooldown', 'pending'].includes(r.state)).length,
-      skipped: results.filter((r) => r.state === 'busy').length,
+      cooling: results.filter((r) => ['rate', 'cooldown'].includes(r.state)).length,
+      pending: results.filter((r) => r.state === 'pending' || r.state === 'confirming').length,
+      skipped: results.filter((r) => r.state === 'skipped').length,
+      busy: results.filter((r) => r.state === 'busy').length,
       ...(selfSkipped ? { warning: '分片自请求不可用，仅本地处理了首批账号，剩余账号留到下一轮（建议配置 WORKER_URL 或 SELF 绑定）' } : {}),
       results,
     });
@@ -10185,15 +10203,30 @@ async function readStatDeltas(env, platform, days) {
 
 /* 统计结果缓存 2 分钟：签到后统计页会被反复打开，不必每次都重读几百个 KV 键。
    recordStats 写入时会清掉缓存，保证签到后第一次请求拿到最新数据。 */
-let _statsCache = { at: 0, key: '', value: null };
-function invalidateStatsCache() { _statsCache = { at: 0, key: '', value: null }; }
+/* 统计缓存同样按 KV 命名空间隔离，避免不同环境相互影响 */
+const _statsCaches = new WeakMap();
+function statsCacheOf(env) {
+  const key = env && env.KV;
+  if (!key) return null;
+  let c = _statsCaches.get(key);
+  if (!c) {
+    c = { at: 0, key: '', value: null };
+    _statsCaches.set(key, c);
+  }
+  return c;
+}
+function invalidateStatsCache(env) {
+  const c = statsCacheOf(env);
+  if (c) { c.at = 0; c.key = ''; c.value = null; }
+}
 
 async function buildStats(env, days) {
   if (!env.KV) throw new Error('未绑定 KV：统计需要 KV 命名空间');
   const n = Math.min(Math.max(Number(days) || 30, 1), 180);
   const cacheKey = String(n);
-  if (Date.now() - _statsCache.at < 120000 && _statsCache.key === cacheKey && _statsCache.value) {
-    return _statsCache.value;
+  const statsCache = statsCacheOf(env);
+  if (statsCache && Date.now() - statsCache.at < 120000 && statsCache.key === cacheKey && statsCache.value) {
+    return statsCache.value;
   }
   const list = dayRange(n);
   const months = Array.from(new Set(list.map((d) => d.slice(0, 7))));
@@ -10423,7 +10456,11 @@ async function buildStats(env, days) {
     accounts,
     generatedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
   };
-  _statsCache = { at: Date.now(), key: cacheKey, value: result };
+  if (statsCache) {
+    statsCache.at = Date.now();
+    statsCache.key = cacheKey;
+    statsCache.value = result;
+  }
   return result;
 }
 
