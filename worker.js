@@ -13401,6 +13401,25 @@ document.querySelectorAll('[data-tab]').forEach(function(t){
 });
 updatePageMeta(state.tab);
 
+/* 弹窗顺序栈：按「实际打开顺序」决定层级与焦点，不再依赖 DOM 先后 */
+const modalOrder = new WeakMap();
+let modalSeq = 0;
+function noteModalOpen(el){
+  if(!el || el.hidden) return;
+  if(!modalOrder.has(el)) modalOrder.set(el, ++modalSeq);
+}
+function noteModalClose(el){
+  modalOrder.delete(el);
+}
+function modalOpenList(){
+  const open = Array.prototype.filter.call(document.querySelectorAll('.nv-mask'), function(m){ return !m.hidden; });
+  return open.sort(function(a, b){ return (modalOrder.get(a) || 0) - (modalOrder.get(b) || 0); });
+}
+function topOpenModal(){
+  const list = modalOpenList();
+  return list.length ? list[list.length - 1] : null;
+}
+
 /* 无障碍：区域语义 + 弹窗 + 方向键导航 */
 (function initA11y(){
   ['trae','wb','qoder','doubao','mm','stats'].forEach(function(k){
@@ -13431,15 +13450,13 @@ updatePageMeta(state.tab);
       m.setAttribute('aria-labelledby', h.id);
     }
   });
-  // 记录每个弹窗的打开顺序：Esc 只关最上层，
-  // 否则从通知弹窗打开 Bark/邮箱详情后按 Esc，会把父弹窗一起关掉。
-  const openOrder = new WeakMap();
-  let openSeq = 0;
+  // 记录每个弹窗的打开顺序：Esc / 焦点陷阱都只取最上层
   if(typeof MutationObserver === 'function'){
     const obs = new MutationObserver(function(list){
       list.forEach(function(mu){
         const el = mu.target;
-        if(el && el.classList && el.classList.contains('nv-mask') && !el.hidden) openOrder.set(el, ++openSeq);
+        if(!el || !el.classList || !el.classList.contains('nv-mask')) return;
+        if(el.hidden) noteModalClose(el); else noteModalOpen(el);
       });
     });
     document.querySelectorAll('.nv-mask').forEach(function(m){
@@ -13448,36 +13465,72 @@ updatePageMeta(state.tab);
   }
   document.addEventListener('keydown', function(e){
     if(e.key !== 'Escape') return;
-    const open = Array.prototype.filter.call(document.querySelectorAll('.nv-mask'), function(m){ return !m.hidden; });
+    const open = modalOpenList();
     if(!open.length) return;
     // uiModal 有自己的 Esc 处理（取消并回调），不要在这里重复关
     const ui = document.getElementById('uiModal');
     if(ui && !ui.hidden) return;
     e.preventDefault();
-    open.sort(function(a, b){ return (openOrder.get(a) || 0) - (openOrder.get(b) || 0); });
     open[open.length - 1].hidden = true;
   });
 })();
 
-/* 焦点陷阱：弹窗打开时焦点移入，Tab 在弹窗内循环，关闭后回到触发元素 */
+/* 焦点陷阱：按打开顺序取最上层弹窗，支持嵌套弹窗逐层聚焦与还原 */
 (function modalA11y(){
   const sel = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
-  function openModals(){
-    return Array.prototype.filter.call(document.querySelectorAll('.nv-mask'), function(m){ return !m.hidden; });
+  const openEls = new Set();
+  const backFocus = new WeakMap();
+  /* 记录最近一次获得焦点的元素：触发按钮在异步请求期间常被临时 disabled，
+     焦点会掉到 body，恢复时应优先还给它而不是 body。 */
+  let lastFocused = null;
+  document.addEventListener('focusin', function(e){
+    if(e.target && e.target !== document.body && e.target !== document.documentElement) lastFocused = e.target;
+  });
+  function focusables(modal){
+    return Array.prototype.filter.call(modal.querySelectorAll(sel), function(el){ return el.offsetParent !== null; });
   }
-  let lastFocus = null, wasOpen = false;
+  function focusFirst(modal){
+    if(!modal) return;
+    const list = focusables(modal);
+    if(list.length){ list[0].focus(); return; }
+    if(!modal.hasAttribute('tabindex')) modal.setAttribute('tabindex', '-1');
+    modal.focus();
+  }
   function sync(){
-    const open = openModals();
-    if(open.length && !wasOpen){
-      lastFocus = document.activeElement;
-      const first = open[open.length - 1].querySelector(sel);
-      if(first) first.focus();
+    const open = modalOpenList();
+    const now = new Set(open);
+    open.forEach(noteModalOpen);
+    // 先处理关闭的弹窗：把焦点还给打开它之前的元素或上一级弹窗
+    Array.from(openEls).forEach(function(el){
+      if(now.has(el)) return;
+      openEls.delete(el);
+      const prev = backFocus.get(el);
+      backFocus.delete(el);
+      const top = topOpenModal();
+      if(prev && prev.focus && document.contains(prev) && !(prev.closest && prev.closest('.nv-mask[hidden]'))){
+        if(!top || top.contains(prev) || !prev.closest('.nv-mask')) prev.focus();
+        else focusFirst(top);
+      } else if(top){
+        focusFirst(top);
+      }
+    });
+    // 再处理新打开的弹窗：记录来源焦点并聚焦到最上层新弹窗
+    open.forEach(function(el){
+      if(openEls.has(el)) return;
+      openEls.add(el);
+      const active = document.activeElement;
+      const usable = function(x){
+        return !!(x && x !== document.body && x !== document.documentElement
+          && x.focus && document.contains(x)
+          && !(x.closest && x.closest('.nv-mask[hidden]')));
+      };
+      const origin = usable(active) ? active : (usable(lastFocused) ? lastFocused : active);
+      backFocus.set(el, origin);
+    });
+    const top = topOpenModal();
+    if(top && (!document.activeElement || !top.contains(document.activeElement))){
+      focusFirst(top);
     }
-    if(!open.length && wasOpen && lastFocus && lastFocus.focus){
-      lastFocus.focus();
-      lastFocus = null;
-    }
-    wasOpen = open.length > 0;
   }
   const mo = new MutationObserver(sync);
   document.querySelectorAll('.nv-mask').forEach(function(m){
@@ -13485,10 +13538,10 @@ updatePageMeta(state.tab);
   });
   document.addEventListener('keydown', function(e){
     if(e.key !== 'Tab') return;
-    const open = openModals();
+    const open = modalOpenList();
     if(!open.length) return;
     const modal = open[open.length - 1];
-    const list = Array.prototype.filter.call(modal.querySelectorAll(sel), function(el){ return el.offsetParent !== null; });
+    const list = focusables(modal);
     if(!list.length) return;
     const first = list[0], last = list[list.length - 1];
     if(e.shiftKey && document.activeElement === first){ e.preventDefault(); last.focus(); }
@@ -15795,25 +15848,6 @@ const PAGE_HTML = `<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- 通用确认 / 长文本输入（替代原生 confirm/prompt） -->
-  <div class="nv-mask" id="uiModal" hidden>
-    <div class="nv-card card-w460">
-      <div class="nv-head">
-        <h3 id="uiModalTitle">提示</h3>
-        <button type="button" class="nv-x" aria-label="关闭" id="uiModalClose">×</button>
-      </div>
-      <div class="nv-body">
-        <p class="nv-tip pre-wrap" id="uiModalText"></p>
-        <textarea id="uiModalInput" aria-label="输入内容" spellcheck="false" class="ui-textarea"></textarea>
-      </div>
-      <div class="nv-foot">
-        <span class="nv-msg" id="uiModalMsg"></span>
-        <button type="button" id="uiModalCancel">取消</button>
-        <button type="button" class="pri" id="uiModalOk">确定</button>
-      </div>
-    </div>
-  </div>
-
   <!-- Bark 详细设置 -->
   <div class="nv-mask" id="barkModal" hidden>
     <div class="nv-card">
@@ -15944,6 +15978,25 @@ const PAGE_HTML = `<!DOCTYPE html>
       <div class="nv-foot">
         <span class="nv-msg" id="sessionsMsg"></span>
         <button type="button" id="sessionsRefresh">刷新</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 通用确认 / 长文本输入（替代原生 confirm/prompt） -->
+  <div class="nv-mask" id="uiModal" hidden>
+    <div class="nv-card card-w460">
+      <div class="nv-head">
+        <h3 id="uiModalTitle">提示</h3>
+        <button type="button" class="nv-x" aria-label="关闭" id="uiModalClose">×</button>
+      </div>
+      <div class="nv-body">
+        <p class="nv-tip pre-wrap" id="uiModalText"></p>
+        <textarea id="uiModalInput" aria-label="输入内容" spellcheck="false" class="ui-textarea"></textarea>
+      </div>
+      <div class="nv-foot">
+        <span class="nv-msg" id="uiModalMsg"></span>
+        <button type="button" id="uiModalCancel">取消</button>
+        <button type="button" class="pri" id="uiModalOk">确定</button>
       </div>
     </div>
   </div>

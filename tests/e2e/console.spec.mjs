@@ -151,6 +151,9 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
       return json({ telegram: {}, qq: {}, bark: {}, email: {} });
     }
     if (path === '/api/notify/test') return json({ ok: true });
+    if (path === '/api/maintenance/rekey') {
+      return json({ dryRun: true, notify: { migrated: 1 }, platforms: {} });
+    }
 
     if (path === '/trae/api/list') return json(listPayload(state.accounts));
     if (path === '/wb/api/list') return json(listPayload(state.wbAccounts));
@@ -805,6 +808,38 @@ test('Trae 粘贴回调绑定成功后列表立即显示新账号，不受 KV �
   await expect(page.locator('#list-trae tbody tr')).toHaveCount(1, { timeout: 8000 });
   await expect(page.locator('#list-trae')).toContainText('Trae 新号');
   expect(state.accounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
+  expect(errors).toEqual([]);
+});
+
+test('备份弹窗内打开的确认框显示在最上层且可点击，关闭后焦点回到触发按钮', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('#backupOpen');
+  await expect(page.locator('#backupModal')).toBeVisible();
+
+  await page.click('#rekeyBtn');
+  await expect(page.locator('#uiModal')).toBeVisible();
+  await expect(page.locator('#uiModalText')).toContainText('将把 1 条记录');
+  // 确认框必须在最上层：其确定按钮位置命中的元素属于 #uiModal
+  const onTop = await page.evaluate(() => {
+    const btn = globalThis.document.getElementById('uiModalOk');
+    const r = btn.getBoundingClientRect();
+    const el = globalThis.document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !!(el && el.closest('#uiModal'));
+  });
+  expect(onTop).toBe(true);
+  // 焦点应位于确认框内
+  const focusInUi = await page.evaluate(() => !!(globalThis.document.activeElement && globalThis.document.activeElement.closest('#uiModal')));
+  expect(focusInUi).toBe(true);
+
+  // Esc 只关闭最上层的确认框，父弹窗仍在，焦点回到触发按钮
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#uiModal')).toBeHidden();
+  await expect(page.locator('#backupModal')).toBeVisible();
+  await expect(page.locator('#rekeyBtn')).toBeFocused();
   expect(errors).toEqual([]);
 });
 
