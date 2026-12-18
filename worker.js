@@ -11587,6 +11587,7 @@ function logout(msg, notifyServer){
   for(const k in loadSeq) loadSeq[k] = 0;
   for(const k in listSearch) listSearch[k] = '';
   for(const k in listPage) listPage[k] = 1;
+  for(const k in pendingRender) pendingRender[k] = false;
   document.querySelectorAll('[data-search]').forEach(function(i){ i.value = ''; });
   $('#pwd').value = '';
   $('#list-trae').innerHTML = '<div class="empty">加载中…</div>';
@@ -12050,7 +12051,7 @@ function startRename(el){
   input.select();
 
   let done = false;
-  function restore(){ td.innerHTML = labCellHtml(p, id, old, extra); bindDel(); }
+  function restore(){ td.innerHTML = labCellHtml(p, id, old, extra); bindDel(); flushPendingRender(p); }
   function finish(save){
     if(done) return;
     done = true;
@@ -13182,6 +13183,16 @@ const pendingAdded = { trae:new Map(), wb:new Map(), qoder:new Map(), doubao:new
 /* 改名后的本地覆盖：KV 列表读有延迟，刚改名立刻拉 /list 可能还是旧备注。
    先在本机记住新备注并覆盖到列表，等服务端回传一致后自动撤掉。 */
 const pendingRenames = { trae:new Map(), wb:new Map(), qoder:new Map(), doubao:new Map(), mm:new Map() };
+/* 备注编辑期间到达的列表响应先暂存数据，等编辑结束后再统一重绘，避免丢更新 */
+const pendingRender = { trae:false, wb:false, qoder:false, doubao:false, mm:false };
+function flushPendingRender(p){
+  if(!pendingRender[p] || hasActiveRename(p)) return;
+  pendingRender[p] = false;
+  if(state.data[p]){
+    renderPlatform(p, state.data[p]);
+    renderStat();
+  }
+}
 function rememberRename(p, id, label){
   if(!pendingRenames[p]) pendingRenames[p] = new Map();
   pendingRenames[p].set(String(id), { label:String(label), at:Date.now() });
@@ -13211,6 +13222,7 @@ function applyRenameLocal(p, id, label){
     renderPlatform(p, d);
     renderStat();
   }
+  flushPendingRender(p);
 }
 function hasActiveRename(p){
   const box = document.getElementById('list-' + p);
@@ -13262,12 +13274,14 @@ function load(p){
   return api(API_URL.list[p])
     .then(function(d){
       if(seq !== loadSeq[p]) return;
-      // 正在编辑备注时不要重绘列表，否则后台刷新会把输入框冲掉，看起来像自动退出编辑
-      if(hasActiveRename(p)) return;
       if(d && d.today) serverToday = d.today;
       mergePendingAccounts(p, d);
       mergePendingRenames(p, d);
       mergeRecentSigns(p, d);
+      state.data[p] = d;
+      // 正在编辑备注时先存数据但不重绘（否则输入框会被冲掉）；编辑结束后自动补渲染
+      if(hasActiveRename(p)){ pendingRender[p] = true; return; }
+      pendingRender[p] = false;
       renderPlatform(p, d);
       renderStat();
       if(p === 'trae') backfillTraeRows(d);

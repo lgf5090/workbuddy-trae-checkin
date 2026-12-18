@@ -949,6 +949,35 @@ test('MiniMax Code 设备码授权成功后列表立即显示账号', async ({ p
   expect(errors).toEqual([]);
 });
 
+test('备注编辑期间后台刷新不丢数据：编辑结束后自动补渲染', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.accounts = [{ ...traeAccount(1), id: 'a1', label: '旧名' }];
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(1);
+
+  await page.click('.pen[data-rename="trae|a1"]');
+  await expect(page.locator('#list-trae .lab-edit')).toBeVisible();
+  await page.fill('#list-trae .lab-edit', '新名');
+
+  // 编辑中后台刷新带来新数据（改名 + 新增账号）：此刻不能打断输入
+  state.accounts = [
+    { ...traeAccount(1), id: 'a1', label: '后台更新名' },
+    { ...traeAccount(2), id: 'a2', label: '新增号' },
+  ];
+  await page.evaluate(() => globalThis.load('trae'));
+  await expect(page.locator('#list-trae .lab-edit')).toBeVisible();
+  await expect(page.locator('#list-trae .lab-edit')).toHaveValue('新名');
+
+  // 取消编辑后，把被延迟的后台刷新渲染出来，数据不丢
+  await page.press('#list-trae .lab-edit', 'Escape');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(2);
+  await expect(page.locator('#list-trae')).toContainText('后台更新名');
+  await expect(page.locator('#list-trae')).toContainText('新增号');
+  expect(errors).toEqual([]);
+});
+
 test('豆包修改备注实时生效，且编辑中后台刷新不打断输入', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
