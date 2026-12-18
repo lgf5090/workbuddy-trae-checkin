@@ -53,8 +53,7 @@ function makeStaleKV() {
 }
 
 function makeKit(kv, state) {
-  let kit;
-  kit = __test.makePlatformKit({
+  const kit = __test.makePlatformKit({
     name: 'stale-test',
     kv: () => kv,
     masterKey: () => MASTER,

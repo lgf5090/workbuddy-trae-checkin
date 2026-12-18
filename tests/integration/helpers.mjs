@@ -37,7 +37,6 @@ function defaultOutbound(request) {
 }
 
 export async function createHarness({ bindings = {}, outbound = defaultOutbound, origin = 'https://worker.test', ratelimits } = {}) {
-  let mf;
   const selfHost = new URL(origin).hostname;
   const outboundService = async (request) => {
     const url = new URL(request.url);
@@ -49,7 +48,7 @@ export async function createHarness({ bindings = {}, outbound = defaultOutbound,
     return outbound(request);
   };
 
-  mf = new Miniflare(convertV4MiniflareOptions({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     scriptPath: path.join(ROOT, 'worker.js'),
     modules: true,
     compatibilityDate: '2026-12-10',
