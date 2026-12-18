@@ -2946,7 +2946,9 @@ async function completeLogin(env, sess, p) {
   sess.via = via;
   sess.error = '';
   await putLoginSession(env, sess);
-  return { ok: true, label: acct.label, id: acct.id, via };
+  // 返回完整账号快照：KV 列表读取可能滞后，前端先乐观插入再等列表追平
+  const snapshot = kit.publicAccount(acct, Date.now(), bjDay());
+  return { ok: true, label: acct.label, id: acct.id, via, account: snapshot };
 }
 
 /** 第一步：生成设备身份 + PKCE + 授权链接 */
@@ -3072,7 +3074,7 @@ async function handleLoginClaim(request, env) {
 
   try {
     const r = await completeLogin(env, sess, p);
-    return json({ ok: true, label: r.label, id: r.id, via: r.via });
+    return json({ ok: true, label: r.label, id: r.id, via: r.via, ...(r.account ? { account: r.account } : {}) });
   } catch (e) {
     sess.status = 'error';
     sess.error = e.message;
@@ -4601,7 +4603,13 @@ async function handleLoginPoll(request, env) {
     if (done) {
       try {
         const d = JSON.parse(done);
-        return json({ status: 'ok', id: d.id, label: d.label, region: d.region });
+        return json({
+          status: 'ok',
+          id: d.id,
+          label: d.label,
+          region: d.region,
+          ...(d.account ? { account: d.account } : {}),
+        });
       } catch {
         /* 快照损坏就按过期处理 */
       }
@@ -4682,13 +4690,15 @@ async function handleLoginPoll(request, env) {
     machineId: sess.machineId,
     region: region.key,
   });
+  // 返回完整账号快照：KV 列表读取可能滞后，前端先乐观插入再等列表追平
+  const snapshot = kit.publicAccount(acct, Date.now(), bjDay());
   await env.QODER_KV.put(
     `login:done:${nonce}`,
-    JSON.stringify({ id: acct.id, label: acct.label, region: region.key }),
+    JSON.stringify({ id: acct.id, label: acct.label, region: region.key, account: snapshot }),
     { expirationTtl: 300 },
   ).catch(() => null);
   await env.QODER_KV.delete(loginKey(nonce));
-  return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key });
+  return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key, account: snapshot });
 }
 
 /** 把一条令牌落成账号记录（加密存 KV；同一账号重复授权时更新已有记录） */
@@ -13598,6 +13608,9 @@ function claimTrae(){
     .then(function(d){
       $('#traeQrStatus').textContent = '登录成功，已保存为「' + d.label + '」';
       $('#traeQrUrl').value = '';
+      // KV 列表可能尚未追上：先用响应里的账号快照乐观插入，随后定时重拉
+      if(d && d.account) addPendingAccount('trae', d.account);
+      scheduleAddedReload('trae');
       return load('trae');
     })
     .catch(function(e){ $('#traeQrErr').textContent = String(e.message || e); })
@@ -13787,8 +13800,10 @@ function bindQoderAdd(sel, region, regionName){
             if(r.status === 'ok'){
               stopQoderQr();
               if(win && !win.closed){ try { win.close(); } catch(e){} }
+              if(r.account) addPendingAccount('qoder', r.account);
               $('#qoderQrStatus').textContent = regionName + '登录成功，已保存为「' + r.label + '」';
               load('qoder');
+              scheduleAddedReload('qoder');
             }else if(r.status === 'expired'){
               stopQoderQr();
               $('#qoderQrStatus').textContent = String(r.error || '授权会话已过期，请重新添加账号');

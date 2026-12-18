@@ -112,6 +112,8 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     lastWbImport: null,
     wbAccounts: [],
     wbLoginPollCalls: 0,
+    qoderAccounts: [],
+    qoderLoginPollCalls: 0,
     mmAccounts: [],
     mmLoginPollCalls: 0,
     dbQrStartBody: null,
@@ -157,8 +159,62 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
       const extra = path.startsWith('/qoder')
         ? { machine: { cn: { configured: false, source: 'none' }, intl: { configured: false, source: 'none' } }, envKeys: [] }
         : {};
-      const accounts = path === '/doubao/api/list' ? (state.dbAccounts || []) : [];
+      const accounts = path === '/doubao/api/list' ? (state.dbAccounts || []) : (state.qoderAccounts || []);
       return json({ ...listPayload(accounts), ...extra });
+    }
+
+    if (path === '/qoder/api/login/start') {
+      return json({ ok: true, nonce: 'qoder-nonce-e2e', region: 'cn', regionName: '国内版', authUrl: 'about:blank' });
+    }
+    if (path === '/qoder/api/login/poll') {
+      state.qoderLoginPollCalls++;
+      const account = {
+        id: 'qoder-login-1',
+        label: 'Qoder 新号',
+        region: 'cn',
+        regionName: '国内版',
+        lastState: 'new',
+        lastMsg: '授权完成，尚未运行',
+        lastRun: null,
+        lastOkDate: null,
+        totalSigned: 0,
+        enabled: true,
+        cooldownUntil: 0,
+        failStreak: 0,
+        today: TODAY,
+        signedToday: false,
+        ranToday: false,
+        machine: { own: false, configured: false, source: 'none' },
+        totalCredit: 0,
+        credits: null,
+        lastCredit: null,
+      };
+      return json({ status: 'ok', id: account.id, label: account.label, region: 'cn', account });
+    }
+    if (path === '/trae/api/login/claim') {
+      const account = {
+        id: 'trae-login-1',
+        label: 'Trae 新号',
+        lastState: 'new',
+        lastMsg: '扫码登录，尚未运行',
+        lastRun: null,
+        lastOkDate: null,
+        totalSigned: 0,
+        enabled: true,
+        cooldownUntil: 0,
+        failStreak: 0,
+        today: TODAY,
+        signedToday: false,
+        ranToday: false,
+        lastCredit: null,
+        creditVerified: true,
+        plan: null,
+        credits: null,
+        totalCredit: 0,
+        hasKeys: true,
+        hasDevice: true,
+      };
+      return json({ ok: true, id: account.id, label: account.label, account });
     }
 
     if (path === '/wb/api/login/start') {
@@ -713,6 +769,42 @@ test('WorkBuddy 国际版令牌导入表单可提交并清空', async ({ page })
   await expect(page.locator('#wbImpUid')).toHaveValue('');
   await expect(page.locator('#wbImpToken')).toHaveValue('');
   await expect(page.locator('#wbImport')).toHaveText('导入国际版账号');
+  expect(errors).toEqual([]);
+});
+
+test('Qoder 授权成功后列表立即显示新账号，不受 KV 列表缓存延迟影响', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('popup', (p) => p.close().catch(() => {}));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="qoder"]');
+  await expect(page.locator('#panel-qoder')).toBeVisible();
+  await expect(page.locator('#list-qoder .empty')).toBeVisible();
+
+  await page.click('#qoderAddCn');
+  await expect(page.locator('#list-qoder tbody tr')).toHaveCount(1, { timeout: 8000 });
+  await expect(page.locator('#list-qoder')).toContainText('Qoder 新号');
+  expect(state.qoderLoginPollCalls).toBeGreaterThan(0);
+  expect(state.qoderAccounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
+  expect(errors).toEqual([]);
+});
+
+test('Trae 粘贴回调绑定成功后列表立即显示新账号，不受 KV 列表缓存延迟影响', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  state.accounts = [];
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await expect(page.locator('#list-trae .empty')).toBeVisible();
+
+  await page.fill('#traeQrUrl', 'http://127.0.0.1:17388/?authCode=code-e2e&loginTraceID=trace-e2e');
+  await page.click('#traeQrClaim');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(1, { timeout: 8000 });
+  await expect(page.locator('#list-trae')).toContainText('Trae 新号');
+  expect(state.accounts.length).toBe(0, '后端列表仍为空时前端也要保持乐观显示');
   expect(errors).toEqual([]);
 });
 
