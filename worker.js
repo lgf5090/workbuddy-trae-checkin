@@ -1437,8 +1437,10 @@ function makePlatformKit(spec) {
     // 带到新 metadata 之后自然就出现在列表里，避免一次性全量解密触发 1102。
     const needHead = need.slice(0, LIST_DECRYPT_CAP);
     const pendingIds = need.slice(LIST_DECRYPT_CAP).map((m) => m.id);
+    const pendingSet = new Set(pendingIds);
     const loaded = new Map();
     const brokenIds = [];
+    const brokenSet = new Set();
     const needMigrate = [];
     if (needHead.length) {
       const settled = await Promise.allSettled(needHead.map((m) => getAccount(env, m.id)));
@@ -1447,7 +1449,10 @@ function makePlatformKit(spec) {
           loaded.set(needHead[i].id, publicAccount(s.value, now, today));
           needMigrate.push(needHead[i].id);
         } else {
-          brokenIds.push(needHead[i].id);
+          if (!brokenSet.has(needHead[i].id)) {
+            brokenSet.add(needHead[i].id);
+            brokenIds.push(needHead[i].id);
+          }
         }
       });
     }
@@ -1473,7 +1478,10 @@ function makePlatformKit(spec) {
       const a = metaOk ? m.metadata : loaded.get(m.id);
       if (!a) {
         // 还没轮到解密的旧记录不算损坏，别把它们误报成「无法解密」
-        if (!pendingIds.includes(m.id) && !brokenIds.includes(m.id)) brokenIds.push(m.id);
+        if (!pendingSet.has(m.id) && !brokenSet.has(m.id)) {
+          brokenSet.add(m.id);
+          brokenIds.push(m.id);
+        }
         continue;
       }
       // today / signedToday / ranToday 跨天会过期，按当前时间重新判定
@@ -1653,8 +1661,18 @@ function makePlatformKit(spec) {
   };
 }
 
+/* 模块入口只接受经外壳派发的内部请求：用一个进程内 Symbol 标记，不再把 ADMIN_TOKEN 明文塞进 Request 头后模块二次鉴权 */
+const MODULE_AUTH = Symbol('module-auth');
+function trustedCtx(ctx) {
+  return {
+    [MODULE_AUTH]: true,
+    waitUntil: (p) => (ctx && typeof ctx.waitUntil === 'function' ? ctx.waitUntil(p) : Promise.resolve(p)),
+    passThroughOnException: () => { if (ctx && typeof ctx.passThroughOnException === 'function') ctx.passThroughOnException(); },
+  };
+}
+
 /**
- * 模块入口：统一处理路径归一、/api/* 管理员鉴权与异常兜底，
+ * 模块入口：统一处理路径归一、内部调用鉴权与异常兜底，
  * 各平台只交一张「方法 + 路径 → 处理函数」的路由表。
  */
 function makeModuleFetch({ routes }) {
@@ -1664,12 +1682,12 @@ function makeModuleFetch({ routes }) {
     const method = request.method.toUpperCase();
     try {
       if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
-      const a = requireAdmin(request, env);
-      if (!a.ok) return a.res;
+      if (!(ctx && ctx[MODULE_AUTH] === true)) return json({ error: 'forbidden' }, 403);
       const hit = routes[method + ' ' + path];
       if (!hit) return json({ error: 'not found' }, 404);
       return await hit(request, env, url);
     } catch (e) {
+      if (e && e.expose && e.status && e.status < 500) return json({ error: e.message }, e.status);
       // 与顶层 500 保持一致：不把内部错误回显给调用方，详细原因只写进结构化日志
       logEvent(env, 'error', 'module.exception', { path, method, error: String(e && e.message || e) });
       return json({ error: '服务器内部错误' }, 500);
@@ -7944,9 +7962,17 @@ function json(data, status = 200, extraHeaders) {
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
+/** 读取请求体并解析 JSON：超限抛 413（可回显），格式错误返回 null（调用方按 400 处理） */
 async function readBody(request, limit = MAX_BODY_BYTES) {
-  const raw = await readRawBounded(request, limit);
-  if (raw === null) return null;
+  const detail = await _readRawBounded(request, limit);
+  if (detail.tooLarge) {
+    const err = new Error('请求体过大（上限 ' + Math.max(1, Math.ceil(limit / 1024)) + 'KB）');
+    err.status = 413;
+    err.expose = true;
+    throw err;
+  }
+  if (!detail.ok) return null;
+  const raw = detail.text;
   try {
     return raw ? JSON.parse(raw) : {};
   } catch {
@@ -7954,13 +7980,14 @@ async function readBody(request, limit = MAX_BODY_BYTES) {
   }
 }
 
-/** 流式读取原始请求体：超过 limit 立刻中止并返回 null（验签前先算摘要也走这里） */
-async function readRawBounded(request, limit = MAX_BODY_BYTES) {
+/** 流式读取原始请求体：区分「超限」与「读取错误」，超限立刻取消上传流 */
+async function _readRawBounded(request, limit = MAX_BODY_BYTES) {
   try {
     const stream = request.body;
     if (!stream || typeof stream.getReader !== 'function') {
       const raw = await request.text();
-      return raw.length > limit ? null : raw;
+      if (raw.length > limit) return { ok: false, tooLarge: true };
+      return { ok: true, text: raw };
     }
     const reader = stream.getReader();
     const chunks = [];
@@ -7971,7 +7998,7 @@ async function readRawBounded(request, limit = MAX_BODY_BYTES) {
       total += value.byteLength;
       if (total > limit) {
         await reader.cancel().catch(() => {});
-        return null;
+        return { ok: false, tooLarge: true };
       }
       chunks.push(value);
     }
@@ -7981,10 +8008,16 @@ async function readRawBounded(request, limit = MAX_BODY_BYTES) {
       buf.set(c, off);
       off += c.byteLength;
     }
-    return _dec.decode(buf);
+    return { ok: true, text: _dec.decode(buf) };
   } catch {
-    return null;
+    return { ok: false };
   }
+}
+
+/** 流式读取原始请求体：超过 limit 立刻中止并返回 null（验签前先算摘要也走这里） */
+async function readRawBounded(request, limit = MAX_BODY_BYTES) {
+  const r = await _readRawBounded(request, limit);
+  return r.ok ? r.text : null;
 }
 
 /* 控制台静态资源：CSS / JS 在源码层面就是独立常量，部署仍然是单文件；
@@ -8537,16 +8570,6 @@ function requireCron(request, env) {
   return { ok: true };
 }
 
-/** 平台模块内部的自请求鉴权：只认 ADMIN_TOKEN（模块间用 INTERNAL_SECRET 在网关层换过） */
-function requireAdmin(request, env) {
-  const given =
-    request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
-  if (!safeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
-  return { ok: true };
-}
-
 /** 管理员鉴权 + 按 IP 限流：guardAdmin 只接受会话；内部路径显式 allowInternal。 */
 async function guardAdmin(request, env, { allowInternal = false } = {}) {
   // 先认有效会话/内部令牌：共享 NAT 下别人把 IP 锁了，不能连带已登录的管理员一起挡在门外。
@@ -8590,12 +8613,11 @@ async function runPlatform(mod, env, origin, force, deadline = 0, ctx = null) {
   const target = new URL('/api/run' + (force ? '?force=1' : ''), base);
   const req = new Request(target.toString(), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': String(env.ADMIN_TOKEN || '') },
+    headers: { 'Content-Type': 'application/json' },
     body: '{}',
   });
   const runEnv = deadline ? { ...env, RUN_DEADLINE: deadline } : env;
-  const runCtx = ctx || { waitUntil() {}, passThroughOnException() {} };
-  const res = await mod.fetch(req, runEnv, runCtx);
+  const res = await mod.fetch(req, runEnv, trustedCtx(ctx));
   const data = await res.json().catch(() => ({ error: 'HTTP ' + res.status }));
   return data;
 }
@@ -8762,13 +8784,10 @@ async function setAllAccountsEnabled(env, ctx, enabled) {
     try {
       const req = new Request('https://internal/api/enable', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Admin-Token': String(env.ADMIN_TOKEN || ''),
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ all: true, enabled }),
       });
-      const res = await mod.fetch(req, e, ctx);
+      const res = await mod.fetch(req, e, trustedCtx(ctx));
       out[key] = await res.json();
     } catch (err) {
       out[key] = { error: friendlyError(err) };
@@ -13533,8 +13552,8 @@ function runAllNow(){
       const poll = function(){
         tries++;
         return api('/api/jobs/' + encodeURIComponent(d.jobId)).then(function(job){
-          if(job && job.state === 'done') return job.result || {};
-          if(job && job.state === 'error') throw new Error(job.error || '全部签到失败');
+          if(job && job.status === 'done') return job.result || {};
+          if(job && job.status === 'error') throw new Error(job.error || '全部签到失败');
           if(tries > 240) throw new Error('任务仍在后台运行，请稍后刷新查看结果');
           return new Promise(function(res){ setTimeout(res, 2000); }).then(poll);
         });
@@ -16615,6 +16634,7 @@ export default {
         if (!body) return json({ error: '请求体JSON格式错误' }, 400);
         const sid = String(body.sid || '').trim();
         if (!sid) return json({ error: '缺少 sid' }, 400);
+        if (!/^[0-9a-f]{16}$/.test(sid)) return json({ error: 'sid 格式不正确' }, 400);
         if (env.KV) {
           try {
             await env.KV.delete('session:dev:' + sid);
@@ -16810,7 +16830,7 @@ export default {
         const deadline = startedAt + runBudgetMs(env);
         if (env.KV) {
           await env.KV.put('system:job:' + jobId, JSON.stringify({
-            id: jobId, state: 'running', at: startedAt, force,
+            id: jobId, status: 'running', at: startedAt, force,
           }), { expirationTtl: 3600 }).catch(() => null);
         }
         ctx.waitUntil((async () => {
@@ -16818,14 +16838,14 @@ export default {
             const result = await runAll(env, url.origin, force, null, { deadline, ctx });
             if (env.KV) {
               await env.KV.put('system:job:' + jobId, JSON.stringify({
-                id: jobId, state: 'done', at: Date.now(), startedAt, result,
+                id: jobId, status: 'done', at: Date.now(), startedAt, result,
               }), { expirationTtl: 3600 }).catch(() => null);
             }
           } catch (e) {
             logError(env, 'runall.job_failed', e, { jobId });
             if (env.KV) {
               await env.KV.put('system:job:' + jobId, JSON.stringify({
-                id: jobId, state: 'error', at: Date.now(), startedAt,
+                id: jobId, status: 'error', at: Date.now(), startedAt,
                 error: friendlyError(e) || '全部签到失败',
               }), { expirationTtl: 3600 }).catch(() => null);
             }
@@ -17008,16 +17028,10 @@ export default {
         const allowInternal = (subPath === '/api/run-one' || subPath === '/api/run-batch') && method === 'POST';
         const a = await guardAdmin(request, env, { allowInternal });
         if (!a.ok) return a.res;
-        let fwd = request;
-        if (a.via !== 'password') {
-          // 会话令牌/内部密钥只在入口有效；转发给模块前换成 ADMIN_TOKEN
-          const h = new Headers(request.headers);
-          h.set('X-Admin-Token', String(env.ADMIN_TOKEN || ''));
-          fwd = new Request(request, { headers: h });
-        }
         // 不再加外层账号锁：模块 run-one 已经在 runSigninLocked 里用账号锁串行化，
         // 外层锁键名不同、互不感知，只会多出 3~4 次 KV 写。
-        const res = await mod.fetch(repath(fwd, subPath), envFn(env), ctx);
+        // 转发时用进程内 Symbol 标记内部调用，不再把 ADMIN_TOKEN 明文塞进请求头。
+        const res = await mod.fetch(repath(request, subPath), envFn(env), trustedCtx(ctx));
         const platform = prefix.replace(/^\/|\/$/g, '');
         // 手动签到失败同样要推送；run-batch 是内部分片，由 run-all/cron 汇总，不重复发
         if (method === 'POST' && (subPath === '/api/run' || subPath === '/api/run-one')) {
@@ -17033,6 +17047,7 @@ export default {
 
       return json({ error: 'not found' }, 404);
     } catch (e) {
+      if (e && e.expose && e.status && e.status < 500) return json({ error: e.message }, e.status);
       // 未鉴权请求也能到这里：不要把内部错误原文回显出去，日志里保留完整堆栈
       logError(env, 'request.error', e, { method, path });
       return json({ error: '服务器内部错误' }, 500);

@@ -132,7 +132,7 @@ test('超限请求体被流式截断，不会先读进内存再丢弃', async (t
   } catch {
     status = 'reset';
   }
-  assert.ok(status === 401 || status === 'reset', 'status=' + status);
+  assert.ok(status === 401 || status === 413 || status === 'reset', 'status=' + status);
 
   // 实例仍然健康，后续请求不受影响
   assert.equal((await h.fetch('/health')).status, 200);

@@ -19,12 +19,12 @@ test('/api/run-all 返回 202 与 jobId，可通过 /api/jobs/:id 轮询完成�
     const r = await h.fetch('/api/jobs/' + data.jobId, { headers: { cookie } });
     if (r.status === 200) {
       job = await r.json();
-      if (job.state === 'done' || job.state === 'error') break;
+      if (job.status === 'done' || job.status === 'error') break;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   assert.ok(job, '应能读到任务状态');
-  assert.equal(job.state, 'done', job.error || '');
+  assert.equal(job.status, 'done', job.error || '');
   assert.equal(job.result && typeof job.result, 'object');
   for (const p of ['trae', 'wb', 'qoder', 'doubao', 'mm']) {
     assert.ok(job.result[p], '结果应包含平台 ' + p);

@@ -154,10 +154,10 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     if (path === '/api/run-all') return json({ accepted: true, jobId: 'job-e2e' }, 202);
     if (path === '/api/jobs/job-e2e') {
       state.jobPolls = (state.jobPolls || 0) + 1;
-      if (state.jobPolls < 2) return json({ id: 'job-e2e', state: 'running' });
+      if (state.jobPolls < 2) return json({ id: 'job-e2e', status: 'running' });
       return json({
         id: 'job-e2e',
-        state: 'done',
+        status: 'done',
         result: {
           trae: { results: [{ id: 'a0', label: 'E2E-0', state: 'checked', points: 100 }] },
           wb: { results: [] },
