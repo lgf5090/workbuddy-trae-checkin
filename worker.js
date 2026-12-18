@@ -8176,13 +8176,21 @@ async function signSession(env, ttlSec = SESSION_TTL, ua = '') {
   const payload = b64urlEncode(_enc.encode(JSON.stringify({ v: 1, iat, exp, sid })));
   const key = await _sessionKey(env);
   const sig = await crypto.subtle.sign('HMAC', key, _enc.encode(payload));
-  // 登记到 KV：TTL 与会话一致，吊销时直接删掉这个键
+  // 登记到 KV：TTL 与会话一致，吊销时直接删掉这个键。
+  // verifySession 要求这条记录存在，登记失败必须让登录失败（不能签发随后必然 401 的会话）。
   if (env.KV) {
     try {
-      await env.KV.put('session:dev:' + sid, JSON.stringify({ iat, exp, ua: String(ua || '').slice(0, 120) }), {
+      const meta = { iat, exp, ua: String(ua || '').slice(0, 120) };
+      await env.KV.put('session:dev:' + sid, JSON.stringify(meta), {
         expirationTtl: ttlSec + 60,
+        metadata: meta,
       });
-    } catch { /* 登记失败不影响登录，只是无法按设备吊销 */ }
+    } catch (e) {
+      const err = new Error('会话登记失败，请稍后重试');
+      err.code = 'SESSION_REGISTER_FAILED';
+      err.cause = e;
+      throw err;
+    }
   }
   return { token: payload + '.' + b64urlEncode(sig), exp, iat, sid };
 }
@@ -16171,8 +16179,16 @@ export default {
           return json({ ok: true, via: a.via });
         }
         logEvent(env, 'info', 'login.success', { ip: rateLimitIp(ip) });
+        let s;
+        try {
+          s = await signSession(env, SESSION_TTL, request.headers.get('user-agent') || '');
+        } catch (e) {
+          logEvent(env, 'error', 'session.register_failed', {
+            error: String((e && e.message) || e),
+          });
+          return json({ error: '登录会话登记失败，请稍后重试' }, 503);
+        }
         await clearLoginRate(env, ip);
-        const s = await signSession(env, SESSION_TTL, request.headers.get('user-agent') || '');
         rememberSelfOrigin(env, ctx, url.origin);
         return json({ ok: true, exp: s.exp, sid: s.sid }, 200, {
           'Set-Cookie': sessionCookie(s.token, { secure: url.protocol === 'https:' }),
