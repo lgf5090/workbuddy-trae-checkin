@@ -40,7 +40,8 @@ test('putAccount：tombstone 读取瞬时失败重试后仍可正常写入', asy
   const env = { KV: kv };
   const ok = await kit.putAccount(env, { id: 'a1', label: '账号', refreshToken: 'fresh-token' });
   assert.equal(ok, true);
-  assert.equal(deletedReads, 2, '第一次读 tombstone 失败后应重试');
+  // 第一次 tombstone 读失败后重试成功（2 次），封印后写回前再做一次确认（+1）
+  assert.equal(deletedReads, 3, '第一次读 tombstone 失败后应重试，且写回前再确认一次');
   const saved = await kit.getAccount(env, 'a1');
   assert.equal(saved.refreshToken, 'fresh-token');
 });
