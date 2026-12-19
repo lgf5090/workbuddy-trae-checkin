@@ -12033,11 +12033,10 @@ function brokenBanner(p, d){
 const FILTER_STATE_WORDS = {
   new:'待运行 未运行', checked:'已签 已领取 成功', already:'已签 已领取',
   skipped:'已签 跳过', pending:'待确认', confirming:'待确认',
-  error:'失败 查询失败', token_dead:'失效 令牌失效 cookie失效',
+  error:'失败 查询失败', token_dead:'失效 令牌失效 cookie失效 cookie 失效 登录失效',
   rate:'限流', cooldown:'限流 冷却', wait:'无可领 暂无可领',
   available:'可领取 待领', inactive:'无活动 无签到', official:'待开放',
   blocked:'设备已领', busy:'处理中', disabled:'已停用',
-  token_dead:'失效 令牌失效 cookie失效 cookie 失效 登录失效',
 };
 const FILTER_REGION_WORDS = { cn:'国内版', intl:'国际版' };
 const FILTER_KIND_WORDS = { doubao:'豆包 个人号', work:'豆包工作' };
