@@ -143,6 +143,7 @@ test('rateLimitIp 对压缩在低位的 IPv6 也按 /64 聚合', () => {
   assert.equal(a, '2606:4700:4700:0::/64');
   // ::ffff: 映射地址还原成 IPv4：与裸 IPv4 同桶，不同 IPv4 互不误伤
   assert.equal(__test.rateLimitIp('::ffff:198.51.100.7'), '198.51.100.7');
+  assert.equal(__test.rateLimitIp('::ffff:198.51.100.8'), '198.51.100.8');
   assert.notEqual(
     __test.rateLimitIp('::ffff:198.51.100.7'),
     __test.rateLimitIp('::ffff:198.51.100.8')

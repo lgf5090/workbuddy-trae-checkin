@@ -382,6 +382,41 @@ async function readBytesBounded(res, maxBytes, tooBigMsg = '响应体过大') {
   return out;
 }
 
+/** 有界读取响应文本，防止异常上游返回超大响应耗尽 Worker 内存 */
+async function readResponseTextBounded(res, limit = 512 * 1024) {
+  const cl = Number(res.headers && res.headers.get('content-length') || 0);
+  if (cl > limit) {
+    try { res.body?.cancel?.(); } catch {}
+    throw new Error('响应体过大');
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = await res.text();
+    if (_enc.encode(text).length > limit) throw new Error('响应体过大');
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        try { await reader.cancel(); } catch {}
+        throw new Error('响应体过大');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+  return _dec.decode(buf);
+}
+
 /** 把上游二维码图片统一转成 data URL：避免外链图片被页面 CSP（img-src 'self' data:）拦截 */
 async function normalizeQrImage(image) {
   const raw = String(image || '').trim();
@@ -398,13 +433,16 @@ async function normalizeQrImage(image) {
   }
   let u;
   try { u = new URL(raw); } catch { throw new Error('二维码地址不合法'); }
-  if (u.protocol !== 'https:') throw new Error('二维码地址必须使用 HTTPS');
-  const host = u.hostname.toLowerCase();
+  if (u.protocol !== 'https:' || u.username || u.password) throw new Error('二维码地址必须使用 HTTPS');
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
   if (!QR_IMAGE_HOSTS.some((h) => host === h || host.endsWith('.' + h))) {
     throw new Error('二维码图片域名不在白名单内');
   }
   const res = await fetchWithTimeout(raw, { redirect: 'manual' }, 8000);
-  if (res.status >= 300 && res.status < 400) throw new Error('二维码图片不允许重定向');
+  if (res.status >= 300 && res.status < 400) {
+    try { res.body?.cancel?.(); } catch {}
+    throw new Error('二维码图片不允许重定向');
+  }
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
   if (!QR_ALLOWED_MIMES.test(ct)) throw new Error('返回内容不是图片');
@@ -3309,7 +3347,8 @@ function normalizeWbDomain(raw) {
   if (u.protocol !== 'https:' || u.username || u.password || u.port) return '';
   if (u.pathname !== '/' || u.search || u.hash) return '';
   const host = u.hostname.toLowerCase().replace(/\.$/, '');
-  if (!host || !/^[a-z0-9.-]+$/.test(host) || !host.includes('.')) return '';
+  if (!host || !/^[a-z0-9.-]+$/.test(host) || !host.includes('.') || host.includes('..')) return '';
+  if (host.split('.').some((lbl) => !lbl || lbl.startsWith('-') || lbl.endsWith('-'))) return '';
   if (!WB_ALLOWED_DOMAIN_SUFFIXES.some((sfx) => host === sfx || host.endsWith('.' + sfx))) return '';
   if (!isPublicHttpsUrl('https://' + host)) return '';
   return host;
@@ -6118,27 +6157,48 @@ async function qrFetch(url, jar, extraHeaders = {}) {
   }
 }
 
-/** 手动跟随重定向，逐跳校验 HTTPS + 豆包/字节登录域名并收集 Set-Cookie（sessionid 常挂在中间跳） */
+/** 校验扫码跳转目标：只允许官方 HTTPS 域名，防止 SSRF 与 Cookie/CSRF 外泄 */
+function validateQrRedirectUrl(raw) {
+  let u;
+  try { u = new URL(String(raw || '')); } catch { return ''; }
+  if (u.protocol !== 'https:' || u.username || u.password) return '';
+  if (u.port && u.port !== '443') return '';
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
+  if (!smsIsPassportHost(host) && !QR_IMAGE_HOSTS.some((h) => host === h || host.endsWith('.' + h))) return '';
+  return u.toString();
+}
+
+/** 手动跟随重定向，逐跳校验域名并收集 Set-Cookie（sessionid 常挂在中间跳） */
 async function qrGet(url, jar, extraHeaders = {}, { follow = true, maxRedirects = 8 } = {}) {
-  let cur = String(url || '').trim();
+  let cur = validateQrRedirectUrl(url);
+  if (!cur) throw new Error('扫码请求目标域名不在白名单内');
+  const visited = new Set();
   let res;
+  let curHost = new URL(cur).hostname.toLowerCase();
+  let hdrs = extraHeaders;
   for (let i = 0; i <= maxRedirects; i++) {
-    let u;
-    try { u = new URL(cur); } catch { throw new Error('重定向地址不合法'); }
-    if (u.protocol !== 'https:' || !smsIsPassportHost(u.hostname)) {
-      throw new Error('拒绝跳转至非允许域名：' + u.hostname);
-    }
-    res = await qrFetch(u.toString(), jar, extraHeaders);
+    if (visited.has(cur)) throw new Error('扫码跳转出现循环');
+    visited.add(cur);
+    res = await qrFetch(cur, jar, hdrs);
     const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : '';
     if (!follow || !loc) break;
-    await res.arrayBuffer().catch(() => null);
-    cur = new URL(loc, u).toString();
+    try { res.body?.cancel?.(); } catch {}
+    const next = validateQrRedirectUrl(new URL(loc, cur).toString());
+    if (!next) throw new Error('扫码跳转目标域名不在白名单内');
+    const nextHost = new URL(next).hostname.toLowerCase();
+    // 跨域跳转时剥离 CSRF 头，避免把敏感头带到其他子域
+    if (nextHost !== curHost && hdrs && hdrs['x-tt-passport-csrf-token']) {
+      hdrs = { ...hdrs };
+      delete hdrs['x-tt-passport-csrf-token'];
+    }
+    cur = next;
+    curHost = nextHost;
   }
   return res;
 }
 
 async function qrReadJson(res) {
-  const text = await res.text();
+  const text = await readResponseTextBounded(res, 512 * 1024);
   try {
     return { text, json: text ? JSON.parse(text) : null };
   } catch {
@@ -8522,10 +8582,16 @@ function expandIpv6(s) {
   if (halves.length > 2) return null;
   const left = halves[0] ? halves[0].split(':') : [];
   const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-  if (halves.length === 1) return left.length === 8 ? left : null;
+  if (halves.length === 1) {
+    if (left.length !== 8) return null;
+    if (left.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+    return left.map((g) => parseInt(g, 16).toString(16));
+  }
   const missing = 8 - left.length - right.length;
   if (missing < 1) return null;
-  return [...left, ...Array(missing).fill('0'), ...right];
+  const all = [...left, ...Array(missing).fill('0'), ...right];
+  if (all.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+  return all.map((g) => parseInt(g, 16).toString(16));
 }
 
 /** 限流按 IP 聚合：IPv6 收拢到 /64（规范化去前导零，IPv4 映射地址还原为 IPv4），避免轮换后缀或前导零绕过 */
@@ -8744,9 +8810,9 @@ async function runPlatform(mod, env, origin, force, deadline = 0, ctx = null, sh
 const REKEY_PLATFORMS = PLATFORMS.map((p) => [p.key, p.prefix, p.info]);
 
 async function migrateMasterKey(env, { dryRun = true } = {}) {
-  const keys = masterKeyCandidates(env);
-  const current = keys[0];
+  const current = String((env && env.MASTER_KEY) || '').trim();
   if (!current) throw new Error('缺少 MASTER_KEY');
+  const keys = masterKeyCandidates(env);
   if (keys.length < 2) throw new Error('未配置 MASTER_KEY_OLD，没有可迁移的旧密钥');
   if (!env.KV) throw new Error('未绑定 KV，无法迁移');
 
@@ -9571,8 +9637,10 @@ async function nvKeyRaw(masterKeyB64, salt, info = 'notify/v1/config') {
 }
 
 async function nvKey(env, salt, info = 'notify/v1/config') {
-  // 新写入只用当前密钥
-  return nvKeyRaw(masterKeyCandidates(env)[0], salt, info);
+  // 新写入只用当前密钥，禁止回退到 MASTER_KEY_OLD
+  const current = String((env && env.MASTER_KEY) || '').trim();
+  if (!current) throw new Error('缺少 MASTER_KEY');
+  return nvKeyRaw(current, salt, info);
 }
 
 async function nvSeal(env, obj, info = 'notify/v1/config') {
@@ -9832,22 +9900,27 @@ async function sendQQ(env, cfg, text, { alert = false } = {}) {
 function isPublicHttpsUrl(raw) {
   let u;
   try { u = new URL(String(raw || '').trim()); } catch { return false; }
-  if (u.protocol !== 'https:') return false;
+  if (u.protocol !== 'https:' || u.username || u.password) return false;
   const host = u.hostname.toLowerCase().replace(/\.$/, '');
   if (!host) return false;
 
-  // IPv6 的 URL.hostname 带方括号，先剥掉再判断
+  // IPv6 的 URL.hostname 带方括号，统一展开后按段精确校验
   if (host.startsWith('[') && host.endsWith(']')) {
-    const addr = host.slice(1, -1);
-    if (addr === '::' || addr === '::1') return false;
-    if (addr.includes('::ffff:')) return false;              // IPv4-mapped
-    if (addr.startsWith('64:ff9b:') || addr.startsWith('2002:')) return false; // NAT64 / 6to4
-    const first = addr.split(':')[0].padStart(4, '0');
-    const n = parseInt(first, 16);
-    if ((n & 0xfe00) === 0xfc00) return false;               // fc00::/7 ULA
-    if ((n & 0xffc0) === 0xfe80) return false;               // fe80::/10 link-local
-    if ((n & 0xff00) === 0xff00) return false;               // ff00::/8 multicast
-    if (addr.startsWith('2001:db8')) return false;           // documentation
+    const groups = expandIpv6(host.slice(1, -1));
+    if (!groups) return false;
+    const g = groups.map((x) => parseInt(x, 16));
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0) {
+      if (g[5] === 0) return false;                               // ::/96 含 ::、::1 与 IPv4 兼容地址
+      if (g[5] === 0xffff) return false;                          // ::ffff:0:0/96 IPv4-mapped
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b) return false;         // NAT64
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return false; // 100::/64 discard
+    if (g[0] === 0x2002) return false;                            // 6to4
+    if (g[0] === 0x2001 && g[1] === 0) return false;              // 2001::/32 Teredo
+    if (g[0] === 0x2001 && g[1] === 0x0db8) return false;         // 2001:db8::/32 documentation
+    if ((g[0] & 0xfe00) === 0xfc00) return false;                 // fc00::/7 ULA
+    if ((g[0] & 0xffc0) === 0xfe80) return false;                 // fe80::/10 link-local
+    if ((g[0] & 0xff00) === 0xff00) return false;                 // ff00::/8 multicast
     return true;
   }
 
@@ -9879,8 +9952,11 @@ function isPublicHttpsUrl(raw) {
 }
 
 async function sendBark(cfg, title, body) {
-  const base = String(cfg.server || 'https://api.day.app').replace(/\/+$/, '');
-  if (!isPublicHttpsUrl(base)) throw new Error('Bark 服务器不是公网 https 地址，已拒绝发送');
+  const rawBase = String(cfg.server || 'https://api.day.app').trim();
+  if (!isPublicHttpsUrl(rawBase)) throw new Error('Bark 服务器不是公网 https 地址，已拒绝发送');
+  const parsedBase = new URL(rawBase);
+  if (parsedBase.search || parsedBase.hash) throw new Error('Bark 服务器地址不能包含查询参数或锚点');
+  const base = rawBase.replace(/\/+$/, '');
   const payload = { title, body: clipNotifyText(body, 2000), device_key: cfg.key };
   if (cfg.sound) payload.sound = cfg.sound;
   if (cfg.group) payload.group = cfg.group;
