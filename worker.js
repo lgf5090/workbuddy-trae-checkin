@@ -858,9 +858,14 @@ function makePlatformKit(spec) {
    * 账号级锁：所有“读整条记录 → 修改 → 写回”的入口都应在锁内重读，
    * 避免后写者用旧快照覆盖刚轮换的 refreshToken。
    */
-  async function withAccountLock(env, id, fn, ttlMs = 300000) {
+  async function withAccountLock(env, id, fn, ttlMs = 300000, { tolerateError = false } = {}) {
     return withKvLock(kv(env), 'acct:' + id, async () => {
-      const fresh = await getAccount(env, id).catch(() => null);
+      let fresh;
+      if (tolerateError) {
+        fresh = await getAccount(env, id).catch(() => null);
+      } else {
+        fresh = await getAccount(env, id);
+      }
       return fn(fresh);
     }, ttlMs);
   }
@@ -1247,24 +1252,21 @@ function makePlatformKit(spec) {
 
   /** 连续失败计数：失败 +1，成功清零，限流/待确认等中间状态不变；用来提醒"反复失败需要人工处理" */
   async function trackFailStreak(env, acct, state, forcePersist = false, patch = null) {
-    // 调用方可能持有递归重试前的旧快照。这里重读最新记录，只合并 failStreak 字段，
-    // 避免把内层刚写入的新 refreshToken / lastOkDate 用旧对象覆盖。
-    let latest;
-    try {
-      latest = await getAccount(env, acct.id);
-    } catch {
-      latest = undefined;
+    // 异常落盘必须在账号锁内重读最新记录，避免并发写入覆盖新轮换的 refreshToken；
+    // 若读取抛错或账号已删除，严禁用内存中的旧快照兜底写回。
+    const locked = await withAccountLock(env, acct.id, async (latest) => {
+      if (latest === null) {
+        acct.failStreak = Number(acct.failStreak) || 0;
+        return { skipped: true };
+      }
+      const { was, next } = mergeFailStreak(latest, state, patch);
+      acct.failStreak = next;
+      if (forcePersist || next !== was) await putAccount(env, latest);
+      return { skipped: false, next };
+    }, 30000);
+    if (locked.busy) {
+      logEvent(env, 'warn', 'signin.fail_streak_busy', { platform, account: acct.id });
     }
-    if (latest === null) {
-      // 账号已被删除：不要用一次失败计数把它重新创建出来。
-      acct.failStreak = Number(acct.failStreak) || 0;
-      return;
-    }
-    const target = latest || acct;
-    // 异常分支的 lastState/lastMsg/lastRun 也要跟着落盘，否则重读最新记录时会被丢掉
-    const { was, next } = mergeFailStreak(target, state, patch);
-    acct.failStreak = next;
-    if (forcePersist || next !== was) await putAccount(env, target);
   }
 
   /**
@@ -1626,7 +1628,7 @@ function makePlatformKit(spec) {
             for (const it of indexOf(old) || []) await indexDelete(env, it.kind, it.value);
           }
           return true;
-        });
+        }, 300000, { tolerateError: true });
         if (locked.busy) failed.push(id);
         else removed.push(id);
       } catch {
@@ -1646,12 +1648,17 @@ function makePlatformKit(spec) {
     if (!id) return json({ error: '缺少 id' }, 400);
     if (!label) return json({ error: '备注不能为空' }, 400);
 
-    const locked = await withAccountLock(env, id, async (acct) => {
-      if (!acct) return null;
-      acct.label = label;
-      await putAccount(env, acct);
-      return acct;
-    });
+    let locked;
+    try {
+      locked = await withAccountLock(env, id, async (acct) => {
+        if (!acct) return null;
+        acct.label = label;
+        if (!(await putAccount(env, acct))) return null;
+        return acct;
+      });
+    } catch {
+      return json({ error: '读取或写入账号失败，请稍后重试' }, 503);
+    }
     if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
     if (!locked.value) return json({ error: '账号不存在' }, 404);
     return json({ ok: true, id, label });
@@ -1674,32 +1681,45 @@ function makePlatformKit(spec) {
       let updated = 0;
       let unchanged = 0;
       let busy = 0;
+      let failed = 0;
       await runPool(list, 4, async (m) => {
-        // metadata 里已有 enabled：状态没变的账号直接跳过，省掉整把锁的 KV 开销
+        // metadata 里已有当前版本 enabled：状态没变的账号直接跳过，省掉整把锁的 KV 开销
         const meta = m.metadata && typeof m.metadata === 'object' ? m.metadata : null;
-        if (meta && (meta.enabled !== false) === enabled) { unchanged++; return; }
-        const r = await withAccountLock(env, m.id, async (acct) => {
-          if (!acct) return 'gone';
-          if ((acct.enabled !== false) === enabled) return 'unchanged';
-          acct.enabled = enabled;
-          await putAccount(env, acct);
-          return 'updated';
-        });
-        if (r.busy) busy++;
-        else if (r.value === 'updated') updated++;
-        else unchanged++;
+        if (meta && meta.v === META_VER && typeof meta.enabled === 'boolean' && meta.enabled === enabled) {
+          unchanged++;
+          return;
+        }
+        try {
+          const r = await withAccountLock(env, m.id, async (acct) => {
+            if (!acct) return 'gone';
+            if ((acct.enabled !== false) === enabled) return 'unchanged';
+            acct.enabled = enabled;
+            if (!(await putAccount(env, acct))) return 'gone';
+            return 'updated';
+          });
+          if (r.busy) busy++;
+          else if (r.value === 'updated') updated++;
+          else unchanged++;
+        } catch {
+          failed++;
+        }
       });
-      return json({ ok: true, all: true, enabled, total: list.length, updated, unchanged, busy });
+      return json({ ok: true, all: true, enabled, total: list.length, updated, unchanged, busy, failed });
     }
 
     const id = String(body.id ?? '').trim();
     if (!id) return json({ error: '缺少 id' }, 400);
-    const locked = await withAccountLock(env, id, async (acct) => {
-      if (!acct) return null;
-      acct.enabled = enabled;
-      await putAccount(env, acct);
-      return acct;
-    });
+    let locked;
+    try {
+      locked = await withAccountLock(env, id, async (acct) => {
+        if (!acct) return null;
+        acct.enabled = enabled;
+        if (!(await putAccount(env, acct))) return null;
+        return acct;
+      });
+    } catch {
+      return json({ error: '读取或写入账号失败，请稍后重试' }, 503);
+    }
     if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
     if (!locked.value) return json({ error: '账号不存在' }, 404);
     return json({ ok: true, id, enabled });
@@ -2559,19 +2579,21 @@ async function handleInfo(request, env) {
       let token = String(fresh.accessToken || '');
       const usable = token && (!jwtExp(token) || jwtExp(token) * 1000 - Date.now() > 120000);
       if (!usable) {
+        const before = { accessToken: token, refreshToken: fresh.refreshToken };
+        let t;
         try {
-          const t = await refreshTokens(fresh);
-          token = t.accessToken;
-          fresh.refreshToken = t.refreshToken;
-          fresh.accessToken = token;
-          fresh.tokenRefreshedAt = Date.now();
-          await putAccount(env, fresh);
+          t = await refreshTokens(fresh);
         } catch (e) {
           // 并发签到可能刚换过令牌：重读后只有确实变了才采用，避免用旧令牌继续请求
-          const newer = await kit.reloadIfRotated(env, fresh, { accessToken: token, refreshToken: fresh.refreshToken });
+          const newer = await kit.reloadIfRotated(env, fresh, before);
           if (newer && newer.accessToken) return newer;
           throw e;
         }
+        token = t.accessToken;
+        fresh.refreshToken = t.refreshToken;
+        fresh.accessToken = token;
+        fresh.tokenRefreshedAt = Date.now();
+        if (!(await putAccount(env, fresh))) return null;
       }
       return fresh;
     });
@@ -2953,7 +2975,7 @@ async function saveScannedAccountInner(env, { label, refreshToken, accessToken, 
       old.failStreak = 0;
       old.cooldownUntil = 0;
       old.lastMsg = '重新扫码登录，已更新令牌';
-      await putAccount(env, old);
+      if (!(await putAccount(env, old))) return null;
       return old;
     });
     if (locked.busy) throw new Error('该账号正在签到，请稍后重试');
@@ -3564,7 +3586,7 @@ async function persistAccountInner(env, { refreshToken, label, accessToken, regi
       old.cooldownUntil = 0;
       old.lastMsg = '重新扫码登录，已更新令牌';
       if (!old.label) old.label = name;
-      await putAccount(env, old);
+      if (!(await putAccount(env, old))) return null;
       return old;
     });
     if (locked.busy) throw new Error('该账号正在签到，请稍后重试');
@@ -4191,22 +4213,24 @@ async function handleInfo(request, env) {
       let accessToken = String(fresh.accessToken || '');
       const exp = jwtExp(accessToken);
       if (!(accessToken && (!exp || exp * 1000 - now > 120000))) {
+        const before = { accessToken, refreshToken: fresh.refreshToken };
+        let tokens;
         try {
-          const tokens = await refreshTokens(fresh.refreshToken, region, accountUid(fresh));
-          accessToken = tokens.accessToken;
-          fresh.refreshToken = tokens.refreshToken;
-          fresh.accessToken = accessToken;
-          fresh.tokenRefreshedAt = now;
-          if (tokens.domain) {
-            fresh.domain = tokens.domain;
-            region = regionForAccount(fresh);
-          }
-          await putAccount(env, fresh);
+          tokens = await refreshTokens(fresh.refreshToken, region, accountUid(fresh));
         } catch (e) {
-          const newer = await kit.reloadIfRotated(env, fresh, { accessToken, refreshToken: fresh.refreshToken });
+          const newer = await kit.reloadIfRotated(env, fresh, before);
           if (newer && newer.accessToken) return newer;
           throw e;
         }
+        accessToken = tokens.accessToken;
+        fresh.refreshToken = tokens.refreshToken;
+        fresh.accessToken = accessToken;
+        fresh.tokenRefreshedAt = now;
+        if (tokens.domain) {
+          fresh.domain = tokens.domain;
+          region = regionForAccount(fresh);
+        }
+        if (!(await putAccount(env, fresh))) return null;
       }
       return fresh;
     });
@@ -4850,7 +4874,7 @@ async function persistAccountInner(env, { accessToken, refreshToken, userId, ema
         old.failStreak = 0;
         old.cooldownUntil = 0;
         old.lastMsg = '重新授权，已更新令牌';
-        await putAccount(env, old);
+        if (!(await putAccount(env, old))) return null;
         return old;
       });
       if (locked.busy) throw new Error('该账号正在签到，请稍后重试');
@@ -6669,7 +6693,7 @@ async function handleAddInner(env, body, cookie, pairs) {
         candidate.lastState = e.state || 'error';
         candidate.lastMsg = friendlyError(e);
       }
-      await putAccount(env, candidate);
+      if (!(await putAccount(env, candidate))) return { gone: true };
       return { candidate };
     });
     if (locked.busy) return json({ error: '该账号正在签到，请稍后重试' }, 409);
@@ -6717,7 +6741,7 @@ async function handleAddInner(env, body, cookie, pairs) {
     acct.lastRun = Date.now();
   }
 
-  await putAccount(env, acct);
+  if (!(await putAccount(env, acct))) return json({ error: '账号已被删除，请重新添加' }, 409);
   return json({ ok: true, account: publicAccount(acct, Date.now(), bjDay()) });
 }
 
@@ -6739,8 +6763,8 @@ async function handleCookie(request, env) {
     const candidate = {
       ...acct,
       cookie,
-      deviceId: String(pairs.device_id || acct.deviceId || ''),
-      webId: String(pairs.web_id || acct.webId || ''),
+      deviceId: String(pairs.device_id || pairs.deviceId || acct.deviceId || ''),
+      webId: String(pairs.web_id || pairs.webId || acct.webId || ''),
       fingerprint: String(pairs.fp || pairs.s_v_web_id || acct.fingerprint || ''),
       noClaimDate: '',
       noClaimState: '',
