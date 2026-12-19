@@ -558,12 +558,13 @@ function logLevelOf(env) {
   return LOG_LEVELS[v] ? v : 'info';
 }
 
-/** 日志文本脱敏：环境密钥 + 常见认证头/Cookie/查询参数，再截断 */
+/** 日志文本脱敏：环境密钥 + 常见认证头/Cookie/查询参数/JSON 字段，再截断 */
 function logText(env, value) {
   let s = redactNotifyError(env, String(value ?? ''));
   s = s.replace(/\b(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1<redacted>');
   s = s.replace(/\b(authorization|cookie|set-cookie)\s*[:=]\s*[^\n]+/gi, '$1=<redacted>');
-  s = s.replace(/\b(sessionid_ss|sessionid|access_token|refresh_token|token|password)=[^&\s;]+/gi, '$1=<redacted>');
+  s = s.replace(/\b(sessionid_ss|sessionid|access_token|refresh_token|clientsecret|device_key|token|password)=[^&\s;]+/gi, '$1=<redacted>');
+  s = s.replace(/("(?:access_?token|refresh_?token|client_?secret|device_?key|api_?token|password|secret|authorization|cookie)"\s*:\s*")[^"]*(")/gi, '$1<redacted>$2');
   return s.slice(0, 500);
 }
 
@@ -571,13 +572,14 @@ function logEvent(env, level, event, fields = {}) {
   const lv = LOG_LEVELS[level] ? level : 'info';
   if (LOG_LEVELS[lv] < LOG_LEVELS[logLevelOf(env)]) return;
   const line = { ts: new Date().toISOString(), level: lv, event: String(event || 'event') };
+  const redact = (v) => logText(env, v);
   for (const [k, v] of Object.entries(fields || {})) {
     if (v == null) continue;
     // 字段名本身就是敏感字段（token/cookie/password…）时整条丢弃
     if (INSPECT_SENSITIVE.test(k)) continue;
     if (typeof v === 'number' || typeof v === 'boolean') line[k] = v;
-    else if (typeof v === 'string') line[k] = logText(env, v);
-    else line[k] = sanitizeInspect(v);
+    else if (typeof v === 'string') line[k] = redact(v);
+    else line[k] = sanitizeInspect(v, 0, redact);
   }
   try {
     const text = JSON.stringify(line);
@@ -639,13 +641,16 @@ function hashHex(str) {
  *   - 字符串截断、数组限量、层级限深，避免一次诊断把整包原始数据吐出来。
  * 保留结构足够定位字段问题，又不至于把敏感内容或超大响应带到页面。
  */
-const INSPECT_SENSITIVE = /authorization|cookie|token|secret|password|credential|privatekey|session|csrf|open_?id|email|uid|phone/i;
-function sanitizeInspect(value, depth = 0) {
+const INSPECT_SENSITIVE = /authorization|cookie|token|secret|password|credential|privatekey|session|csrf|open_?id|email|uid|phone|machinecode|machineid|machinetype|verifier|nonce|api_?key|accesskey|signature|\bjwt\b|bearer/i;
+function sanitizeInspect(value, depth = 0, redactFn = null) {
   if (value == null || typeof value === 'number' || typeof value === 'boolean') return value;
-  if (typeof value === 'string') return value.length > 300 ? value.slice(0, 298) + '…' : value;
+  if (typeof value === 'string') {
+    const s = redactFn ? redactFn(value) : value;
+    return s.length > 300 ? s.slice(0, 298) + '…' : s;
+  }
   if (depth >= 5) return '[深度截断]';
   if (Array.isArray(value)) {
-    const out = value.slice(0, 20).map((v) => sanitizeInspect(v, depth + 1));
+    const out = value.slice(0, 20).map((v) => sanitizeInspect(v, depth + 1, redactFn));
     if (value.length > 20) out.push('[还有 ' + (value.length - 20) + ' 条]');
     return out;
   }
@@ -653,7 +658,7 @@ function sanitizeInspect(value, depth = 0) {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
       if (INSPECT_SENSITIVE.test(k)) continue;
-      out[k] = sanitizeInspect(v, depth + 1);
+      out[k] = sanitizeInspect(v, depth + 1, redactFn);
     }
     return out;
   }
@@ -1248,7 +1253,7 @@ function makePlatformKit(spec) {
         const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
         const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
         // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
-        // 状态一律用本次结果，否则失败/失效会被上一轮的成功状态盖住，趋势图看不出问题。
+        // 状态经 mergeStatState 合并，同日已有成功状态不会被后续失败/限流降级。
         box[r.id] = [
           mergeStatState(prev ? prev[0] : '', r.state),
           Math.max(prevPt, pt),
@@ -8908,7 +8913,12 @@ async function migrateMasterKey(env, { dryRun = true } = {}) {
     try {
       const opened = await nvOpenDetailed(env, raw, info);
       if (opened.key === current) { out.notify.skipped++; continue; }
-      if (!dryRun) await env.KV.put('notify:' + key, await nvSeal(env, opened.obj, info));
+      if (!dryRun) {
+        const opts = key === 'qq_token' && opened.obj && Number(opened.obj.exp) > Date.now()
+          ? { expirationTtl: Math.max(120, Math.floor((Number(opened.obj.exp) - Date.now()) / 1000) - 300) }
+          : undefined;
+        await env.KV.put('notify:' + key, await nvSeal(env, opened.obj, info), opts);
+      }
       out.notify.migrated++;
     } catch (e) {
       out.notify.failed++;
@@ -9318,9 +9328,9 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 签到结果通知：Telegram / QQ 官方机器人                              */
+/* 签到结果通知：Telegram / QQ / Bark / Cloudflare Email               */
 /*                                                                     */
-/* 三个渠道都靠环境变量开关，配了哪个发哪个；全部没配就静默跳过。          */
+/* 四个渠道均可在后台弹窗或环境变量配置，配了哪个发哪个；全部没配就跳过。*/
 /* 通知失败只记在返回值的 notifyError 里，绝不影响签到本身。              */
 /* ------------------------------------------------------------------ */
 
@@ -9568,7 +9578,7 @@ function envNotifyDefaults(env) {
       key: s('BARK_KEY'),
       sound: s('BARK_SOUND'),
       group: s('BARK_GROUP') || '签到',
-      // 默认只在有失败时才推送，别每天刷屏；显式填 CF_EMAIL_ONLY_ON_FAILURE=0 才会改成每次都发
+      // 默认只在有失败时才推送，别每天刷屏；显式填 BARK_ONLY_ON_FAILURE=0 才会改成每次都发
       onlyOnFailure: !/^(0|false|no)$/i.test(s('BARK_ONLY_ON_FAILURE') || '1'),
     };
   }
@@ -9586,36 +9596,10 @@ function envNotifyDefaults(env) {
   return cfg;
 }
 
-/* 通知配置自带一套加解密：sealRecord 定义在 Trae 模块内部，顶层拿不到，
-   而且这里用独立的 HKDF info，和账号记录互不影响。 */
-function nvB64(buf) {
-  const b = new Uint8Array(buf);
-  let out = '';
-  for (let i = 0; i < b.length; i++) out += String.fromCharCode(b[i]);
-  return btoa(out);
-}
-
-function nvUnb64(str) {
-  const bin = atob(str);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-async function nvKeyRaw(masterKeyB64, salt, info = 'notify/v1/config') {
-  const raw = String(masterKeyB64 || '').trim();
-  if (!raw) throw new Error('缺少 MASTER_KEY');
-  const master = nvUnb64(raw);
-  if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节');
-  const base = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt, info: new TextEncoder().encode(info) },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
+/* 通知配置复用顶层 Base64 与 _deriveKey（命中 _masterKeyCache），并使用独立 HKDF info。 */
+const nvB64 = b64encode;
+const nvUnb64 = b64decode;
+const nvKeyRaw = (masterKeyB64, salt, info = 'notify/v1/config') => _deriveKey(masterKeyB64, info, salt);
 
 async function nvKey(env, salt, info = 'notify/v1/config') {
   // 新写入只用当前密钥，禁止回退到 MASTER_KEY_OLD
@@ -9871,8 +9855,8 @@ async function sendQQ(env, cfg, text, { alert = false } = {}) {
     }
     try { await env.KV.put(capKey, String(latest + 1), { expirationTtl: 172800 }); } catch { /* 计数失败不影响发送 */ }
   };
-  // 计数 + 发送 + 自增放在同一把锁里，避免并发时突破每日上限
-  const locked = await withKvLock(env?.KV, (alert ? 'qq-alert-cap:' : 'qq-cap:') + bjDay(), send, 30000);
+  // 计数 + 发送 + 自增放在同一把锁里，避免并发时突破每日上限；TTL 60s 覆盖取 token + 发消息 + KV 重试耗时
+  const locked = await withKvLock(env?.KV, (alert ? 'qq-alert-cap:' : 'qq-cap:') + bjDay(), send, 60000);
   if (locked.busy) throw new Error('QQ 推送正在发送，已跳过本次');
 }
 
@@ -10162,7 +10146,7 @@ async function notifyRun(env, result, only = null, { failuresFresh = true } = {}
   }
 
   const outcomes = await Promise.all(jobs);
-  const errors = outcomes.filter(Boolean).map((e) => redactNotifyError(env, e));
+  const errors = outcomes.filter(Boolean).map((e) => redactNotifyError(env, e, ch));
   const out = errors.length ? { errors } : { ok: true, channels: Object.keys(ch) };
   // sent = 真正送达的渠道数；调用方据此决定是否落失败去重标记
   out.sent = outcomes.length - errors.length;
@@ -10170,14 +10154,26 @@ async function notifyRun(env, result, only = null, { failuresFresh = true } = {}
   return out;
 }
 
-/** 通知错误脱敏：Telegram Bot Token 在 URL 里，网络错误可能把整条 URL 带出来 */
-function redactNotifyError(env, raw) {
+/** 通知错误脱敏：Telegram Bot Token、环境密钥与渠道运行期密钥（如 Bark Key / Email Token） */
+function redactNotifyError(env, raw, ch = null) {
   let s = String(raw || '');
   s = s.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<redacted>');
   s = s.replace(/([?&](?:key|token|secret|api[_-]?token|client[_-]?secret)=)[^&\s]+/gi, '$1<redacted>');
-  for (const name of ['ADMIN_TOKEN', 'CRON_SECRET', 'INTERNAL_SECRET', 'MASTER_KEY', 'SESSION_SECRET']) {
+  for (const name of [
+    'ADMIN_TOKEN', 'CRON_SECRET', 'INTERNAL_SECRET', 'MASTER_KEY', 'SESSION_SECRET',
+    'TG_BOT_TOKEN', 'QQ_APP_SECRET', 'BARK_KEY', 'CF_EMAIL_API_TOKEN',
+  ]) {
     const v = String((env && env[name]) || '');
     if (v.length >= 6) s = s.split(v).join('<redacted>');
+  }
+  for (const oldKey of oldMasterKeys(env)) {
+    if (oldKey.length >= 6) s = s.split(oldKey).join('<redacted>');
+  }
+  if (ch) {
+    for (const v of [ch.telegram?.token, ch.qq?.secret, ch.bark?.key, ch.email?.apiToken]) {
+      const sv = String(v || '');
+      if (sv.length >= 6) s = s.split(sv).join('<redacted>');
+    }
   }
   return s.slice(0, 500);
 }
@@ -10199,7 +10195,8 @@ async function collectFreshFailures(env, result) {
   let fresh = 0;
   const keys = [];
   const seen = async (key) => {
-    try { return !!(await store.get(key)); } catch { return true; }
+    // 读去重标记失败时 fail-open（视为未推过），避免 KV 抖动静默吞掉失败提醒
+    try { return !!(await store.get(key)); } catch { return false; }
   };
   for (const [platform] of platformModules(env)) {
     const d = result && result[platform];
@@ -10360,16 +10357,17 @@ async function readStatDeltas(env, platform, days) {
   const keys = [];
   try {
     let cursor;
-    let scanned = 0;
     do {
       const r = await env.KV.list({ prefix, cursor });
       for (const k of r.keys) {
         const rest = String(k.name).slice(prefix.length);
         const day = rest.split(':')[0];
-        if (days.has(day)) keys.push(k.name);
-        if (++scanned >= 200) break;
+        if (days.has(day)) {
+          keys.push(k.name);
+          if (keys.length >= 200) break;
+        }
       }
-      cursor = r.list_complete || scanned >= 200 ? null : r.cursor;
+      cursor = r.list_complete || keys.length >= 200 ? null : r.cursor;
     } while (cursor);
   } catch {
     return [];
@@ -10392,31 +10390,31 @@ const _statsCaches = new WeakMap();
 function statsCacheOf(env) {
   const key = env && (env.KV || env[ROOT_KV]);
   if (!key) return null;
-  let c = _statsCaches.get(key);
-  if (!c) {
-    c = new Map();
-    _statsCaches.set(key, c);
+  let m = _statsCaches.get(key);
+  if (!m) {
+    m = new Map();
+    _statsCaches.set(key, m);
   }
-  return c;
+  return m;
 }
 function invalidateStatsCache(env) {
-  const c = statsCacheOf(env);
-  if (c) c.clear();
+  const m = statsCacheOf(env);
+  if (m) m.clear();
 }
 
 async function buildStats(env, days) {
   if (!env.KV) throw new Error('未绑定 KV：统计需要 KV 命名空间');
-  const n = Math.min(Math.max(Number(days) || 30, 1), 180);
+  const n = Math.min(Math.max(Math.floor(Number(days)) || 30, 1), 180);
   const cacheKey = String(n);
   const statsCache = statsCacheOf(env);
-  const hit = statsCache && statsCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < 120000 && hit.value) {
-    return hit.value;
+  const cached = statsCache && statsCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 120000 && cached.value) {
+    return cached.value;
   }
   const list = dayRange(n);
   const months = Array.from(new Set(list.map((d) => d.slice(0, 7))));
 
-  // 一个月一个键，30 天最多读 3~4 个键 × 4 个平台
+  // 一个月一个键，30 天最多读 2 个键 × 5 个平台
   const boxes = {};
   const jobs = [];
   for (const p of STAT_PLATFORMS) {
