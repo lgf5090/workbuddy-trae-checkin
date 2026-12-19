@@ -2879,11 +2879,13 @@ async function exchangeAuthCode({ authCode, verifier, device, clientId, platform
 
 const loginKey = (trace) => `login:${trace}`;
 
-async function putLoginSession(env, sess) {
+async function putLoginSession(env, sess, { setLatest = true, ttl = LOGIN_TTL } = {}) {
   // 会话同样与所在 KV 键绑定（AAD）：新写入的记录是 v2，旧 v1 记录不带 AAD 仍可正常读取
   const key = loginKey(sess.trace);
-  await env.TRAE_KV.put(key, await sealRecord(env, sess, key), { expirationTtl: LOGIN_TTL });
-  await env.TRAE_KV.put(LOGIN_LATEST, sess.trace, { expirationTtl: LOGIN_TTL });
+  await env.TRAE_KV.put(key, await sealRecord(env, sess, key), { expirationTtl: ttl });
+  if (setLatest) {
+    await env.TRAE_KV.put(LOGIN_LATEST, sess.trace, { expirationTtl: ttl });
+  }
 }
 
 async function getLoginSession(env, trace) {
@@ -3077,7 +3079,9 @@ async function completeLogin(env, sess, p) {
   sess.accountId = acct.id;
   sess.via = via;
   sess.error = '';
-  await putLoginSession(env, sess);
+  delete sess.privateKeyPem;
+  delete sess.verifier;
+  await putLoginSession(env, sess, { setLatest: false, ttl: 300 });
   // 返回完整账号快照：KV 列表读取可能滞后，前端先乐观插入再等列表追平
   const snapshot = kit.publicAccount(acct, Date.now(), bjDay());
   return { ok: true, label: acct.label, id: acct.id, via, account: snapshot };
@@ -3210,7 +3214,7 @@ async function handleLoginClaim(request, env) {
   } catch (e) {
     sess.status = 'error';
     sess.error = e.message;
-    await putLoginSession(env, sess);
+    await putLoginSession(env, sess, { setLatest: false, ttl: 300 });
     return json({ error: e.message }, 502);
   }
 }
@@ -3331,11 +3335,11 @@ const kit = makePlatformKit({
   info: WB_INFO,
   selfPrefix: '/wb',
   signin: (env, acct, opts) => signinOne(env, acct, opts),
-  // 与 signinOne 的跳过条件保持一致：今天成功过且上一轮不是失败
+  // 与 signinOne 的跳过条件保持一致：今天成功过且上一轮不是失败或令牌失效
   skipFast: (acct) => {
     const now = Date.now();
     const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
-    if (acct.lastOkDate !== today || acct.lastState === 'error') return null;
+    if (acct.lastOkDate !== today || acct.lastState === 'error' || acct.lastState === 'token_dead') return null;
     return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成' };
   },
   // 用户 id 只在同地区内视为同一账号（国内版 / 国际版账号互不相通）
@@ -3429,7 +3433,7 @@ async function refreshTokens(refreshToken, region = REGIONS.cn, uid = '') {
     },
   });
 
-  if (json?.code !== 0 || !json?.data) {
+  if (json?.code !== 0 || !json?.data || typeof json.data.accessToken !== 'string' || !json.data.accessToken) {
     const err = new Error(
       `刷新令牌失败 code=${json?.code} ${json?.msg ?? ''} (HTTP ${status})`
     );
@@ -3660,6 +3664,7 @@ function liveBalance(data) {
 async function doCheckin(at, region = REGIONS.cn, uid = '') {
   const { status, json } = await wbFetch(region, '/v2/billing/meter/daily-checkin', {
     uid,
+    retries: 0,
     headers: wbCheckinHeaders(at),
   });
   if (status === 429) {
@@ -4816,7 +4821,7 @@ async function handleLoginPoll(request, env) {
     JSON.stringify({ id: acct.id, label: acct.label, region: region.key, account: snapshot }),
     { expirationTtl: 300 },
   ).catch(() => null);
-  await env.QODER_KV.delete(loginKey(nonce));
+  await env.QODER_KV.delete(loginKey(nonce)).catch(() => null);
   return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key, account: snapshot });
 }
 
@@ -4958,6 +4963,7 @@ async function claimCampaign(at, campaignId, acct, env) {
   );
   return qoderFetch(region, EP.campaigns + '/' + encodeURIComponent(campaignId) + '/claim', {
     method: 'POST',
+    retries: 0,
     headers: authHeaders(at, region, headers),
     body: {},
   });
@@ -5214,6 +5220,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       }
       acct.totalSigned = Number(acct.totalSigned || 0) + 1;
       acct.lastMsg = (amount != null ? '领取成功 +' + amount + ' credits' : '领取成功（上游未返回到账额度）') + typeTag;
+      acct._earnedThisRun = amount;
     }
   } else if (claim.status === 429) {
     acct.lastState = 'rate';
@@ -5236,13 +5243,15 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     acct.lastMsg = '领取失败（HTTP ' + claim.status + '）' + why;
   }
 
+  const earned = Object.hasOwn(acct, '_earnedThisRun') ? acct._earnedThisRun : null;
+  delete acct._earnedThisRun;
   await putAccount(env, acct);
   return {
     id: acct.id,
     label: acct.label,
     state: acct.lastState,
     msg: acct.lastMsg,
-    points: acct.lastState === 'checked' ? (acct.lastCredit ?? null) : 0,
+    points: acct.lastState === 'checked' ? earned : 0,
     totalCredit: acct.totalCredit ?? null,
   };
 }
@@ -5436,8 +5445,9 @@ async function handleInspect(request, env) {
   const sent = Object.keys(authHeaders(at, region, rh)).filter((k) => k !== 'authorization');
   const idf = await machineIdentityFor(acct, env);
   // 和签到判定同一口径：只有权益类活动是 CLAIMED 才算今日已领，营销卡不算
-  const claimed = rows.some((row) => isClaimedStatus(row.claimStatus));
-  const hasBenefitRow = rows.some((row) => /^(CLAIM_BENEFIT|DAILY_CHECKIN|SIGN_IN)$/i.test(String(row?.actionType || '')));
+  const benefitRows = rows.filter((row) => /^(CLAIM_BENEFIT|DAILY_CHECKIN|SIGN_IN)$/i.test(String(row?.actionType || '')));
+  const claimed = benefitRows.some((row) => isClaimedStatus(row.claimStatus));
+  const hasBenefitRow = benefitRows.length > 0;
   return json({
     label: acct.label,
     region: region.key,
@@ -7121,8 +7131,10 @@ async function requestDeviceCode(region) {
   const deviceCode = str(body.device_code);
   const userCode = str(body.user_code);
   const authUrl = str(body.verification_uri_complete) || str(body.verification_uri) || str(body.verification_url);
-  if (!r.ok || !deviceCode || !userCode || !authUrl) {
-    const why = str(body.error_description) || str(body.error) || ('HTTP ' + r.status);
+  let validAuthUrl = false;
+  try { validAuthUrl = !!authUrl && new URL(authUrl).protocol === 'https:'; } catch {}
+  if (!r.ok || !deviceCode || !userCode || !validAuthUrl) {
+    const why = str(body.error_description) || str(body.error) || (!validAuthUrl && authUrl ? '授权链接非 HTTPS' : 'HTTP ' + r.status);
     throw new Error('申请设备码失败：' + why);
   }
   return {
@@ -7154,7 +7166,7 @@ async function refreshTokens(env, acct, region) {
     const detail = str(r.json && r.json.error_description);
     const err = new Error('刷新令牌失败：' + (detail || error || ('HTTP ' + r.status)));
     err.fatal = error === 'invalid_grant' || error === 'invalid_client' || error === 'unauthorized_client'
-      || error === 'invalid_token' || r.status === 400 || r.status === 401 || r.status === 403;
+      || error === 'invalid_token' || r.status === 401 || r.status === 403;
     throw err;
   }
   let t;
@@ -7162,7 +7174,7 @@ async function refreshTokens(env, acct, region) {
     t = parseTokenResponse(r.json, refreshToken);
   } catch (e) {
     const err = new Error('刷新令牌响应异常：' + (e.message || e));
-    err.fatal = true;
+    err.fatal = false;
     throw err;
   }
   acct.accessToken = t.accessToken;
@@ -7267,13 +7279,14 @@ async function sendRequest(req) {
 function classifyApiResponse(r) {
   if (r.status === 401 || r.status === 403) return { ok: false, auth: true, msg: 'HTTP ' + r.status };
   if (r.status === 429) return { ok: false, rate: true, msg: 'HTTP 429' };
-  if (r.status >= 500) return { ok: false, rate: true, msg: 'HTTP ' + r.status };
+  if (r.status >= 500) return { ok: false, msg: 'HTTP ' + r.status };
   if (r.status >= 400) return { ok: false, msg: 'HTTP ' + r.status };
   if (!r.json || typeof r.json !== 'object') return { ok: false, msg: '响应不是 JSON' };
   const base = r.json.base_resp || r.json.baseResp || {};
   const rawCode = base.status_code !== undefined ? base.status_code
     : (base.code !== undefined ? base.code : r.json.code);
-  const code = rawCode === undefined || rawCode === null ? 0 : Number(rawCode);
+  const code = rawCode === undefined || rawCode === null ? 0
+    : (rawCode === '' || typeof rawCode === 'boolean' ? NaN : Number(rawCode));
   if (code !== 0) {
     const msg = str(base.status_msg || base.msg || r.json.msg || r.json.message) || ('code=' + code);
     const auth = code === 1022100011 || code === 401 || code === 403
@@ -7315,6 +7328,7 @@ async function minimaxApi(env, region, path, { method = 'GET', token, subject = 
       // 鉴权失败或限流换 plain 没意义；签名/参数类失败才用精简请求兜底
       if (c.auth || c.rate) break;
     }
+    if (sawAuth || sawRate) break;
   }
   const err = new Error(problems.join('；') || '请求失败');
   err.auth = sawAuth;
