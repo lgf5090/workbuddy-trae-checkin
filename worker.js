@@ -11919,6 +11919,7 @@ function logout(msg, notifyServer){
   traeBackfilled.clear();
   if(typeof pendingAdded !== 'undefined') Object.keys(pendingAdded).forEach(function(k){ if(pendingAdded[k] && pendingAdded[k].clear) pendingAdded[k].clear(); });
   if(typeof pendingRenames !== 'undefined') Object.keys(pendingRenames).forEach(function(k){ if(pendingRenames[k] && pendingRenames[k].clear) pendingRenames[k].clear(); });
+  if(typeof selectedSet !== 'undefined') Object.keys(selectedSet).forEach(function(k){ if(selectedSet[k] && selectedSet[k].clear) selectedSet[k].clear(); });
   nvReady = false;
   for(const k in loadSeq) loadSeq[k] = 0;
   for(const k in listSearch) listSearch[k] = '';
@@ -12149,7 +12150,8 @@ function renderAccountTable(p, d, cfg){
     + '<th></th></tr></thead><tbody>'
     + pg.rows.map(function(a){
         return '<tr data-id="' + esc(a.id) + '"' + (a.enabled === false ? ' class="off"' : '') + '>'
-          + '<td class="sel"><input type="checkbox" data-sel="' + p + '|' + esc(a.id) + '" aria-label="选择此账号"></td>'
+          + '<td class="sel"><input type="checkbox" data-sel="' + p + '|' + esc(a.id) + '" aria-label="选择此账号"'
+          + (selectedSet[p] && selectedSet[p].has(String(a.id)) ? ' checked' : '') + '></td>'
           + '<td class="labcell" data-label="备注">' + labCellHtml(p, a.id, a.label, cfg.labelExtra ? cfg.labelExtra(a) : '') + '</td>'
           + enableCell(p, a)
           + cfg.rowCells(a, now, p)
@@ -12160,6 +12162,8 @@ function renderAccountTable(p, d, cfg){
   bindDel();
   if(cfg.afterRender) cfg.afterRender(box, p);
   bindSort(box, p);
+  syncSelAll(p);
+  refreshBulkBar(p);
 }
 const LIST_FOOTER_BASIC = '点备注名或铅笔改备注 · ' + HINT_MENU + ' · ' + HINT_SORT;
 const COLS_GAIN_TOTAL_CREDITS = [
@@ -12420,21 +12424,32 @@ function bindDel(){
     toggleAccount(parts[0], parts[1], cb.checked, cb);
   });
 
-  /* 批量选择：勾选行 / 全选 / 删除 / 取消 */
+  /* 批量选择：持久化到 selectedSet，搜索/排序/翻页/重绘不丢勾选 */
   document.addEventListener('change', function(ev){
     const t = ev.target;
     if(!t || !t.dataset) return;
     if(t.dataset.selall){
       const p = t.dataset.selall;
-      document.querySelectorAll('[data-sel="' + p + '|"]').forEach(function(){ /* 占位，下面用属性前缀匹配 */ });
+      if(!selectedSet[p]) selectedSet[p] = new Set();
       document.querySelectorAll('input[data-sel]').forEach(function(c){
-        if(c.dataset.sel.indexOf(p + '|') === 0) c.checked = t.checked;
+        if(c.dataset.sel.indexOf(p + '|') === 0){
+          c.checked = t.checked;
+          const id = c.dataset.sel.slice(p.length + 1);
+          if(t.checked) selectedSet[p].add(id);
+          else selectedSet[p].delete(id);
+        }
       });
       refreshBulkBar(p);
       return;
     }
     if(t.dataset.sel){
-      const p = t.dataset.sel.split('|')[0];
+      const sep = t.dataset.sel.indexOf('|');
+      const p = t.dataset.sel.slice(0, sep);
+      const id = t.dataset.sel.slice(sep + 1);
+      if(!selectedSet[p]) selectedSet[p] = new Set();
+      if(t.checked) selectedSet[p].add(id);
+      else selectedSet[p].delete(id);
+      syncSelAll(p);
       refreshBulkBar(p);
     }
   });
@@ -12445,12 +12460,14 @@ function bindDel(){
     if(m){ bulkDelete(m[1]); return; }
     const c = t.id.match(/^bulkCancel-(\w+)$/);
     if(c){
+      const p = c[1];
+      if(selectedSet[p]) selectedSet[p].clear();
       document.querySelectorAll('input[data-sel]').forEach(function(cb){
-        if(cb.dataset.sel.indexOf(c[1] + '|') === 0) cb.checked = false;
+        if(cb.dataset.sel.indexOf(p + '|') === 0) cb.checked = false;
       });
-      const all = document.querySelector('[data-selall="' + c[1] + '"]');
+      const all = document.querySelector('[data-selall="' + p + '"]');
       if(all) all.checked = false;
-      refreshBulkBar(c[1]);
+      refreshBulkBar(p);
     }
   });
 
@@ -12458,7 +12475,18 @@ function bindDel(){
   bindBalance();
 }
 
-/* 批量选择：统计已勾选数量，更新操作栏 */
+/* 批量选择：跨搜索/排序/翻页/重绘保持勾选，列表刷新后剔除已删除账号 */
+const selectedSet = { trae:new Set(), wb:new Set(), qoder:new Set(), doubao:new Set(), mm:new Set() };
+function syncSelAll(p){
+  const all = document.querySelector('[data-selall="' + p + '"]');
+  if(!all) return;
+  const boxes = [];
+  document.querySelectorAll('input[data-sel]').forEach(function(cb){
+    if(cb.dataset.sel.indexOf(p + '|') === 0) boxes.push(cb);
+  });
+  all.checked = boxes.length > 0 && boxes.every(function(cb){ return cb.checked; });
+  all.indeterminate = boxes.some(function(cb){ return cb.checked; }) && !all.checked;
+}
 function refreshBulkBar(p){
   const ids = selectedIds(p);
   const bar = document.getElementById('bulkBar-' + p);
@@ -12470,11 +12498,13 @@ function refreshBulkBar(p){
   if(del) del.disabled = !ids.length;
 }
 function selectedIds(p){
-  const out = [];
-  document.querySelectorAll('input[data-sel]').forEach(function(cb){
-    if(cb.checked && cb.dataset.sel.indexOf(p + '|') === 0) out.push(cb.dataset.sel.slice(p.length + 1));
-  });
-  return out;
+  return selectedSet[p] ? Array.from(selectedSet[p]) : [];
+}
+function pruneSelected(p, accounts){
+  const set = selectedSet[p];
+  if(!set || !set.size) return;
+  const alive = new Set((accounts || []).map(function(a){ return a && String(a.id); }));
+  set.forEach(function(id){ if(!alive.has(id)) set.delete(id); });
 }
 function bulkDelete(p){
   const ids = selectedIds(p);
@@ -12486,7 +12516,9 @@ function bulkDelete(p){
     const url = p === 'trae' ? '/trae/api/accounts/bulk-remove' : '/' + p + '/api/bulk-remove';
     api(url, { method:'POST', body: JSON.stringify({ ids: ids }) })
       .then(function(r){
-        toast(name + '：已删除 ' + (r.removed || []).length + ' 个账号'
+        const rm = Array.isArray(r && r.removed) ? r.removed : [];
+        if(selectedSet[p]) rm.forEach(function(id){ selectedSet[p].delete(String(id)); });
+        toast(name + '：已删除 ' + rm.length + ' 个账号'
           + (r.failed && r.failed.length ? '，失败 ' + r.failed.length + ' 个' : ''));
         return load(p);
       })
@@ -13564,6 +13596,7 @@ function load(p){
       mergePendingAccounts(p, d);
       mergePendingRenames(p, d);
       mergeRecentSigns(p, d);
+      if(d && Array.isArray(d.accounts)) pruneSelected(p, d.accounts);
       state.data[p] = d;
       // 正在编辑备注时先存数据但不重绘（否则输入框会被冲掉）；编辑结束后自动补渲染
       if(hasActiveRename(p)){ pendingRender[p] = true; return; }
