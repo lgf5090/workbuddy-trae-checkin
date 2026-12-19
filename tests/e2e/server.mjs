@@ -17,7 +17,15 @@ const server = http.createServer((req, res) => {
     res.end(body);
   };
 
-  if (path === '/') return send(200, 'text/html; charset=utf-8', html);
+  if (path === '/') {
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': "default-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    });
+    return res.end(html);
+  }
   if (path === '/app.css') return send(200, 'text/css; charset=utf-8', css);
   if (path === '/app.js') return send(200, 'text/javascript; charset=utf-8', js);
   if (path === '/health') return send(200, 'text/plain; charset=utf-8', 'ok');
