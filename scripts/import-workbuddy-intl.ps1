@@ -49,7 +49,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^https?://')]
+    [ValidatePattern('^https://|^http://(127\.0\.0\.1|localhost)(:\d+)?(/|$)')]
     [string]$WorkerUrl,
 
     [string]$Accounts = $env:WORKBUDDY_ACCOUNTS,
@@ -65,7 +65,8 @@ $ErrorActionPreference = 'Stop'
 
 function Get-MaskedUid {
     param([string]$Uid)
-    if ($Uid.Length -le 8) { return $Uid }
+    if ($Uid.Length -le 2) { return '****' }
+    if ($Uid.Length -le 8) { return $Uid.Substring(0, 2) + '****' }
     return $Uid.Substring(0, 6) + '****' + $Uid.Substring($Uid.Length - 4)
 }
 
@@ -133,6 +134,7 @@ try {
         -ContentType 'application/json; charset=utf-8' `
         -Body $pingBody `
         -SessionVariable session `
+        -MaximumRedirection 0 `
         -TimeoutSec 30
     Write-Host "[+] 控制台登录成功：$base" -ForegroundColor Green
 } catch {
@@ -184,6 +186,7 @@ foreach ($entry in $entries) {
             -ContentType 'application/json; charset=utf-8' `
             -Body $body `
             -WebSession $session `
+            -MaximumRedirection 0 `
             -TimeoutSec 60
         $resultDomain = if ($result.PSObject.Properties['domain']) { $result.domain } else { '' }
         $resultRegion = if ($result.PSObject.Properties['regionName']) { $result.regionName } else { '' }
