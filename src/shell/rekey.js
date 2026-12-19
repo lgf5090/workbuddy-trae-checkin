@@ -18,9 +18,9 @@ import { kvFor } from './env.js';
 const REKEY_PLATFORMS = PLATFORMS.map((p) => [p.key, p.prefix, p.info]);
 
 async function migrateMasterKey(env, { dryRun = true } = {}) {
-  const keys = masterKeyCandidates(env);
-  const current = keys[0];
+  const current = String((env && env.MASTER_KEY) || '').trim();
   if (!current) throw new Error('缺少 MASTER_KEY');
+  const keys = masterKeyCandidates(env);
   if (keys.length < 2) throw new Error('未配置 MASTER_KEY_OLD，没有可迁移的旧密钥');
   if (!env.KV) throw new Error('未绑定 KV，无法迁移');
 

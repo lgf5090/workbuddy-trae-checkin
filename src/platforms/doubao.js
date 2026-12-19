@@ -5,7 +5,7 @@ import { UPSTREAM_VERSIONS } from '../config/upstream.js';
 import { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit } from '../core/platform-kit.js';
 import { hashHex, md5Hex } from '../lib/crypto.js';
 import { _enc, b64encode, bjDay, randomHex } from '../lib/encoding.js';
-import { json, readBody, readBytesBounded } from '../lib/http.js';
+import { json, readBody, readBytesBounded, readResponseTextBounded } from '../lib/http.js';
 import { friendlyError, sanitizeInspect } from '../lib/log.js';
 import { fetchWithTimeout, withKvLock } from '../lib/runtime.js';
 
@@ -32,13 +32,16 @@ async function normalizeQrImage(image) {
   }
   let u;
   try { u = new URL(raw); } catch { throw new Error('二维码地址不合法'); }
-  if (u.protocol !== 'https:') throw new Error('二维码地址必须使用 HTTPS');
-  const host = u.hostname.toLowerCase();
+  if (u.protocol !== 'https:' || u.username || u.password) throw new Error('二维码地址必须使用 HTTPS');
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
   if (!QR_IMAGE_HOSTS.some((h) => host === h || host.endsWith('.' + h))) {
     throw new Error('二维码图片域名不在白名单内');
   }
   const res = await fetchWithTimeout(raw, { redirect: 'manual' }, 8000);
-  if (res.status >= 300 && res.status < 400) throw new Error('二维码图片不允许重定向');
+  if (res.status >= 300 && res.status < 400) {
+    try { res.body?.cancel?.(); } catch {}
+    throw new Error('二维码图片不允许重定向');
+  }
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
   if (!QR_ALLOWED_MIMES.test(ct)) throw new Error('返回内容不是图片');
@@ -626,27 +629,48 @@ async function qrFetch(url, jar, extraHeaders = {}) {
   }
 }
 
-/** 手动跟随重定向，逐跳校验 HTTPS + 豆包/字节登录域名并收集 Set-Cookie（sessionid 常挂在中间跳） */
+/** 校验扫码跳转目标：只允许官方 HTTPS 域名，防止 SSRF 与 Cookie/CSRF 外泄 */
+function validateQrRedirectUrl(raw) {
+  let u;
+  try { u = new URL(String(raw || '')); } catch { return ''; }
+  if (u.protocol !== 'https:' || u.username || u.password) return '';
+  if (u.port && u.port !== '443') return '';
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
+  if (!smsIsPassportHost(host) && !QR_IMAGE_HOSTS.some((h) => host === h || host.endsWith('.' + h))) return '';
+  return u.toString();
+}
+
+/** 手动跟随重定向，逐跳校验域名并收集 Set-Cookie（sessionid 常挂在中间跳） */
 async function qrGet(url, jar, extraHeaders = {}, { follow = true, maxRedirects = 8 } = {}) {
-  let cur = String(url || '').trim();
+  let cur = validateQrRedirectUrl(url);
+  if (!cur) throw new Error('扫码请求目标域名不在白名单内');
+  const visited = new Set();
   let res;
+  let curHost = new URL(cur).hostname.toLowerCase();
+  let hdrs = extraHeaders;
   for (let i = 0; i <= maxRedirects; i++) {
-    let u;
-    try { u = new URL(cur); } catch { throw new Error('重定向地址不合法'); }
-    if (u.protocol !== 'https:' || !smsIsPassportHost(u.hostname)) {
-      throw new Error('拒绝跳转至非允许域名：' + u.hostname);
-    }
-    res = await qrFetch(u.toString(), jar, extraHeaders);
+    if (visited.has(cur)) throw new Error('扫码跳转出现循环');
+    visited.add(cur);
+    res = await qrFetch(cur, jar, hdrs);
     const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : '';
     if (!follow || !loc) break;
-    await res.arrayBuffer().catch(() => null);
-    cur = new URL(loc, u).toString();
+    try { res.body?.cancel?.(); } catch {}
+    const next = validateQrRedirectUrl(new URL(loc, cur).toString());
+    if (!next) throw new Error('扫码跳转目标域名不在白名单内');
+    const nextHost = new URL(next).hostname.toLowerCase();
+    // 跨域跳转时剥离 CSRF 头，避免把敏感头带到其他子域
+    if (nextHost !== curHost && hdrs && hdrs['x-tt-passport-csrf-token']) {
+      hdrs = { ...hdrs };
+      delete hdrs['x-tt-passport-csrf-token'];
+    }
+    cur = next;
+    curHost = nextHost;
   }
   return res;
 }
 
 async function qrReadJson(res) {
-  const text = await res.text();
+  const text = await readResponseTextBounded(res, 512 * 1024);
   try {
     return { text, json: text ? JSON.parse(text) : null };
   } catch {

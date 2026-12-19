@@ -55,7 +55,8 @@ function normalizeWbDomain(raw) {
   if (u.protocol !== 'https:' || u.username || u.password || u.port) return '';
   if (u.pathname !== '/' || u.search || u.hash) return '';
   const host = u.hostname.toLowerCase().replace(/\.$/, '');
-  if (!host || !/^[a-z0-9.-]+$/.test(host) || !host.includes('.')) return '';
+  if (!host || !/^[a-z0-9.-]+$/.test(host) || !host.includes('.') || host.includes('..')) return '';
+  if (host.split('.').some((lbl) => !lbl || lbl.startsWith('-') || lbl.endsWith('-'))) return '';
   if (!WB_ALLOWED_DOMAIN_SUFFIXES.some((sfx) => host === sfx || host.endsWith('.' + sfx))) return '';
   if (!isPublicHttpsUrl('https://' + host)) return '';
   return host;

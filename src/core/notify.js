@@ -1,7 +1,7 @@
 /**
  * 签到结果通知：Telegram / QQ / Bark / Cloudflare Email
  */
-import { LOGIN_GLOBAL_MAX, rateLimitIp } from './auth.js';
+import { LOGIN_GLOBAL_MAX, expandIpv6, rateLimitIp } from './auth.js';
 import { PLATFORM_KEYS, PLATFORM_LABEL } from '../config/platforms.js';
 import { STATE_DONE, STATE_FAIL, STATE_SUCCESS } from './state.js';
 import { masterKeyCandidates } from '../lib/crypto.js';
@@ -311,8 +311,10 @@ async function nvKeyRaw(masterKeyB64, salt, info = 'notify/v1/config') {
 }
 
 async function nvKey(env, salt, info = 'notify/v1/config') {
-  // 新写入只用当前密钥
-  return nvKeyRaw(masterKeyCandidates(env)[0], salt, info);
+  // 新写入只用当前密钥，禁止回退到 MASTER_KEY_OLD
+  const current = String((env && env.MASTER_KEY) || '').trim();
+  if (!current) throw new Error('缺少 MASTER_KEY');
+  return nvKeyRaw(current, salt, info);
 }
 
 async function nvSeal(env, obj, info = 'notify/v1/config') {
@@ -572,22 +574,27 @@ async function sendQQ(env, cfg, text, { alert = false } = {}) {
 function isPublicHttpsUrl(raw) {
   let u;
   try { u = new URL(String(raw || '').trim()); } catch { return false; }
-  if (u.protocol !== 'https:') return false;
+  if (u.protocol !== 'https:' || u.username || u.password) return false;
   const host = u.hostname.toLowerCase().replace(/\.$/, '');
   if (!host) return false;
 
-  // IPv6 的 URL.hostname 带方括号，先剥掉再判断
+  // IPv6 的 URL.hostname 带方括号，统一展开后按段精确校验
   if (host.startsWith('[') && host.endsWith(']')) {
-    const addr = host.slice(1, -1);
-    if (addr === '::' || addr === '::1') return false;
-    if (addr.includes('::ffff:')) return false;              // IPv4-mapped
-    if (addr.startsWith('64:ff9b:') || addr.startsWith('2002:')) return false; // NAT64 / 6to4
-    const first = addr.split(':')[0].padStart(4, '0');
-    const n = parseInt(first, 16);
-    if ((n & 0xfe00) === 0xfc00) return false;               // fc00::/7 ULA
-    if ((n & 0xffc0) === 0xfe80) return false;               // fe80::/10 link-local
-    if ((n & 0xff00) === 0xff00) return false;               // ff00::/8 multicast
-    if (addr.startsWith('2001:db8')) return false;           // documentation
+    const groups = expandIpv6(host.slice(1, -1));
+    if (!groups) return false;
+    const g = groups.map((x) => parseInt(x, 16));
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0) {
+      if (g[5] === 0) return false;                               // ::/96 含 ::、::1 与 IPv4 兼容地址
+      if (g[5] === 0xffff) return false;                          // ::ffff:0:0/96 IPv4-mapped
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b) return false;         // NAT64
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return false; // 100::/64 discard
+    if (g[0] === 0x2002) return false;                            // 6to4
+    if (g[0] === 0x2001 && g[1] === 0) return false;              // 2001::/32 Teredo
+    if (g[0] === 0x2001 && g[1] === 0x0db8) return false;         // 2001:db8::/32 documentation
+    if ((g[0] & 0xfe00) === 0xfc00) return false;                 // fc00::/7 ULA
+    if ((g[0] & 0xffc0) === 0xfe80) return false;                 // fe80::/10 link-local
+    if ((g[0] & 0xff00) === 0xff00) return false;                 // ff00::/8 multicast
     return true;
   }
 
@@ -619,8 +626,11 @@ function isPublicHttpsUrl(raw) {
 }
 
 async function sendBark(cfg, title, body) {
-  const base = String(cfg.server || 'https://api.day.app').replace(/\/+$/, '');
-  if (!isPublicHttpsUrl(base)) throw new Error('Bark 服务器不是公网 https 地址，已拒绝发送');
+  const rawBase = String(cfg.server || 'https://api.day.app').trim();
+  if (!isPublicHttpsUrl(rawBase)) throw new Error('Bark 服务器不是公网 https 地址，已拒绝发送');
+  const parsedBase = new URL(rawBase);
+  if (parsedBase.search || parsedBase.hash) throw new Error('Bark 服务器地址不能包含查询参数或锚点');
+  const base = rawBase.replace(/\/+$/, '');
   const payload = { title, body: clipNotifyText(body, 2000), device_key: cfg.key };
   if (cfg.sound) payload.sound = cfg.sound;
   if (cfg.group) payload.group = cfg.group;

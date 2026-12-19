@@ -110,4 +110,15 @@ async function readBytesBounded(res, maxBytes, tooBigMsg = '响应体过大') {
   return out;
 }
 
-export { MAX_BODY_BYTES, json, readBody, readBytesBounded, readRawBounded };
+/** 有界读取响应文本，防止异常上游返回超大响应耗尽 Worker 内存 */
+async function readResponseTextBounded(res, limit = 512 * 1024) {
+  if (!res.body && typeof res.arrayBuffer !== 'function' && typeof res.text === 'function') {
+    const text = await res.text();
+    if (_enc.encode(text).length > limit) throw new Error('响应体过大');
+    return text;
+  }
+  const buf = await readBytesBounded(res, limit, '响应体过大');
+  return _dec.decode(buf);
+}
+
+export { MAX_BODY_BYTES, json, readBody, readBytesBounded, readRawBounded, readResponseTextBounded };
