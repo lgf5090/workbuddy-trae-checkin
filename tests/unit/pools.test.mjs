@@ -68,9 +68,11 @@ test('runBatchSize 可配置并限制在安全区间', () => {
 });
 
 test('runBatchSize 支持按平台覆盖，Trae 默认更小', () => {
-  // Trae 每账号 5~8 个上游请求，默认分片更小，避免单分片超过 50 个子请求
+  // Trae/WorkBuddy/MiniMax 每账号上游请求较多，默认分片更小，避免单分片超过 50 个子请求
   assert.equal(__test.runBatchSize({}, 'trae'), 4);
-  assert.equal(__test.runBatchSize({}, 'wb'), 6);
+  assert.equal(__test.runBatchSize({}, 'wb'), 3);
+  assert.equal(__test.runBatchSize({}, 'mm'), 3);
+  assert.equal(__test.runBatchSize({}, 'qoder'), 6);
   // 显式的全局值优先于平台默认值
   assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE: '8' }, 'trae'), 8);
   // 按平台覆盖优先于全局值
@@ -87,7 +89,8 @@ test('runBatchSize 支持按平台覆盖，Trae 默认更小', () => {
     RUN_BATCH_SIZE: '8',
     RUN_BATCH_SIZE_BY_PLATFORM: '{"trae":3}',
   }, 'qoder'), 8);
-  assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE_BY_PLATFORM: 'not-json' }, 'wb'), 6);
+  assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE_BY_PLATFORM: 'not-json' }, 'wb'), 3);
+  assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE_BY_PLATFORM: 'not-json' }, 'qoder'), 6);
   // 覆盖值同样受上限约束
   assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE_BY_PLATFORM: '{"trae":999}' }, 'trae'), 20);
 });

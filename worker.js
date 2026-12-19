@@ -297,12 +297,16 @@ function runBudgetMs(env) {
  * 子调用各自拥有独立的 50 子请求配额，所以分片大小要看「每账号请求数 × 账号数」：
  *   Trae 走 checked 路径是 status → 签到前余额 → claim → status → 签到后余额
  *   （必要时再查一次）共 5~8 个，刷新令牌再加 1~3 个，5xx 还会重试一次，
- *   所以 Trae 默认 4 个；WorkBuddy / Qoder / 豆包请求数少，保持 6 个。
+/**
+ * 批量签到每个分片包含几个账号：
+ *   Trae 单账号最多 12 次 HTTP/KV 操作，默认 4 个；
+ *   WorkBuddy 国际版与 MiniMax 国内版单账号请求较多，默认 3 个；
+ *   Qoder / 豆包保持 6 个。
  * 父调用只为每个分片花 1 个子请求，账号多时不会把父调用的配额打满。
- * 可用 RUN_BATCH_SIZE（全局）或 RUN_BATCH_SIZE_BY_PLATFORM='{"trae":4,"wb":8}' 覆盖。
+ * 可用 RUN_BATCH_SIZE（全局）或 RUN_BATCH_SIZE_BY_PLATFORM='{"trae":4,"wb":3}' 覆盖。
  */
 const RUN_BATCH_SIZE = 6;
-const RUN_BATCH_SIZE_DEFAULT = { trae: 4 };
+const RUN_BATCH_SIZE_DEFAULT = { trae: 4, wb: 3, mm: 3 };
 function runBatchSize(env, platform) {
   let n = Number(env && env.RUN_BATCH_SIZE);
   if (platform && env && env.RUN_BATCH_SIZE_BY_PLATFORM) {
@@ -1015,7 +1019,7 @@ function makePlatformKit(spec) {
   /* 连签缓存按 KV 命名空间隔离（WeakMap），避免测试/多绑定环境之间串缓存 */
   const _streakCaches = new WeakMap();
   function streakCacheOf(env) {
-    const key = env && env.KV;
+    const key = env && (env.KV || env[ROOT_KV]);
     if (!key) return null;
     let c = _streakCaches.get(key);
     if (!c) {
@@ -1140,12 +1144,12 @@ function makePlatformKit(spec) {
     const size = () => _enc.encode(JSON.stringify(meta)).length;
     if (size() > 1000) meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
     if (size() > 1000) meta = { ...meta, lastMsg: '' };
-    if (size() > 1024) meta = undefined;
+    if (size() > 1000) meta = undefined;
     // 封印（HKDF + AES-GCM）期间可能有人删了这个账号：写回前再确认一次，
     // 把「读 tombstone → 封印 → 写回」的窗口收窄到最后一次读。
     if (await isDeleted(env, acct.id)) return false;
     try {
-      await kv(env).put(key, text, { metadata: meta });
+      await kv(env).put(key, text, meta ? { metadata: meta } : undefined);
     } catch (e) {
       logEvent(env, 'error', 'account.persist_failed', {
         platform,
@@ -1314,9 +1318,11 @@ function makePlatformKit(spec) {
    * 分片自请求：一次最多处理 RUN_BATCH_SIZE 个账号，让子调用各自拥有独立配额。
    * 父调用只为每个分片花 1 个子请求，账号数再多也不会先把自己的配额打满。
    */
-  async function selfRunBatch(origin, env, ids, force) {
+  async function selfRunBatch(origin, env, ids, force, deadline = 0) {
     const path = selfPrefix + '/api/run-batch';
-    const bodyText = JSON.stringify({ ids, force, stats: false });
+    const remMs = deadline && Number.isFinite(deadline) ? Math.max(5000, deadline - Date.now()) : runBatchTimeoutMs(env);
+    const timeoutMs = Math.min(runBatchTimeoutMs(env), remMs);
+    const bodyText = JSON.stringify({ ids, force, stats: false, ...(deadline ? { deadline } : {}) });
     const token = await signSelfToken(env, 'POST', path, bodyText, 60000, origin);
     if (!token) throw new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
     const res = await fetchWithTimeout(
@@ -1326,12 +1332,13 @@ function makePlatformKit(spec) {
         headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
         body: bodyText,
       },
-      runBatchTimeoutMs(env),
+      timeoutMs,
       selfFetchImpl(env)
     );
     let data = null;
     try {
-      data = await res.json();
+      const text = await readResponseTextBounded(res, 1024 * 1024);
+      data = text ? JSON.parse(text) : null;
     } catch {
       logEvent(env, 'warn', 'self_request.bad_json', { platform, status: res.status });
     }
@@ -1407,7 +1414,12 @@ function makePlatformKit(spec) {
     const ignoredIds = all.slice(limit);
     if (!ids.length) return json({ error: '缺少 ids' }, 400);
     const force = body.force === true || body.force === 1 || body.force === '1';
-    const results = await runIdsLocally(env, ids, force, Date.now() + runBatchTimeoutMs(env));
+    const bodyDeadline = Number(body.deadline);
+    const localDeadline = Date.now() + runBatchTimeoutMs(env);
+    const effectiveDeadline = Number.isFinite(bodyDeadline) && bodyDeadline > 0
+      ? Math.min(localDeadline, bodyDeadline)
+      : localDeadline;
+    const results = await runIdsLocally(env, ids, force, effectiveDeadline);
     if (body.stats !== false) await recordStats(env, results);
     return json({ results, ...(ignoredIds.length ? { ignoredIds } : {}) });
   }
@@ -1444,7 +1456,7 @@ function makePlatformKit(spec) {
       if (exhausted) {
         // 父调用的子请求预算用完了：继续发分片只会让整次调用在
         // 「Too many subrequests」里失败，剩余账号明确标记为待处理。
-        logEvent(env, 'warn', 'self_request.budget', { platform, accounts: chunk.length, budget: parentBudget });
+        logEvent(env, 'warn', 'self_request.budget', { platform, accounts: chunk.length, budget: runParentSubreqBudget(env) });
         recordMetric(env, 'self_request', [platform, 'budget'], [chunk.length]);
         return chunk.map((meta) => ({
           id: meta.id,
@@ -1457,7 +1469,7 @@ function makePlatformKit(spec) {
       if (sharedBudget) sharedBudget.remaining--;
       dispatched++;
       try {
-        const got = await selfRunBatch(origin, env, ids, force);
+        const got = await selfRunBatch(origin, env, ids, force, deadline);
         const byId = new Map(got.map((r) => [String(r && r.id), r]));
         return chunk.map((meta) => byId.get(meta.id) || {
           id: meta.id,
@@ -7938,10 +7950,10 @@ async function kvRetry(fn) {
   try {
     return await fn();
   } catch (e) {
-    const msg = String(e.message || e);
-    // 大小写不敏感，并覆盖 429/限流措辞；同一个键每秒只能写一次，等 1 秒再重试
-    if (/too many requests|rate.?limit|429|internal error/i.test(msg)) {
-      await new Promise((r) => setTimeout(r, 1000));
+    const msg = String((e && e.message) || e);
+    // 大小写不敏感，并覆盖 429/限流措辞；同一个键每秒只能写一次，加随机抖动避免重试风暴
+    if (/too many requests|rate.?limit|\b429\b|internal error/i.test(msg)) {
+      await new Promise((r) => setTimeout(r, 1000 + Math.floor(Math.random() * 250)));
       return await fn();
     }
     throw e;
@@ -7983,10 +7995,14 @@ function kvFor(env, prefix) {
   return missingKV('未绑定 KV：请给 Worker 添加一个 KV 命名空间，变量名填 KV');
 }
 
-function traeEnv(env) {
+const ROOT_KV = Symbol('root_kv');
+const SUBREQ_BUDGET = Symbol('subreq_budget');
+
+/** 通用模块环境变量适配器：仅透传 ROOT_KV 符号作缓存隔离键，不暴露未加前缀的 KV */
+function commonModuleEnv(env) {
   return {
-    TRAE_KV: kvFor(env, 'trae:'),
-    TRAE_MASTER_KEY: env.MASTER_KEY,
+    [ROOT_KV]: env.KV,
+    ...(env[SUBREQ_BUDGET] ? { [SUBREQ_BUDGET]: env[SUBREQ_BUDGET] } : {}),
     MASTER_KEY_OLD: env.MASTER_KEY_OLD,
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
@@ -8004,22 +8020,19 @@ function traeEnv(env) {
   };
 }
 
+function traeEnv(env) {
+  return {
+    TRAE_KV: kvFor(env, 'trae:'),
+    TRAE_MASTER_KEY: env.MASTER_KEY,
+    ...commonModuleEnv(env),
+  };
+}
+
 function wbEnv(env) {
   return {
     WB_KV: kvFor(env, 'wb:'),
     WB_MASTER_KEY: env.MASTER_KEY,
-    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
-    ADMIN_TOKEN: env.ADMIN_TOKEN,
-    CRON_SECRET: env.CRON_SECRET,
-    INTERNAL_SECRET: env.INTERNAL_SECRET,
-    SESSION_SECRET: env.SESSION_SECRET,
-    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
-    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
-    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
-    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
-    LOG_LEVEL: env.LOG_LEVEL,
-    METRICS: env.METRICS,
-    SELF: env.SELF,
+    ...commonModuleEnv(env),
   };
 }
 
@@ -8027,18 +8040,7 @@ function qoderEnv(env) {
   return {
     QODER_KV: kvFor(env, 'qoder:'),
     QODER_MASTER_KEY: env.MASTER_KEY,
-    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
-    ADMIN_TOKEN: env.ADMIN_TOKEN,
-    CRON_SECRET: env.CRON_SECRET,
-    INTERNAL_SECRET: env.INTERNAL_SECRET,
-    SESSION_SECRET: env.SESSION_SECRET,
-    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
-    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
-    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
-    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
-    LOG_LEVEL: env.LOG_LEVEL,
-    METRICS: env.METRICS,
-    SELF: env.SELF,
+    ...commonModuleEnv(env),
     // 设备身份（可选）：让请求来自一台真实客户端。国际版必需，国内版不校验。
     // 由本机 Qoder 客户端 / qodercli 的 runtime-info 组件生成，Worker 造不出来。
     // 两个地区用各自客户端生成的身份；带 _INTL / _CN 的优先，未配置时回落到通用名。
@@ -8069,18 +8071,7 @@ function doubaoEnv(env) {
   return {
     DOUBAO_KV: kvFor(env, 'doubao:'),
     DOUBAO_MASTER_KEY: env.MASTER_KEY,
-    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
-    ADMIN_TOKEN: env.ADMIN_TOKEN,
-    CRON_SECRET: env.CRON_SECRET,
-    INTERNAL_SECRET: env.INTERNAL_SECRET,
-    SESSION_SECRET: env.SESSION_SECRET,
-    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
-    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
-    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
-    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
-    LOG_LEVEL: env.LOG_LEVEL,
-    METRICS: env.METRICS,
-    SELF: env.SELF,
+    ...commonModuleEnv(env),
   };
 }
 
@@ -8088,18 +8079,7 @@ function mmEnv(env) {
   return {
     MM_KV: kvFor(env, 'mm:'),
     MM_MASTER_KEY: env.MASTER_KEY,
-    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
-    ADMIN_TOKEN: env.ADMIN_TOKEN,
-    CRON_SECRET: env.CRON_SECRET,
-    INTERNAL_SECRET: env.INTERNAL_SECRET,
-    SESSION_SECRET: env.SESSION_SECRET,
-    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
-    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
-    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
-    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
-    LOG_LEVEL: env.LOG_LEVEL,
-    METRICS: env.METRICS,
-    SELF: env.SELF,
+    ...commonModuleEnv(env),
     MINIMAX_DESKTOP_VERSION: env.MINIMAX_DESKTOP_VERSION,
   };
 }
@@ -8324,9 +8304,10 @@ async function verifySelfToken(env, request) {
   // best-effort（KV 最终一致），读失败不阻塞自请求。
   if (env && env.KV) {
     const usedKey = 'self:used:' + parts[1] + ':' + String(parts[2]).slice(0, 32);
+    const replayTtl = Math.max(60, Math.ceil((exp - Date.now()) / 1000) + 30);
     try {
       if (await env.KV.get(usedKey)) return false;
-      await env.KV.put(usedKey, '1', { expirationTtl: 120 });
+      await env.KV.put(usedKey, '1', { expirationTtl: replayTtl });
     } catch { /* KV 异常时保持可用 */ }
   }
   return true;
@@ -8759,9 +8740,9 @@ async function guardAdmin(request, env, { allowInternal = false } = {}) {
   if (!internalToken && !sessionToken) {
     return { ok: false, res: json({ error: '登录已失效，请重新登录' }, 401) };
   }
-  // 内部令牌校验的是与登录相同的秘密：失败必须进入同一个失败桶并消耗边缘限流，
-  // 否则 run-one / run-batch 这 8 个入口就是不计数的爆破通道（审计第 6 条）。
-  if (internalToken) {
+  // 只有路由确实允许内部令牌时，失败才计入边缘限流与失败桶
+  const checkInternal = allowInternal && Boolean(internalToken);
+  if (checkInternal) {
     const edge = await edgeLoginLimit(env, ip);
     if (edge.blocked) return { ok: false, res: json({ error: '登录尝试过多，请稍后重试' }, 429) };
   }
@@ -8769,7 +8750,7 @@ async function guardAdmin(request, env, { allowInternal = false } = {}) {
   if (rl.blocked) {
     return { ok: false, res: json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429) };
   }
-  if (internalToken) await recordLoginFailure(env, ip);
+  if (checkInternal) await recordLoginFailure(env, ip);
   // 过期标签页/跨站请求带来的无效会话不计入密码错误桶，避免把管理员自己锁在门外。
   return { ok: false, res: json({ error: '登录已失效，请重新登录' }, 401) };
 }
@@ -10409,7 +10390,7 @@ async function readStatDeltas(env, platform, days) {
 /* 统计缓存同样按 KV 命名空间隔离，避免不同环境相互影响 */
 const _statsCaches = new WeakMap();
 function statsCacheOf(env) {
-  const key = env && env.KV;
+  const key = env && (env.KV || env[ROOT_KV]);
   if (!key) return null;
   let c = _statsCaches.get(key);
   if (!c) {
@@ -17092,6 +17073,8 @@ export default {
           currentSid = String(d.sid || '');
         } catch { /* 解不出就当不知道当前会话 */ }
         const sessions = [];
+        const floor = await sessionFloor(env).catch(() => 0);
+        const now = Date.now();
         let cursor;
         try {
           do {
@@ -17105,6 +17088,8 @@ export default {
                 if (!raw) continue;
                 try { d = JSON.parse(raw); } catch { continue; }
               }
+              // 过滤已过期或早于全局吊销水位的会话
+              if (Number(d.exp || 0) <= now || Number(d.iat || 0) < floor) continue;
               sessions.push({ sid, iat: d.iat, exp: d.exp, ua: d.ua || '', current: sid === currentSid });
             }
             cursor = r.list_complete ? null : r.cursor;
