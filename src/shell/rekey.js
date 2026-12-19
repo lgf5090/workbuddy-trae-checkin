@@ -135,7 +135,12 @@ async function migrateMasterKey(env, { dryRun = true } = {}) {
     try {
       const opened = await nvOpenDetailed(env, raw, info);
       if (opened.key === current) { out.notify.skipped++; continue; }
-      if (!dryRun) await env.KV.put('notify:' + key, await nvSeal(env, opened.obj, info));
+      if (!dryRun) {
+        const opts = key === 'qq_token' && opened.obj && Number(opened.obj.exp) > Date.now()
+          ? { expirationTtl: Math.max(120, Math.floor((Number(opened.obj.exp) - Date.now()) / 1000) - 300) }
+          : undefined;
+        await env.KV.put('notify:' + key, await nvSeal(env, opened.obj, info), opts);
+      }
       out.notify.migrated++;
     } catch (e) {
       out.notify.failed++;

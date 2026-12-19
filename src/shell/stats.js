@@ -65,16 +65,17 @@ async function readStatDeltas(env, platform, days) {
   const keys = [];
   try {
     let cursor;
-    let scanned = 0;
     do {
       const r = await env.KV.list({ prefix, cursor });
       for (const k of r.keys) {
         const rest = String(k.name).slice(prefix.length);
         const day = rest.split(':')[0];
-        if (days.has(day)) keys.push(k.name);
-        if (++scanned >= 200) break;
+        if (days.has(day)) {
+          keys.push(k.name);
+          if (keys.length >= 200) break;
+        }
       }
-      cursor = r.list_complete || scanned >= 200 ? null : r.cursor;
+      cursor = r.list_complete || keys.length >= 200 ? null : r.cursor;
     } while (cursor);
   } catch {
     return [];
@@ -92,7 +93,7 @@ async function readStatDeltas(env, platform, days) {
 
 async function buildStats(env, days) {
   if (!env.KV) throw new Error('未绑定 KV：统计需要 KV 命名空间');
-  const n = Math.min(Math.max(Number(days) || 30, 1), 180);
+  const n = Math.min(Math.max(Math.floor(Number(days)) || 30, 1), 180);
   const cacheKey = String(n);
   const statsCache = statsCacheOf(env);
   const hit = statsCache && statsCache.get(cacheKey);

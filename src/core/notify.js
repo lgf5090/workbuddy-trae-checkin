@@ -4,8 +4,8 @@
 import { LOGIN_GLOBAL_MAX, expandIpv6, rateLimitIp } from './auth.js';
 import { PLATFORM_KEYS, PLATFORM_LABEL } from '../config/platforms.js';
 import { STATE_DONE, STATE_FAIL, STATE_SUCCESS } from './state.js';
-import { masterKeyCandidates } from '../lib/crypto.js';
-import { _enc, bjDay } from '../lib/encoding.js';
+import { _deriveKey, masterKeyCandidates } from '../lib/crypto.js';
+import { _enc, b64decode, b64encode, bjDay } from '../lib/encoding.js';
 import { redactNotifyError } from '../lib/log.js';
 import { withKvLock } from '../lib/runtime.js';
 import { kvFor, platformModules } from '../shell/env.js';
@@ -261,7 +261,7 @@ function envNotifyDefaults(env) {
       key: s('BARK_KEY'),
       sound: s('BARK_SOUND'),
       group: s('BARK_GROUP') || '签到',
-      // 默认只在有失败时才推送，别每天刷屏；显式填 CF_EMAIL_ONLY_ON_FAILURE=0 才会改成每次都发
+      // 默认只在有失败时才推送，别每天刷屏；显式填 BARK_ONLY_ON_FAILURE=0 才会改成每次都发
       onlyOnFailure: !/^(0|false|no)$/i.test(s('BARK_ONLY_ON_FAILURE') || '1'),
     };
   }
@@ -279,36 +279,10 @@ function envNotifyDefaults(env) {
   return cfg;
 }
 
-/* 通知配置自带一套加解密：sealRecord 定义在 Trae 模块内部，顶层拿不到，
-   而且这里用独立的 HKDF info，和账号记录互不影响。 */
-function nvB64(buf) {
-  const b = new Uint8Array(buf);
-  let out = '';
-  for (let i = 0; i < b.length; i++) out += String.fromCharCode(b[i]);
-  return btoa(out);
-}
-
-function nvUnb64(str) {
-  const bin = atob(str);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-async function nvKeyRaw(masterKeyB64, salt, info = 'notify/v1/config') {
-  const raw = String(masterKeyB64 || '').trim();
-  if (!raw) throw new Error('缺少 MASTER_KEY');
-  const master = nvUnb64(raw);
-  if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节');
-  const base = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt, info: new TextEncoder().encode(info) },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
+/* 通知配置复用顶层 Base64 与 _deriveKey（命中 _masterKeyCache），并使用独立 HKDF info。 */
+const nvB64 = b64encode;
+const nvUnb64 = b64decode;
+const nvKeyRaw = (masterKeyB64, salt, info = 'notify/v1/config') => _deriveKey(masterKeyB64, info, salt);
 
 async function nvKey(env, salt, info = 'notify/v1/config') {
   // 新写入只用当前密钥，禁止回退到 MASTER_KEY_OLD
@@ -564,8 +538,8 @@ async function sendQQ(env, cfg, text, { alert = false } = {}) {
     }
     try { await env.KV.put(capKey, String(latest + 1), { expirationTtl: 172800 }); } catch { /* 计数失败不影响发送 */ }
   };
-  // 计数 + 发送 + 自增放在同一把锁里，避免并发时突破每日上限
-  const locked = await withKvLock(env?.KV, (alert ? 'qq-alert-cap:' : 'qq-cap:') + bjDay(), send, 30000);
+  // 计数 + 发送 + 自增放在同一把锁里，避免并发时突破每日上限；TTL 60s 覆盖取 token + 发消息 + KV 重试耗时
+  const locked = await withKvLock(env?.KV, (alert ? 'qq-alert-cap:' : 'qq-cap:') + bjDay(), send, 60000);
   if (locked.busy) throw new Error('QQ 推送正在发送，已跳过本次');
 }
 
@@ -851,7 +825,7 @@ async function notifyRun(env, result, only = null, { failuresFresh = true } = {}
   }
 
   const outcomes = await Promise.all(jobs);
-  const errors = outcomes.filter(Boolean).map((e) => redactNotifyError(env, e));
+  const errors = outcomes.filter(Boolean).map((e) => redactNotifyError(env, e, ch));
   const out = errors.length ? { errors } : { ok: true, channels: Object.keys(ch) };
   // sent = 真正送达的渠道数；调用方据此决定是否落失败去重标记
   out.sent = outcomes.length - errors.length;
@@ -877,7 +851,8 @@ async function collectFreshFailures(env, result) {
   let fresh = 0;
   const keys = [];
   const seen = async (key) => {
-    try { return !!(await store.get(key)); } catch { return true; }
+    // 读去重标记失败时 fail-open（视为未推过），避免 KV 抖动静默吞掉失败提醒
+    try { return !!(await store.get(key)); } catch { return false; }
   };
   for (const [platform] of platformModules(env)) {
     const d = result && result[platform];

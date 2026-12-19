@@ -1,6 +1,7 @@
 /**
  * 结构化日志 / 运行指标 / 敏感信息脱敏
  */
+import { oldMasterKeys } from './crypto.js';
 
 function friendlyError(e) {
   const msg = String((e && e.message) || e || '').trim();
@@ -28,12 +29,13 @@ function logLevelOf(env) {
   return LOG_LEVELS[v] ? v : 'info';
 }
 
-/** 日志文本脱敏：环境密钥 + 常见认证头/Cookie/查询参数，再截断 */
+/** 日志文本脱敏：环境密钥 + 常见认证头/Cookie/查询参数/JSON 字段，再截断 */
 function logText(env, value) {
   let s = redactNotifyError(env, String(value ?? ''));
   s = s.replace(/\b(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1<redacted>');
   s = s.replace(/\b(authorization|cookie|set-cookie)\s*[:=]\s*[^\n]+/gi, '$1=<redacted>');
-  s = s.replace(/\b(sessionid_ss|sessionid|access_token|refresh_token|token|password)=[^&\s;]+/gi, '$1=<redacted>');
+  s = s.replace(/\b(sessionid_ss|sessionid|access_token|refresh_token|clientsecret|device_key|token|password)=[^&\s;]+/gi, '$1=<redacted>');
+  s = s.replace(/("(?:access_?token|refresh_?token|client_?secret|device_?key|api_?token|password|secret|authorization|cookie)"\s*:\s*")[^"]*(")/gi, '$1<redacted>$2');
   return s.slice(0, 500);
 }
 
@@ -41,13 +43,14 @@ function logEvent(env, level, event, fields = {}) {
   const lv = LOG_LEVELS[level] ? level : 'info';
   if (LOG_LEVELS[lv] < LOG_LEVELS[logLevelOf(env)]) return;
   const line = { ts: new Date().toISOString(), level: lv, event: String(event || 'event') };
+  const redact = (v) => logText(env, v);
   for (const [k, v] of Object.entries(fields || {})) {
     if (v == null) continue;
     // 字段名本身就是敏感字段（token/cookie/password…）时整条丢弃
     if (INSPECT_SENSITIVE.test(k)) continue;
     if (typeof v === 'number' || typeof v === 'boolean') line[k] = v;
-    else if (typeof v === 'string') line[k] = logText(env, v);
-    else line[k] = sanitizeInspect(v);
+    else if (typeof v === 'string') line[k] = redact(v);
+    else line[k] = sanitizeInspect(v, 0, redact);
   }
   try {
     const text = JSON.stringify(line);
@@ -98,13 +101,16 @@ function recordMetric(env, name, blobs = [], doubles = []) {
  *   - 字符串截断、数组限量、层级限深，避免一次诊断把整包原始数据吐出来。
  * 保留结构足够定位字段问题，又不至于把敏感内容或超大响应带到页面。
  */
-const INSPECT_SENSITIVE = /authorization|cookie|token|secret|password|credential|privatekey|session|csrf|open_?id|email|uid|phone/i;
-function sanitizeInspect(value, depth = 0) {
+const INSPECT_SENSITIVE = /authorization|cookie|token|secret|password|credential|privatekey|session|csrf|open_?id|email|uid|phone|machinecode|machineid|machinetype|verifier|nonce|api_?key|accesskey|signature|\bjwt\b|bearer/i;
+function sanitizeInspect(value, depth = 0, redactFn = null) {
   if (value == null || typeof value === 'number' || typeof value === 'boolean') return value;
-  if (typeof value === 'string') return value.length > 300 ? value.slice(0, 298) + '…' : value;
+  if (typeof value === 'string') {
+    const s = redactFn ? redactFn(value) : value;
+    return s.length > 300 ? s.slice(0, 298) + '…' : s;
+  }
   if (depth >= 5) return '[深度截断]';
   if (Array.isArray(value)) {
-    const out = value.slice(0, 20).map((v) => sanitizeInspect(v, depth + 1));
+    const out = value.slice(0, 20).map((v) => sanitizeInspect(v, depth + 1, redactFn));
     if (value.length > 20) out.push('[还有 ' + (value.length - 20) + ' 条]');
     return out;
   }
@@ -112,20 +118,32 @@ function sanitizeInspect(value, depth = 0) {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
       if (INSPECT_SENSITIVE.test(k)) continue;
-      out[k] = sanitizeInspect(v, depth + 1);
+      out[k] = sanitizeInspect(v, depth + 1, redactFn);
     }
     return out;
   }
   return String(value);
 }
-/** 通知错误脱敏：Telegram Bot Token 在 URL 里，网络错误可能把整条 URL 带出来 */
-function redactNotifyError(env, raw) {
+/** 通知错误脱敏：Telegram Bot Token、环境密钥与渠道运行期密钥（如 Bark Key / Email Token） */
+function redactNotifyError(env, raw, ch = null) {
   let s = String(raw || '');
   s = s.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<redacted>');
   s = s.replace(/([?&](?:key|token|secret|api[_-]?token|client[_-]?secret)=)[^&\s]+/gi, '$1<redacted>');
-  for (const name of ['ADMIN_TOKEN', 'CRON_SECRET', 'INTERNAL_SECRET', 'MASTER_KEY', 'SESSION_SECRET']) {
+  for (const name of [
+    'ADMIN_TOKEN', 'CRON_SECRET', 'INTERNAL_SECRET', 'MASTER_KEY', 'SESSION_SECRET',
+    'TG_BOT_TOKEN', 'QQ_APP_SECRET', 'BARK_KEY', 'CF_EMAIL_API_TOKEN',
+  ]) {
     const v = String((env && env[name]) || '');
     if (v.length >= 6) s = s.split(v).join('<redacted>');
+  }
+  for (const oldKey of oldMasterKeys(env)) {
+    if (oldKey.length >= 6) s = s.split(oldKey).join('<redacted>');
+  }
+  if (ch) {
+    for (const v of [ch.telegram?.token, ch.qq?.secret, ch.bark?.key, ch.email?.apiToken]) {
+      const sv = String(v || '');
+      if (sv.length >= 6) s = s.split(sv).join('<redacted>');
+    }
   }
   return s.slice(0, 500);
 }
