@@ -183,7 +183,7 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     }
 
     if (path === '/qoder/api/login/start') {
-      return json({ ok: true, nonce: 'qoder-nonce-e2e', region: 'cn', regionName: '国内版', authUrl: 'about:blank' });
+      return json({ ok: true, nonce: 'qoder-nonce-e2e', region: 'cn', regionName: '国内版', authUrl: 'https://example.invalid/qoder-login' });
     }
     if (path === '/qoder/api/login/poll') {
       state.qoderLoginPollCalls++;
@@ -237,7 +237,7 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     }
 
     if (path === '/wb/api/login/start') {
-      return json({ ok: true, state: 'st-e2e', authUrl: 'about:blank', region: 'intl', regionName: '国际版' });
+      return json({ ok: true, state: 'st-e2e', authUrl: 'https://example.invalid/wb-login', region: 'intl', regionName: '国际版' });
     }
     if (path === '/wb/api/login/poll') {
       state.wbLoginPollCalls++;
@@ -278,7 +278,7 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
         nonce: 'mm-nonce-e2e',
         region: 'cn',
         regionName: '国内版',
-        authUrl: 'about:blank',
+        authUrl: 'https://example.invalid/mm-login',
         userCode: 'ABCD-EFGH',
         expiresIn: 600,
         interval: 5,

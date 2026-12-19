@@ -15427,6 +15427,7 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
 
     document.getElementById('ctxLabel').textContent = ctxTarget.label || '账号操作';
     clearTimeout(ctxTimer);
+    openScrollY = window.scrollY || 0;
     menu.hidden = false;
     const mw = menu.offsetWidth, mh = menu.offsetHeight;
     const ww = window.innerWidth, wh = window.innerHeight;
@@ -15469,8 +15470,15 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
     else if(e.key === 'Escape'){ e.preventDefault(); e.stopPropagation(); hideCtx(null, true); }
   });
 
+  let openScrollY = 0;
+  function onMenuScroll(ev){
+    if(menu.hidden) return;
+    if(ev && ev.target && menu.contains && menu.contains(ev.target)) return;
+    if(Math.abs((window.scrollY || 0) - openScrollY) < 16) return;
+    hideCtx(ev);
+  }
   document.addEventListener('click', hideCtx);
-  document.addEventListener('scroll', hideCtx, true);
+  document.addEventListener('scroll', onMenuScroll, true);
   window.addEventListener('resize', hideCtx);
   document.addEventListener('keydown', function(e){
     if(e.key === 'Escape' && !menu.hidden){
