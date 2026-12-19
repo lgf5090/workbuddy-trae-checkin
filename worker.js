@@ -11917,7 +11917,10 @@ function api(path, opts){
     throw e;
   });
   return req.then(function(res){
-    return res.json().catch(function(){
+    return res.json().catch(function(err){
+      if(err && err.name === 'AbortError'){
+        throw new Error('请求超时，请稍后重试');
+      }
       // HTTP 200 但不是 JSON（网关错误页/空响应）不能当成成功对象继续渲染
       if(res.status === 401){
         const msg = '登录已失效，请重新登录';
@@ -12027,7 +12030,11 @@ function logout(msg, notifyServer){
     else t.removeAttribute('aria-current');
   });
   const appEl = document.getElementById('app');
-  if(appEl) appEl.classList.remove('nav-open');
+  if(appEl && appEl.classList.contains('nav-open') && window.closeSidebarNav){
+    window.closeSidebarNav();
+  } else if(appEl){
+    appEl.classList.remove('nav-open');
+  }
   const gs = document.getElementById('globalSearch');
   if(gs) gs.value = '';
   ['trae','wb','qoder','doubao','mm','stats'].forEach(function(k){
@@ -12045,17 +12052,25 @@ function logout(msg, notifyServer){
   state.tok = '';
   state.tab = 'trae';
   state.data = { trae:null, wb:null, qoder:null, doubao:null, mm:null, stats:null };
-  // 换账号登录时不能沿用上一个账号的乐观签到状态/迁移标记
+  // 换账号登录时不能沿用上一个账号的乐观签到状态/迁移标记/待合入快照
   recentSign.clear();
   traeBackfilled.clear();
   if(typeof pendingAdded !== 'undefined') Object.keys(pendingAdded).forEach(function(k){ if(pendingAdded[k] && pendingAdded[k].clear) pendingAdded[k].clear(); });
   if(typeof pendingRenames !== 'undefined') Object.keys(pendingRenames).forEach(function(k){ if(pendingRenames[k] && pendingRenames[k].clear) pendingRenames[k].clear(); });
   if(typeof selectedSet !== 'undefined') Object.keys(selectedSet).forEach(function(k){ if(selectedSet[k] && selectedSet[k].clear) selectedSet[k].clear(); });
   nvReady = false;
-  for(const k in loadSeq) loadSeq[k] = 0;
+  runAllSeq++;
+  const runAllBtn = document.getElementById('runAll');
+  if(runAllBtn){
+    runAllBtn.disabled = false;
+    const lbl = runAllBtn.querySelector('.btn-label');
+    if(lbl) lbl.textContent = '全部签到';
+  }
+  for(const k in loadSeq) loadSeq[k]++;
   for(const k in listSearch) listSearch[k] = '';
   for(const k in listPage) listPage[k] = 1;
   for(const k in pendingRender) pendingRender[k] = false;
+  nvReady = false;
   document.querySelectorAll('[data-search]').forEach(function(i){ i.value = ''; });
   $('#pwd').value = '';
   $('#list-trae').innerHTML = '<div class="empty">加载中…</div>';
@@ -12512,7 +12527,7 @@ function bindDel(){
       const p = parts[0], id = parts[1];
       uiConfirm('删除这个账号？删除后不可恢复。', function(){
         api(API_URL.remove[p], { method:'POST', body: JSON.stringify({ id:id }) })
-          .then(function(){ return load(p); })
+          .then(function(){ forgetAccountLocal(p, id); statsAt = 0; return load(p); })
           .catch(function(e){ showErr(p, e); });
       });
       return;
@@ -12649,6 +12664,8 @@ function bulkDelete(p){
       .then(function(r){
         const rm = Array.isArray(r && r.removed) ? r.removed : [];
         if(selectedSet[p]) rm.forEach(function(id){ selectedSet[p].delete(String(id)); });
+        rm.forEach(function(id){ forgetAccountLocal(p, id); });
+        statsAt = 0;
         toast(name + '：已删除 ' + rm.length + ' 个账号'
           + (r.failed && r.failed.length ? '，失败 ' + r.failed.length + ' 个' : ''));
         return load(p);
@@ -12791,6 +12808,7 @@ function sortAccounts(p, list){
   const now = Date.now();
   return list.slice().sort(function(x, y){
     const va = sortValue(x, s.key, now), vb = sortValue(y, s.key, now);
+    if(s.key === 'label') return String(va).localeCompare(String(vb), 'zh-CN') * s.dir;
     if(va < vb) return -s.dir;
     if(va > vb) return s.dir;
     return 0;
@@ -13614,13 +13632,14 @@ function backfillTraeRows(d){
     if(done === targets.length) load('trae');
   };
   const next = function(){
+    if(!state.tok) return;
     const a = targets[i++];
     if(!a) return;
     traeBackfilled.add(a.id);
     api(API_URL.runOne.trae, { method:'POST', body: JSON.stringify({ id:a.id, force:false }) })
-      .then(function(r){ if(r && r.id) applyRunResultLocal('trae', r); })
+      .then(function(r){ if(state.tok && r && r.id) applyRunResultLocal('trae', r); })
       .catch(function(){ /* 补显示失败不影响页面 */ })
-      .then(function(){ setTimeout(function(){ finish(); next(); }, 120); });
+      .then(function(){ if(state.tok) setTimeout(function(){ finish(); next(); }, 120); });
   };
   next(); next(); // 两路并发即可，别一次把上游打满
 }
@@ -13717,12 +13736,22 @@ function scheduleAddedReload(p){
 
 /* 每个平台独立的加载序号：慢请求回来时如果已有更新的请求，就丢弃旧响应，
    避免「先发后到」把新列表覆盖成旧数据。 */
+/* 删除账号后清理本地乐观缓存与待覆盖状态，防止 5 分钟内被 mergePendingAccounts 复活 */
+function forgetAccountLocal(p, id){
+  const sid = String(id || '');
+  if(!sid) return;
+  if(pendingAdded[p]) pendingAdded[p].delete(sid);
+  if(pendingRenames[p]) pendingRenames[p].delete(sid);
+  recentSign.delete(p + '|' + sid);
+}
+
 const loadSeq = { trae:0, wb:0, qoder:0, doubao:0, mm:0 };
 function load(p){
+  if(!state.tok) return Promise.resolve();
   const seq = ++loadSeq[p];
   return api(API_URL.list[p])
     .then(function(d){
-      if(seq !== loadSeq[p]) return;
+      if(!state.tok || seq !== loadSeq[p]) return;
       if(d && d.today) serverToday = d.today;
       mergePendingAccounts(p, d);
       mergePendingRenames(p, d);
@@ -13818,13 +13847,17 @@ function runPlatform(p, force){
 
 /* 单账号：force=true 时忽略「今日已签」，重新提交一次 */
 function runAccount(p, id, force){
-  const btns = document.querySelectorAll('[data-one^="' + p + '|' + id + '|"]');
+  const escId = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(p + '|' + id + '|') : (p + '|' + id + '|').replace(/["\\\\]/g, '\\\\$&');
+  const btns = document.querySelectorAll('[data-one^="' + escId + '"]');
+  const prevDisabled = Array.prototype.map.call(btns, function(b){ return b.disabled; });
   btns.forEach(function(b){ b.disabled = true; });
   showErr(p, '');
   let busyRetry = 0;
   const attempt = function(){
+    if(!state.tok) return Promise.resolve();
     return api(API_URL.runOne[p], { method:'POST', body: JSON.stringify({ id:id, force:!!force }), timeout:120000 })
       .then(function(r){
+        if(!state.tok) return;
         // 账号锁争用（另一个任务正在处理 / 并发点击）时稍后自动重试，不直接判失败
         if(r && r.state === 'busy' && busyRetry < 2){
           busyRetry++;
@@ -13835,13 +13868,16 @@ function runAccount(p, id, force){
         } else {
           toast((r.label || '') + '：' + (r.msg || (r.state === 'skipped' ? '今日已完成' : '完成')));
         }
+        statsAt = 0;
         applyRunResultLocal(p, r, true);
         return load(p);
       });
   };
   return attempt()
-    .catch(function(e){ showErr(p, e); })
-    .then(function(){ btns.forEach(function(b){ b.disabled = false; }); });
+    .catch(function(e){ if(state.tok) showErr(p, e); })
+    .then(function(){
+      btns.forEach(function(b, idx){ if(document.contains(b)) b.disabled = prevDisabled[idx]; });
+    });
 }
 
 function runAll(){
@@ -13853,7 +13889,9 @@ function runAll(){
   }
   runAllNow();
 }
+let runAllSeq = 0;
 function runAllNow(){
+  const seq = ++runAllSeq;
   const btn = $('#runAll');
   const btnLabel = btn.querySelector('.btn-label');
   const myEpoch = sessionEpoch;
@@ -13862,13 +13900,16 @@ function runAllNow(){
   PLATFORM_KEYS.forEach(function(k){ showErr(k, ''); });
   api('/api/run-all', { method:'POST', body:'{}' })
     .then(function(d){
+      if(!state.tok || seq !== runAllSeq) return null;
       // 新协议：后台任务 202 + jobId，轮询直到完成（旧同步响应依然兼容）
       if(!(d && d.accepted && d.jobId)) return d;
       let tries = 0, pollErrs = 0;
       const poll = function(){
+        if(!state.tok || seq !== runAllSeq) return Promise.resolve(null);
         if(myEpoch !== sessionEpoch) return Promise.reject(new Error('已退出登录'));
         tries++;
         return api('/api/jobs/' + encodeURIComponent(d.jobId)).then(function(job){
+          if(!state.tok || seq !== runAllSeq) return null;
           pollErrs = 0;
           if(job && job.status === 'done') return job.result || {};
           if(job && job.status === 'error') throw new Error(job.error || '全部签到失败');
@@ -13883,6 +13924,8 @@ function runAllNow(){
       return poll();
     })
     .then(function(d){
+      if(!d || !state.tok || seq !== runAllSeq) return;
+      statsAt = 0;
       const byPlat = { trae:[], wb:[], qoder:[], doubao:[], mm:[] };
       let ok = 0, skip = 0, avail = 0, pending = 0;
       PLATFORM_KEYS.forEach(function(k){
@@ -15130,7 +15173,10 @@ function importLoop(pass, payload, offset, acc, dryRun){
       Object.keys(t).forEach(function(k){ acc[k] += t[k]; });
       const done = r.next != null ? r.next : (offset + (Number(r.processed) || 0));
       if(r.total) backupMessage((dryRun ? '正在核对…' : '导入中…') + '（已处理 ' + Math.min(done, r.total) + ' / ' + r.total + '）');
-      if(r.next != null) return importLoop(pass, payload, r.next, acc, dryRun);
+      if(r.next != null){
+        if(Number(r.next) <= Number(offset)) throw new Error('导入游标异常，已中止防止死循环');
+        return importLoop(pass, payload, r.next, acc, dryRun);
+      }
       return acc;
     }, function(e){
       if(!dryRun && acc.imported > 0){
@@ -15145,6 +15191,7 @@ $('#backupImport').onclick = function(){
   if(!pass){ backupMessage('请输入备份口令'); return; }
   const file = $('#backupFile').files && $('#backupFile').files[0];
   if(!file){ backupMessage('请先选择备份文件'); return; }
+  if(file.size > 10 * 1024 * 1024){ backupMessage('备份文件过大（上限 10MB）'); return; }
   const btn = this;
   btn.disabled = true;
   backupMessage('读取备份文件…');
@@ -15165,12 +15212,17 @@ $('#backupImport').onclick = function(){
       uiConfirm('将新增 ' + preview.created + ' 个、覆盖 ' + preview.overwritten + ' 个、跳过 ' + preview.skipped + ' 个、失败 ' + preview.failed + ' 个账号。\\n覆盖会把备份里的旧令牌写回当前部署（旧令牌可能已被轮换失效），确定继续？', function(){
         btn.disabled = true;
         backupMessage('导入中…');
-        importLoop(pass, payload, 0, { imported:0, created:0, overwritten:0, skipped:0, failed:0 }, false)
-          .then(function(acc){
-            backupMessage('已导入 ' + acc.imported + ' 个账号（跳过 ' + acc.skipped + '，失败 ' + acc.failed + '）');
+        const acc = { imported:0, created:0, overwritten:0, skipped:0, failed:0 };
+        importLoop(pass, payload, 0, acc, false)
+          .then(function(done){
+            backupMessage('已导入 ' + done.imported + ' 个账号（跳过 ' + done.skipped + '，失败 ' + done.failed + '）');
             return loadAll();
           })
-          .catch(function(e){ backupMessage('导入失败：' + String(e.message || e)); })
+          .catch(function(e){
+            const partial = acc.imported ? '（前序批次已写入 ' + acc.imported + ' 个）' : '';
+            backupMessage('导入失败' + partial + '：' + String(e.message || e));
+            if(acc.imported) loadAll();
+          })
           .then(function(){ btn.disabled = false; });
       });
     })
@@ -15578,6 +15630,7 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   function hideCtx(ev, restoreFocus){
     // 事件已委托到 document：点「⋯」时先让它打开菜单，不要被同一次点击立刻关掉
     if(ev && ev.target && ev.target.closest && ev.target.closest('[data-more]')) return;
+    if(menu.hidden && !menu.classList.contains('show')) return;
     menu.classList.remove('show');
     clearTimeout(ctxTimer);
     ctxTimer = setTimeout(function(){ menu.hidden = true; }, 130);
@@ -15741,7 +15794,7 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
     hideCtx();
     uiConfirm('删除这个账号？删除后不可恢复。', function(){
       api(API_URL.remove[p], { method:'POST', body: JSON.stringify({ id:id }) })
-        .then(function(){ return load(p); })
+        .then(function(){ forgetAccountLocal(p, id); statsAt = 0; return load(p); })
         .catch(function(e){ showErr(p, e); });
     });
   };
@@ -15858,15 +15911,13 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   /* 全局搜索：代理到当前平台的表格搜索框 */
   const gs = document.getElementById('globalSearch');
   if(gs){
-    let timer = 0;
     gs.addEventListener('input', function(){
       const p = state.tab;
       if(p === 'stats' || !Object.prototype.hasOwnProperty.call(listSearch, p)) return;
       const inp = document.querySelector('[data-search="' + p + '"]');
       if(!inp) return;
       inp.value = gs.value;
-      clearTimeout(timer);
-      timer = setTimeout(function(){ if(inp.oninput) inp.oninput(); }, 120);
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
     });
   }
 })();
