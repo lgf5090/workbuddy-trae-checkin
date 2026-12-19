@@ -2171,6 +2171,7 @@ async function refreshTokens(acct) {
     const r = await traeFetch(EP.exchangeLegacy, {
       headers: { Accept: 'application/json', 'User-Agent': UA },
       body,
+      retries: 0,
     });
     const token = r.json?.Result?.Token;
     if (r.status >= 400 || !token) throw new Error('刷新令牌失败: ' + explainRefreshErr(r.json, r.text));
@@ -2205,6 +2206,7 @@ async function refreshTokens(acct) {
     const r = await traeFetch(EP.exchange, {
       headers: { 'x-cloudide-token': '' },
       body,
+      retries: 0,
     });
     const token = r.json?.Result?.Token;
     if (r.status < 400 && token) {
@@ -2220,7 +2222,7 @@ async function refreshTokens(acct) {
 
 /** 提交签到：0 成功 / 9095 今日已签 / 9074 限流 */
 async function claim(token, acct) {
-  const r = await traeFetch(EP.claim, { headers: ugHeaders(token, acct), body: REQ_BODY });
+  const r = await traeFetch(EP.claim, { headers: ugHeaders(token, acct), body: REQ_BODY, retries: 0 });
   if (!r.json) return { status: r.status, code: '?', msg: String(r.text).slice(0, 160), points: null };
   const data = r.json.data;
   const rawPoints = data && typeof data === 'object' ? data.points ?? null : null;
@@ -2482,6 +2484,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   let res = await claim(token, acct);
 
   // 业务 code 缺失时，HTTP 401/403 本身也足以判定凭证失效（上游偶发只回状态码）。
+  let effBalBefore = balBefore;
   if (AUTH_FAIL_CODES.includes(res.code) || res.status === 401 || res.status === 403) {
     try {
       rtBefore = String(acct.refreshToken || '');
@@ -2489,8 +2492,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       token = t.accessToken;
       acct.refreshToken = t.refreshToken;
       acct.accessToken = token;
+      acct.tokenRefreshedAt = Date.now();
       await putAccount(env, acct);
-      rtBefore = String(acct.refreshToken || '');
+      // 刷新后重新拉一次签到前余额，避免差额丢失
+      if (effBalBefore == null) effBalBefore = await creditsOf(token, acct, { fallback: false }).catch(() => null);
       res = await claim(token, acct);
     } catch (e) {
       if (!retried) {
@@ -2577,15 +2582,15 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   let bal = null;
   let amount = null;
   let source = '';
-  if (balBefore != null) {
+  if (effBalBefore != null) {
     bal = await creditsOf(token, acct, { fallback: false }).catch(() => null);
-    amount = creditedFrom(balBefore, bal);
+    amount = creditedFrom(effBalBefore, bal);
     if (amount == null) {
       // 余额更新可能比 checked_in 晚一拍，等 1.2 秒再补一次
       await new Promise((r) => setTimeout(r, 1200));
       const b2 = await creditsOf(token, acct, { fallback: false }).catch(() => null);
       if (b2 != null) bal = b2;
-      amount = creditedFrom(balBefore, bal);
+      amount = creditedFrom(effBalBefore, bal);
     }
     if (amount != null) source = 'balance';
   }
@@ -2604,9 +2609,9 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   acct.creditSource = source || 'unknown';
   // 按实际到账推断套餐：200 及以上按会员，100/150 按免费
   if (amount != null) acct.plan = amount >= 200 ? 'member' : 'free';
-  acct.totalCredit = (acct.totalCredit ?? 0) + (Number(amount) || 0);
+  acct.totalCredit = Math.round(((acct.totalCredit ?? 0) + (Number(amount) || 0)) * 100) / 100;
   acct.totalSigned = (acct.totalSigned ?? 0) + 1;
-  acct.credits = bal ?? balBefore ?? acct.credits ?? null;
+  acct.credits = bal ?? effBalBefore ?? acct.credits ?? null;
   if (bal != null) acct.balanceAt = now;
   acct.cooldownUntil = 0;
   await putAccount(env, acct);
@@ -3241,7 +3246,7 @@ async function handleLoginClaim(request, env) {
 
   // 只接受 Trae 官方的本机回调地址；不要信任粘贴任意 URL 的 host。
   if (u.hostname !== 'placeholder.local') {
-    if (!['127.0.0.1', 'localhost'].includes(u.hostname) || u.port !== '17388') {
+    if (u.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(u.hostname) || u.port !== '17388') {
       return json({ error: '只接受 http://127.0.0.1:17388/... 的 Trae 回调地址' }, 400);
     }
   }
@@ -3495,6 +3500,7 @@ async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}
 async function refreshTokens(refreshToken, region = REGIONS.cn, uid = '') {
   const { status, json } = await wbFetch(region, '/v2/plugin/auth/token/refresh', {
     uid,
+    retries: 0,
     headers: {
       'X-Refresh-Token': refreshToken,
       'X-Auth-Refresh-Source': 'plugin',
@@ -4994,6 +5000,7 @@ async function refreshAccount(acct) {
   const region = regionOf(acct.region);
   const r = await qoderFetch(region, EP.refresh, {
     method: 'POST',
+    retries: 0,
     headers: { 'user-agent': 'qoder-local-proxy', 'content-type': 'application/json' },
     body: { refresh_token: rt },
   });
@@ -5282,9 +5289,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     } else {
       acct.lastState = 'checked';
       acct.lastOkDate = today;
+      acct.cooldownUntil = 0;
       if (amount != null) {
         acct.lastCredit = amount;
-        acct.totalCredit = Number(acct.totalCredit || 0) + amount;
+        acct.totalCredit = Math.round((Number(acct.totalCredit || 0) + amount) * 100) / 100;
       }
       acct.totalSigned = Number(acct.totalSigned || 0) + 1;
       acct.lastMsg = (amount != null ? '领取成功 +' + amount + ' credits' : '领取成功（上游未返回到账额度）') + typeTag;
@@ -6322,6 +6330,7 @@ async function handleQrPoll(request, env) {
     return json({ status: 'expired', error: '二维码已过期，请刷新二维码' });
   }
   const jar = sess.jar && typeof sess.jar === 'object' ? sess.jar : {};
+  const jarBefore = JSON.stringify(jar);
   const headers = sess.csrf ? { 'x-tt-passport-csrf-token': sess.csrf } : {};
   let parsed;
   try {
@@ -6346,7 +6355,8 @@ async function handleQrPoll(request, env) {
   };
 
   if (stage === 'waiting' || stage === 'scanned') {
-    await saveSession().catch(() => null);
+    // 仅在 jar 有变化时写入 KV，避免扫码轮询无谓烧掉日写配额
+    if (JSON.stringify(jar) !== jarBefore) await saveSession().catch(() => null);
     return json({ status: stage, message: stage === 'scanned' ? '已扫码，请在手机上确认登录' : '等待扫码' });
   }
   if (stage === 'expired' || stage === 'canceled') {
@@ -6848,7 +6858,7 @@ async function handleCookie(request, env) {
   const body = await readBody(request);
   if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const id = String(body.id || '').trim();
-  if (!id) return json({ error: '账号不存在' }, 404);
+  if (!id) return json({ error: '缺少 id' }, 400);
   if (String(body.cookie || '').length > 8192) {
     return json({ error: 'Cookie 过长（上限 8KB）' }, 400);
   }
@@ -6901,8 +6911,9 @@ async function handleMode(request, env) {
   const body = await readBody(request);
   if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const id = String(body.id || '').trim();
-  if (!id) return json({ error: '账号不存在' }, 404);
-  const autoClaim = body.autoClaim === true;
+  if (!id) return json({ error: '缺少 id' }, 400);
+  if (typeof body.autoClaim !== 'boolean') return json({ error: '缺少 autoClaim（true/false）' }, 400);
+  const autoClaim = body.autoClaim;
   const locked = await kit.withAccountLock(env, id, async (acct) => {
     if (!acct) return null;
     acct.autoClaim = autoClaim;
@@ -7180,9 +7191,10 @@ function parseTokenResponse(body, previousRefresh = '') {
   const accessToken = str(body && body.access_token);
   const refreshToken = str(body && body.refresh_token) || previousRefresh;
   const tokenType = str(body && body.token_type).toLowerCase();
-  const expiresIn = Math.max(60, num(body && body.expires_in) || 3600);
+  const rawExpires = num(body && body.expires_in) || 3600;
+  const expiresIn = Math.min(365 * 86400, Math.max(60, rawExpires));
   const claims = jwtClaims(accessToken);
-  const rawScope = body && (body.scope != null ? body.scope : (claims.scope != null ? claims.scope : claims.scp));
+  const rawScope = (body && body.scope) || claims.scope || claims.scp;
   const scopes = Array.isArray(rawScope)
     ? rawScope.map(String)
     : (typeof rawScope === 'string' ? rawScope.split(/\s+/).filter(Boolean) : []);
@@ -7368,7 +7380,7 @@ async function sendRequest(req) {
 function classifyApiResponse(r) {
   if (r.status === 401 || r.status === 403) return { ok: false, auth: true, msg: 'HTTP ' + r.status };
   if (r.status === 429) return { ok: false, rate: true, msg: 'HTTP 429' };
-  if (r.status >= 500) return { ok: false, msg: 'HTTP ' + r.status };
+  if (r.status >= 500) return { ok: false, serverError: true, msg: 'HTTP ' + r.status };
   if (r.status >= 400) return { ok: false, msg: 'HTTP ' + r.status };
   if (!r.json || typeof r.json !== 'object') return { ok: false, msg: '响应不是 JSON' };
   const base = r.json.base_resp || r.json.baseResp || {};
