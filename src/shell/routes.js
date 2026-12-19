@@ -125,7 +125,7 @@ export default {
         // 外部调度器（cron-job.org / GitHub Actions / curl）通常 30~60 秒就超时：
         // 同步跑完再返回，账号多时客户端会先断开。改成后台执行 + 立即 202，
         // 结果写进 system:cron:last，由 /api/version 与统计页查看。
-        ctx.waitUntil(runCronJob(env, 'external', ctx));
+        ctx.waitUntil(runCronJob(env, 'external', ctx, { deadline: Date.now() + Math.min(runBudgetMs(env), 25000) }));
         return json({ accepted: true }, 202);
       }
 
@@ -462,7 +462,7 @@ export default {
         // 改为后台任务 + 立即 202：同步等待几分钟容易被浏览器/代理断连并让用户误判失败
         const jobId = randomHex(8);
         const startedAt = Date.now();
-        const deadline = startedAt + runBudgetMs(env);
+        const deadline = startedAt + Math.min(runBudgetMs(env), 25000);
         if (env.KV) {
           await env.KV.put('system:job:' + jobId, JSON.stringify({
             id: jobId, status: 'running', at: startedAt, force,
@@ -589,7 +589,7 @@ export default {
             secret: limPick(qIn, 'secret', prev.qq, 512),
             openid: limPick(qIn, 'openid', prev.qq, 256),
             // 前端旧版本不传 sandbox：undefined 时保留旧值，避免保存一次就把沙箱关掉
-            sandbox: qIn.sandbox !== undefined ? !!qIn.sandbox : !!prev.qq?.sandbox,
+            sandbox: boolIn(qIn.sandbox, !!prev.qq?.sandbox),
             onlyOnFailure: boolIn(qIn, 'onlyOnFailure', prev.qq, true),
           },
           bark: {

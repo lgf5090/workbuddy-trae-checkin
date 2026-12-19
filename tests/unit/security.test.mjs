@@ -141,10 +141,16 @@ test('rateLimitIp 对压缩在低位的 IPv6 也按 /64 聚合', () => {
   const b = __test.rateLimitIp('2606:4700:4700::2222');
   assert.equal(a, b);
   assert.equal(a, '2606:4700:4700:0::/64');
-  // 尾部内嵌 IPv4 也按 /64 归一
-  assert.equal(
+  // ::ffff: 映射地址还原成 IPv4：与裸 IPv4 同桶，不同 IPv4 互不误伤
+  assert.equal(__test.rateLimitIp('::ffff:198.51.100.7'), '198.51.100.7');
+  assert.notEqual(
     __test.rateLimitIp('::ffff:198.51.100.7'),
     __test.rateLimitIp('::ffff:198.51.100.8')
+  );
+  // 前导零规范化：同一 /64 必须落到同一个桶
+  assert.equal(
+    __test.rateLimitIp('2001:0db8:0000:0001::1'),
+    __test.rateLimitIp('2001:db8:0:1::2')
   );
   // 不同 /64 不能合并
   assert.notEqual(

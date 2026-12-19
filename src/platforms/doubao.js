@@ -5,7 +5,7 @@ import { UPSTREAM_VERSIONS } from '../config/upstream.js';
 import { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit } from '../core/platform-kit.js';
 import { hashHex, md5Hex } from '../lib/crypto.js';
 import { _enc, b64encode, bjDay, randomHex } from '../lib/encoding.js';
-import { json, readBody } from '../lib/http.js';
+import { json, readBody, readBytesBounded } from '../lib/http.js';
 import { friendlyError, sanitizeInspect } from '../lib/log.js';
 import { fetchWithTimeout, withKvLock } from '../lib/runtime.js';
 
@@ -15,12 +15,21 @@ import { fetchWithTimeout, withKvLock } from '../lib/runtime.js';
 /* ================================================================== */
 
 const QR_IMAGE_HOSTS = ['byteimg.com', 'douyinpic.com', 'bytedance.com', 'bytecdn.cn', 'doubao.com', 'pstatp.com', 'snssdk.com'];
+const QR_ALLOWED_MIMES = /^image\/(png|jpeg|jpg|webp|gif)$/;
 
 async function normalizeQrImage(image) {
   const raw = String(image || '').trim();
   if (!raw) return '';
-  if (/^data:image\//i.test(raw)) return raw;
-  if (!/^https?:\/\//i.test(raw)) return 'data:image/png;base64,' + raw;
+  if (/^data:image\//i.test(raw)) {
+    const m = raw.match(/^data:(image\/[a-z0-9.+-]+);base64,/i);
+    if (!m || !QR_ALLOWED_MIMES.test(m[1].toLowerCase())) throw new Error('不支持的二维码图片格式');
+    if (raw.length > 720 * 1024) throw new Error('二维码图片过大');
+    return raw;
+  }
+  if (!/^https?:\/\//i.test(raw)) {
+    if (raw.length > 700 * 1024 || !/^[A-Za-z0-9+/=\s_-]+$/.test(raw)) throw new Error('二维码图片格式不合法');
+    return 'data:image/png;base64,' + raw.replace(/\s+/g, '');
+  }
   let u;
   try { u = new URL(raw); } catch { throw new Error('二维码地址不合法'); }
   if (u.protocol !== 'https:') throw new Error('二维码地址必须使用 HTTPS');
@@ -28,12 +37,13 @@ async function normalizeQrImage(image) {
   if (!QR_IMAGE_HOSTS.some((h) => host === h || host.endsWith('.' + h))) {
     throw new Error('二维码图片域名不在白名单内');
   }
-  const res = await fetchWithTimeout(raw, {}, 8000);
+  const res = await fetchWithTimeout(raw, { redirect: 'manual' }, 8000);
+  if (res.status >= 300 && res.status < 400) throw new Error('二维码图片不允许重定向');
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-  if (!/^image\//.test(ct)) throw new Error('返回内容不是图片');
-  const buf = new Uint8Array(await res.arrayBuffer());
-  if (!buf.length || buf.length > 512 * 1024) throw new Error('二维码图片过大或为空');
+  if (!QR_ALLOWED_MIMES.test(ct)) throw new Error('返回内容不是图片');
+  const buf = await readBytesBounded(res, 512 * 1024, '二维码图片过大或为空');
+  if (!buf.length) throw new Error('二维码图片过大或为空');
   return 'data:' + ct + ';base64,' + b64encode(buf);
 }
 
@@ -616,16 +626,21 @@ async function qrFetch(url, jar, extraHeaders = {}) {
   }
 }
 
-/** 手动跟随重定向，逐跳收集 Set-Cookie（sessionid 常挂在中间跳） */
+/** 手动跟随重定向，逐跳校验 HTTPS + 豆包/字节登录域名并收集 Set-Cookie（sessionid 常挂在中间跳） */
 async function qrGet(url, jar, extraHeaders = {}, { follow = true, maxRedirects = 8 } = {}) {
-  let cur = url;
+  let cur = String(url || '').trim();
   let res;
   for (let i = 0; i <= maxRedirects; i++) {
-    res = await qrFetch(cur, jar, extraHeaders);
+    let u;
+    try { u = new URL(cur); } catch { throw new Error('重定向地址不合法'); }
+    if (u.protocol !== 'https:' || !smsIsPassportHost(u.hostname)) {
+      throw new Error('拒绝跳转至非允许域名：' + u.hostname);
+    }
+    res = await qrFetch(u.toString(), jar, extraHeaders);
     const loc = res.status >= 300 && res.status < 400 ? res.headers.get('location') : '';
     if (!follow || !loc) break;
     await res.arrayBuffer().catch(() => null);
-    cur = new URL(loc, cur).toString();
+    cur = new URL(loc, u).toString();
   }
   return res;
 }
@@ -976,6 +991,14 @@ async function handleSmsSend(request, env) {
   if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const mobile = normalizeSmsMobile(body.mobile);
   if (!mobile) return json({ error: '请输入有效的手机号（11 位大陆手机号或带 + 区号）' }, 400);
+  const cdKey = 'login:sms:cd:' + (await sha256Hex(mobile)).slice(0, 24);
+  const cdRaw = await env.DOUBAO_KV.get(cdKey).catch(() => null);
+  if (cdRaw) {
+    const wait = Math.max(1, Math.ceil((Number(cdRaw) - Date.now()) / 1000));
+    if (Number(cdRaw) > Date.now()) {
+      return json({ error: '发送过于频繁，请 ' + wait + ' 秒后重试', retryAfter: wait, code: 'SMS_COOLDOWN' }, 429);
+    }
+  }
   const jar = {};
   try {
     const csrf = await smsBootstrapCsrf(jar);
@@ -1012,6 +1035,7 @@ async function handleSmsSend(request, env) {
       createdAt: Date.now(),
     };
     await env.DOUBAO_KV.put(key, await kit.sealRecord(env, sess, key), { expirationTtl: SMS_TTL });
+    await env.DOUBAO_KV.put(cdKey, String(Date.now() + retryAfter * 1000), { expirationTtl: Math.max(60, retryAfter) }).catch(() => null);
     return json({
       ok: true,
       nonce,
@@ -1063,8 +1087,14 @@ async function handleSmsVerify(request, env) {
     const data = val.data && typeof val.data === 'object' ? val.data : {};
     const msg = String(val.message || '');
     const errCode = data.error_code != null ? Number(data.error_code) : -1;
+    const remainTtl = Math.max(60, Math.ceil(((Number(sess.createdAt) || Date.now()) + SMS_TTL * 1000 - Date.now()) / 1000));
     if (!(msg.toLowerCase() === 'success' || errCode === 0)) {
-      await env.DOUBAO_KV.put(key, await kit.sealRecord(env, { ...sess, jar }, key), { expirationTtl: SMS_TTL }).catch(() => null);
+      const attempts = (Number(sess.attempts) || 0) + 1;
+      if (attempts >= 5) {
+        await env.DOUBAO_KV.delete(key).catch(() => null);
+        return json({ error: '验证码错误次数过多，请重新发送验证码', code: 'SMS_TOO_MANY_ATTEMPTS' }, 429);
+      }
+      await env.DOUBAO_KV.put(key, await kit.sealRecord(env, { ...sess, jar, attempts }, key), { expirationTtl: remainTtl }).catch(() => null);
       const mapped = smsErrorInfo(data, parsed.text, '短信验证码登录失败');
       return json({ error: mapped.message, code: mapped.code }, 400);
     }
@@ -1073,7 +1103,7 @@ async function handleSmsVerify(request, env) {
     const cookie = jarHeader(jar);
     const pairs = parseCookie(cookie).pairs;
     if (!hasSession(pairs)) {
-      await env.DOUBAO_KV.put(key, await kit.sealRecord(env, { ...sess, jar }, key), { expirationTtl: SMS_TTL }).catch(() => null);
+      await env.DOUBAO_KV.put(key, await kit.sealRecord(env, { ...sess, jar }, key), { expirationTtl: remainTtl }).catch(() => null);
       return json({ error: '短信验证通过，但未获取到豆包会话 Cookie，请重试或改用扫码登录' }, 502);
     }
     const addReq = new Request('https://internal.local/doubao/api/add', {
@@ -1193,7 +1223,7 @@ async function handleAddInner(env, body, cookie, pairs) {
         candidate.lastState = e.state || 'error';
         candidate.lastMsg = friendlyError(e);
       }
-      await putAccount(env, candidate);
+      if (!(await putAccount(env, candidate))) return { gone: true };
       return { candidate };
     });
     if (locked.busy) return json({ error: '该账号正在签到，请稍后重试' }, 409);
@@ -1241,7 +1271,7 @@ async function handleAddInner(env, body, cookie, pairs) {
     acct.lastRun = Date.now();
   }
 
-  await putAccount(env, acct);
+  if (!(await putAccount(env, acct))) return json({ error: '账号已被删除，请重新添加' }, 409);
   return json({ ok: true, account: publicAccount(acct, Date.now(), bjDay()) });
 }
 
@@ -1263,8 +1293,8 @@ async function handleCookie(request, env) {
     const candidate = {
       ...acct,
       cookie,
-      deviceId: String(pairs.device_id || acct.deviceId || ''),
-      webId: String(pairs.web_id || acct.webId || ''),
+      deviceId: String(pairs.device_id || pairs.deviceId || acct.deviceId || ''),
+      webId: String(pairs.web_id || pairs.webId || acct.webId || ''),
       fingerprint: String(pairs.fp || pairs.s_v_web_id || acct.fingerprint || ''),
       noClaimDate: '',
       noClaimState: '',

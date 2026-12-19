@@ -35,7 +35,7 @@ function cronPlatforms(env, cron) {
  * Cloudflare Cron Trigger 与外部 /cron 共用的一轮运行。
  * 结果写进 system:cron:last（/api/version 与统计页可见），调用方用 waitUntil 承接。
  */
-async function runCronJob(env, cron, ctx = null) {
+async function runCronJob(env, cron, ctx = null, opts = {}) {
   const startedAt = Date.now();
   logEvent(env, 'info', 'cron.start', { cron });
   try {
@@ -54,7 +54,9 @@ async function runCronJob(env, cron, ctx = null) {
     const keys = cronPlatforms(env, cron);
     const selfReady = !!(origin || (env.SELF && typeof env.SELF.fetch === 'function'));
     if (!selfReady) logEvent(env, 'warn', 'cron.no_self_origin', { cron });
-    const result = await runAll(env, origin, false, keys, { deadline: startedAt + runBudgetMs(env), ctx });
+    const rawDl = Number(opts && opts.deadline);
+    const deadline = Number.isFinite(rawDl) && rawDl > 0 ? Math.min(startedAt + runBudgetMs(env), rawDl) : startedAt + runBudgetMs(env);
+    const result = await runAll(env, origin, false, keys, { deadline, ctx });
     const elapsed = Date.now() - startedAt;
     const notifyErrors = (result.notifyError && result.notifyError.length) || 0;
     logEvent(env, 'info', 'cron.done', {

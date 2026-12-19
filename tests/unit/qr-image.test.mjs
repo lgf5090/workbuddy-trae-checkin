@@ -43,4 +43,11 @@ test('normalizeQrImage：拒绝非 HTTPS、非白名单域名、非图片与超�
   }), async () => {
     await assert.rejects(() => __test.normalizeQrImage('https://www.doubao.com/qr.png'), /过大/);
   });
+  await assert.rejects(() => __test.normalizeQrImage('data:image/svg+xml;base64,PHN2Zz4='), /不支持/);
+  await withFetch(async () => new Response(null, {
+    status: 302,
+    headers: { location: 'https://evil.example.com/qr.png' },
+  }), async () => {
+    await assert.rejects(() => __test.normalizeQrImage('https://www.doubao.com/qr.png'), /重定向/);
+  });
 });

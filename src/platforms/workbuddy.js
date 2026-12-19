@@ -40,7 +40,9 @@ const numOrNull = (v) => {
   return v == null || !Number.isFinite(n) ? null : n;
 };
 
-/** 账号自定义域名（国际版参考脚本支持 uid&refreshToken&domain）：只接受公网 https 主机名 */
+const WB_ALLOWED_DOMAIN_SUFFIXES = ['workbuddy.ai', 'workbuddy.cn', 'tencent.com', 'codebuddy.cn', 'codebuddy.ai'];
+
+/** 账号自定义域名（国际版参考脚本支持 uid&refreshToken&domain）：仅允许官方域名后缀的公网 https 主机名 */
 function normalizeWbDomain(raw) {
   const s = String(raw ?? '').trim();
   if (!s) return '';
@@ -54,6 +56,7 @@ function normalizeWbDomain(raw) {
   if (u.pathname !== '/' || u.search || u.hash) return '';
   const host = u.hostname.toLowerCase().replace(/\.$/, '');
   if (!host || !/^[a-z0-9.-]+$/.test(host) || !host.includes('.')) return '';
+  if (!WB_ALLOWED_DOMAIN_SUFFIXES.some((sfx) => host === sfx || host.endsWith('.' + sfx))) return '';
   if (!isPublicHttpsUrl('https://' + host)) return '';
   return host;
 }
@@ -90,11 +93,11 @@ const kit = makePlatformKit({
   info: WB_INFO,
   selfPrefix: '/wb',
   signin: (env, acct, opts) => signinOne(env, acct, opts),
-  // 与 signinOne 的跳过条件保持一致：今天成功过且上一轮不是失败
+  // 与 signinOne 的跳过条件保持一致：今天成功过且上一轮不是失败或令牌失效
   skipFast: (acct) => {
     const now = Date.now();
     const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
-    if (acct.lastOkDate !== today || acct.lastState === 'error') return null;
+    if (acct.lastOkDate !== today || acct.lastState === 'error' || acct.lastState === 'token_dead') return null;
     return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成' };
   },
   // 用户 id 只在同地区内视为同一账号（国内版 / 国际版账号互不相通）
@@ -188,7 +191,7 @@ async function refreshTokens(refreshToken, region = REGIONS.cn, uid = '') {
     },
   });
 
-  if (json?.code !== 0 || !json?.data) {
+  if (json?.code !== 0 || !json?.data || typeof json.data.accessToken !== 'string' || !json.data.accessToken) {
     const err = new Error(
       `刷新令牌失败 code=${json?.code} ${json?.msg ?? ''} (HTTP ${status})`
     );
@@ -345,7 +348,7 @@ async function persistAccountInner(env, { refreshToken, label, accessToken, regi
       old.cooldownUntil = 0;
       old.lastMsg = '重新扫码登录，已更新令牌';
       if (!old.label) old.label = name;
-      await putAccount(env, old);
+      if (!(await putAccount(env, old))) return null;
       return old;
     });
     if (locked.busy) throw new Error('该账号正在签到，请稍后重试');
@@ -419,6 +422,7 @@ function liveBalance(data) {
 async function doCheckin(at, region = REGIONS.cn, uid = '') {
   const { status, json } = await wbFetch(region, '/v2/billing/meter/daily-checkin', {
     uid,
+    retries: 0,
     headers: wbCheckinHeaders(at),
   });
   if (status === 429) {
@@ -972,22 +976,24 @@ async function handleInfo(request, env) {
       let accessToken = String(fresh.accessToken || '');
       const exp = jwtExp(accessToken);
       if (!(accessToken && (!exp || exp * 1000 - now > 120000))) {
+        const before = { accessToken, refreshToken: fresh.refreshToken };
+        let tokens;
         try {
-          const tokens = await refreshTokens(fresh.refreshToken, region, accountUid(fresh));
-          accessToken = tokens.accessToken;
-          fresh.refreshToken = tokens.refreshToken;
-          fresh.accessToken = accessToken;
-          fresh.tokenRefreshedAt = now;
-          if (tokens.domain) {
-            fresh.domain = tokens.domain;
-            region = regionForAccount(fresh);
-          }
-          await putAccount(env, fresh);
+          tokens = await refreshTokens(fresh.refreshToken, region, accountUid(fresh));
         } catch (e) {
-          const newer = await kit.reloadIfRotated(env, fresh, { accessToken, refreshToken: fresh.refreshToken });
+          const newer = await kit.reloadIfRotated(env, fresh, before);
           if (newer && newer.accessToken) return newer;
           throw e;
         }
+        accessToken = tokens.accessToken;
+        fresh.refreshToken = tokens.refreshToken;
+        fresh.accessToken = accessToken;
+        fresh.tokenRefreshedAt = now;
+        if (tokens.domain) {
+          fresh.domain = tokens.domain;
+          region = regionForAccount(fresh);
+        }
+        if (!(await putAccount(env, fresh))) return null;
       }
       return fresh;
     });

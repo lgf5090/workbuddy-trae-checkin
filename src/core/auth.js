@@ -214,11 +214,12 @@ async function signSession(env, ttlSec = SESSION_TTL, ua = '') {
 }
 
 /** 全局吊销水位：/api/logout 写入当前时间，早于它的会话全部失效。
-    读一次缓存 15 秒，正常请求不会每个都打 KV；吊销后最多 15 秒全边缘生效。 */
-let _sessionFloor = { at: 0, value: 0 };
+    按 env.KV 命名空间隔离缓存 15 秒，正常请求不会每个都打 KV；吊销后最多 15 秒全边缘生效。 */
+const _sessionFloors = new WeakMap();
 async function sessionFloor(env) {
   if (!env.KV) return 0;
-  if (Date.now() - _sessionFloor.at < 15000) return _sessionFloor.value;
+  const cached = _sessionFloors.get(env.KV);
+  if (cached && Date.now() - cached.at < 15000) return cached.value;
   let v = 0;
   try {
     v = Number(await env.KV.get('session:floor')) || 0;
@@ -227,16 +228,18 @@ async function sessionFloor(env) {
     // 不缓存失败值，KV 恢复后下一次请求即可继续。
     return Date.now();
   }
-  _sessionFloor = { at: Date.now(), value: v };
+  _sessionFloors.set(env.KV, { at: Date.now(), value: v });
   return v;
 }
 
 async function revokeSessions(env) {
   const now = Date.now();
-  // 先更新本 isolate 的水位，再写 KV；KV 写失败由调用方返回 5xx 让操作者重试，
-  // 不能把「吊销失败」当成功返回（审计第 12 条）。
-  _sessionFloor = { at: now, value: now };
-  if (env.KV) await env.KV.put('session:floor', String(now));
+  // 先写 KV 成功再更新本 isolate 的水位：若 KV 写失败由调用方返回 5xx，
+  // 不会让本实例误失效 15 秒而其它边缘仍保持登录。
+  if (env.KV) {
+    await env.KV.put('session:floor', String(now));
+    _sessionFloors.set(env.KV, { at: now, value: now });
+  }
   return now;
 }
 
@@ -329,15 +332,23 @@ function expandIpv6(s) {
   return [...left, ...Array(missing).fill('0'), ...right];
 }
 
-/** 限流按 IP 聚合：IPv6 收拢到 /64，避免轮换地址后缀绕过登录失败计数 */
+/** 限流按 IP 聚合：IPv6 收拢到 /64（规范化去前导零，IPv4 映射地址还原为 IPv4），避免轮换后缀或前导零绕过 */
 function rateLimitIp(ip) {
   const s = String(ip || '').trim();
   if (!s) return '';
   if (!s.includes(':')) return s;
   const groups = expandIpv6(s);
   // 解析失败时按原值兜底，避免把不同来源错误合并到同一个键
-  if (!groups) return s + '::/64';
-  return groups.slice(0, 4).map((g) => g || '0').join(':') + '::/64';
+  if (!groups) return s.toLowerCase() + '::/64';
+  if (groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return s.toLowerCase() + '::/64';
+  const norm = groups.map((g) => parseInt(g, 16).toString(16));
+  // ::ffff:a.b.c.d（IPv4-mapped IPv6）还原成 IPv4，避免所有映射地址共用 0:0:0:0::/64 桶
+  if (norm[0] === '0' && norm[1] === '0' && norm[2] === '0' && norm[3] === '0' && norm[4] === '0' && norm[5] === 'ffff') {
+    const n1 = parseInt(norm[6], 16);
+    const n2 = parseInt(norm[7], 16);
+    return `${(n1 >> 8) & 255}.${n1 & 255}.${(n2 >> 8) & 255}.${n2 & 255}`;
+  }
+  return norm.slice(0, 4).join(':') + '::/64';
 }
 
 async function checkLoginRate(env, ip) {
@@ -488,4 +499,4 @@ function invalidateSessionDev(env, sid) {
   if (m) m.delete(String(sid || ''));
 }
 
-export { LOGIN_GLOBAL_MAX, LOGIN_GLOBAL_WINDOW_SEC, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SEC, SESSION_TTL, _internalKey, _internalKeyCache, _sessionFloor, _sessionKey, _sessionKeyCache, authToken, bodyDigest, checkAdmin, checkLoginRate, clearLoginRate, cookieValue, edgeLoginLimit, expandIpv6, guardAdmin, internalSecret, pbkdf2HmacKey, rateLimitIp, recordLoginFailure, requireCron, revokeSessions, safeEqual, sessionCookie, sessionFloor, signSelfToken, signSession, verifySelfToken, verifySession, MODULE_AUTH, trustedCtx, invalidateSessionDev };
+export { LOGIN_GLOBAL_MAX, LOGIN_GLOBAL_WINDOW_SEC, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SEC, SESSION_TTL, _internalKey, _internalKeyCache, _sessionFloors, _sessionKey, _sessionKeyCache, authToken, bodyDigest, checkAdmin, checkLoginRate, clearLoginRate, cookieValue, edgeLoginLimit, expandIpv6, guardAdmin, internalSecret, pbkdf2HmacKey, rateLimitIp, recordLoginFailure, requireCron, revokeSessions, safeEqual, sessionCookie, sessionFloor, signSelfToken, signSession, verifySelfToken, verifySession, MODULE_AUTH, trustedCtx, invalidateSessionDev };

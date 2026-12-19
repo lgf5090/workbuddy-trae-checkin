@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     批量导入 WorkBuddy 国际版账号到自建 Worker 控制台（X-User-Id + X-Refresh-Token）。
@@ -96,6 +96,12 @@ function Read-AdminToken {
 }
 
 $base = $WorkerUrl.Trim().TrimEnd('/')
+$parsedBase = [Uri]$base
+$isLocalHttp = $parsedBase.Scheme -eq 'http' -and ($parsedBase.Host -in @('127.0.0.1', 'localhost', '::1'))
+if ($parsedBase.Scheme -ne 'https' -and -not $isLocalHttp) {
+    Write-Error '出于安全考虑，远程 Worker 地址必须使用 https://（仅本地 localhost/127.0.0.1 允许 http://）。'
+    exit 1
+}
 $adminToken = Read-AdminToken -Value $AdminToken
 if ([string]::IsNullOrWhiteSpace($adminToken)) {
     Write-Error '缺少 ADMIN_TOKEN：可通过环境变量 ADMIN_TOKEN 提供，或运行时输入。'

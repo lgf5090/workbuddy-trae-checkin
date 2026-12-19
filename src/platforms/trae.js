@@ -799,19 +799,21 @@ async function handleInfo(request, env) {
       let token = String(fresh.accessToken || '');
       const usable = token && (!jwtExp(token) || jwtExp(token) * 1000 - Date.now() > 120000);
       if (!usable) {
+        const before = { accessToken: token, refreshToken: fresh.refreshToken };
+        let t;
         try {
-          const t = await refreshTokens(fresh);
-          token = t.accessToken;
-          fresh.refreshToken = t.refreshToken;
-          fresh.accessToken = token;
-          fresh.tokenRefreshedAt = Date.now();
-          await putAccount(env, fresh);
+          t = await refreshTokens(fresh);
         } catch (e) {
           // 并发签到可能刚换过令牌：重读后只有确实变了才采用，避免用旧令牌继续请求
-          const newer = await kit.reloadIfRotated(env, fresh, { accessToken: token, refreshToken: fresh.refreshToken });
+          const newer = await kit.reloadIfRotated(env, fresh, before);
           if (newer && newer.accessToken) return newer;
           throw e;
         }
+        token = t.accessToken;
+        fresh.refreshToken = t.refreshToken;
+        fresh.accessToken = token;
+        fresh.tokenRefreshedAt = Date.now();
+        if (!(await putAccount(env, fresh))) return null;
       }
       return fresh;
     });
@@ -1097,11 +1099,13 @@ async function exchangeAuthCode({ authCode, verifier, device, clientId, platform
 
 const loginKey = (trace) => `login:${trace}`;
 
-async function putLoginSession(env, sess) {
+async function putLoginSession(env, sess, { setLatest = true, ttl = LOGIN_TTL } = {}) {
   // 会话同样与所在 KV 键绑定（AAD）：新写入的记录是 v2，旧 v1 记录不带 AAD 仍可正常读取
   const key = loginKey(sess.trace);
-  await env.TRAE_KV.put(key, await sealRecord(env, sess, key), { expirationTtl: LOGIN_TTL });
-  await env.TRAE_KV.put(LOGIN_LATEST, sess.trace, { expirationTtl: LOGIN_TTL });
+  await env.TRAE_KV.put(key, await sealRecord(env, sess, key), { expirationTtl: ttl });
+  if (setLatest) {
+    await env.TRAE_KV.put(LOGIN_LATEST, sess.trace, { expirationTtl: ttl });
+  }
 }
 
 async function getLoginSession(env, trace) {
@@ -1193,7 +1197,7 @@ async function saveScannedAccountInner(env, { label, refreshToken, accessToken, 
       old.failStreak = 0;
       old.cooldownUntil = 0;
       old.lastMsg = '重新扫码登录，已更新令牌';
-      await putAccount(env, old);
+      if (!(await putAccount(env, old))) return null;
       return old;
     });
     if (locked.busy) throw new Error('该账号正在签到，请稍后重试');
@@ -1295,7 +1299,9 @@ async function completeLogin(env, sess, p) {
   sess.accountId = acct.id;
   sess.via = via;
   sess.error = '';
-  await putLoginSession(env, sess);
+  delete sess.privateKeyPem;
+  delete sess.verifier;
+  await putLoginSession(env, sess, { setLatest: false, ttl: 300 });
   // 返回完整账号快照：KV 列表读取可能滞后，前端先乐观插入再等列表追平
   const snapshot = kit.publicAccount(acct, Date.now(), bjDay());
   return { ok: true, label: acct.label, id: acct.id, via, account: snapshot };
@@ -1428,7 +1434,7 @@ async function handleLoginClaim(request, env) {
   } catch (e) {
     sess.status = 'error';
     sess.error = e.message;
-    await putLoginSession(env, sess);
+    await putLoginSession(env, sess, { setLatest: false, ttl: 300 });
     return json({ error: e.message }, 502);
   }
 }

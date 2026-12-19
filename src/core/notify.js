@@ -380,7 +380,7 @@ async function notifyChannels(env) {
 
   const t = cfg.telegram || {};
   if (t.enabled !== false && str(t.token) && str(t.chatId)) {
-    ch.telegram = { token: str(t.token), chatId: str(t.chatId), onlyOnFailure: t.onlyOnFailure === true };
+    ch.telegram = { token: str(t.token), chatId: str(t.chatId), onlyOnFailure: t.onlyOnFailure !== false };
   }
 
   const q = cfg.qq || {};
@@ -390,7 +390,7 @@ async function notifyChannels(env) {
       secret: str(q.secret),
       openid: str(q.openid),
       sandbox: !!q.sandbox,
-      onlyOnFailure: q.onlyOnFailure === true,
+      onlyOnFailure: q.onlyOnFailure !== false,
     };
   }
 
@@ -437,12 +437,12 @@ async function notifyConfigForUi(env) {
   const em = cfg.email || {};
   return {
     telegram: { enabled: t.enabled !== false, token: mask(t.token), chatId: t.chatId || '', tokenSet: !!t.token,
-      onlyOnFailure: t.onlyOnFailure === true },
+      onlyOnFailure: t.onlyOnFailure !== false },
     qq: {
       enabled: q.enabled !== false,
       appId: q.appId || '', secret: mask(q.secret), secretSet: !!q.secret,
       openid: q.openid || '', sandbox: !!q.sandbox,
-      onlyOnFailure: q.onlyOnFailure === true,
+      onlyOnFailure: q.onlyOnFailure !== false,
     },
     bark: {
       enabled: bk.enabled !== false,
@@ -485,6 +485,9 @@ async function notifyFetch(url, { method = 'POST', headers = {}, body, timeout =
 
 /* ---- Telegram ---- */
 async function sendTelegram(cfg, text) {
+  if (!/^\d+:[A-Za-z0-9_-]+$/.test(String(cfg.token || ''))) {
+    throw new Error('Telegram Bot Token 格式无效');
+  }
   const r = await notifyFetch('https://api.telegram.org/bot' + cfg.token + '/sendMessage', {
     headers: { 'content-type': 'application/json' },
     body: { chat_id: cfg.chatId, text: clipNotifyText(text, 3500), disable_web_page_preview: true },

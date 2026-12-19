@@ -16,6 +16,7 @@ const eslint = new ESLint({
   overrideConfigFile: path.join(root, 'eslint.page.config.mjs'),
 });
 const results = await eslint.lintFiles([target]);
+fs.rmSync(target, { force: true });
 const formatter = await eslint.loadFormatter('stylish');
 const text = formatter.format(results);
 if (text.trim()) console.log(text);

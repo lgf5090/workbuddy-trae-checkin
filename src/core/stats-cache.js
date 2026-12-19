@@ -7,14 +7,14 @@ function statsCacheOf(env) {
   if (!key) return null;
   let c = _statsCaches.get(key);
   if (!c) {
-    c = { at: 0, key: '', value: null };
+    c = new Map();
     _statsCaches.set(key, c);
   }
   return c;
 }
 function invalidateStatsCache(env) {
   const c = statsCacheOf(env);
-  if (c) { c.at = 0; c.key = ''; c.value = null; }
+  if (c) c.clear();
 }
 
 export { statsCacheOf, invalidateStatsCache };

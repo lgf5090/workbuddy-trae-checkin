@@ -1,7 +1,7 @@
 /**
  * 通用响应与请求体读取
  */
-import { _dec } from './encoding.js';
+import { _dec, _enc } from './encoding.js';
 
 function json(data, status = 200, extraHeaders) {
   return new Response(JSON.stringify(data), {
@@ -49,7 +49,7 @@ async function _readRawBounded(request, limit = MAX_BODY_BYTES) {
     const stream = request.body;
     if (!stream || typeof stream.getReader !== 'function') {
       const raw = await request.text();
-      if (raw.length > limit) return { ok: false, tooLarge: true };
+      if (_enc.encode(raw).byteLength > limit) return { ok: false, tooLarge: true };
       return { ok: true, text: raw };
     }
     const reader = stream.getReader();
@@ -77,4 +77,37 @@ async function _readRawBounded(request, limit = MAX_BODY_BYTES) {
   }
 }
 
-export { MAX_BODY_BYTES, json, readBody, readRawBounded };
+/** 按字节上限流式读取响应体，避免 OOM / 超大响应 */
+async function readBytesBounded(res, maxBytes, tooBigMsg = '响应体过大') {
+  const cl = Number(res.headers.get('content-length') || 0);
+  if (cl > maxBytes) throw new Error(tooBigMsg);
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length > maxBytes) throw new Error(tooBigMsg);
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => null);
+        throw new Error(tooBigMsg);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+
+export { MAX_BODY_BYTES, json, readBody, readBytesBounded, readRawBounded };

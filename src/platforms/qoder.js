@@ -489,7 +489,7 @@ async function handleLoginPoll(request, env) {
     JSON.stringify({ id: acct.id, label: acct.label, region: region.key, account: snapshot }),
     { expirationTtl: 300 },
   ).catch(() => null);
-  await env.QODER_KV.delete(loginKey(nonce));
+  await env.QODER_KV.delete(loginKey(nonce)).catch(() => null);
   return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key, account: snapshot });
 }
 
@@ -547,7 +547,7 @@ async function persistAccountInner(env, { accessToken, refreshToken, userId, ema
         old.failStreak = 0;
         old.cooldownUntil = 0;
         old.lastMsg = '重新授权，已更新令牌';
-        await putAccount(env, old);
+        if (!(await putAccount(env, old))) return null;
         return old;
       });
       if (locked.busy) throw new Error('该账号正在签到，请稍后重试');
@@ -631,6 +631,7 @@ async function claimCampaign(at, campaignId, acct, env) {
   );
   return qoderFetch(region, EP.campaigns + '/' + encodeURIComponent(campaignId) + '/claim', {
     method: 'POST',
+    retries: 0,
     headers: authHeaders(at, region, headers),
     body: {},
   });
@@ -887,6 +888,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       }
       acct.totalSigned = Number(acct.totalSigned || 0) + 1;
       acct.lastMsg = (amount != null ? '领取成功 +' + amount + ' credits' : '领取成功（上游未返回到账额度）') + typeTag;
+      acct._earnedThisRun = amount;
     }
   } else if (claim.status === 429) {
     acct.lastState = 'rate';
@@ -909,13 +911,15 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     acct.lastMsg = '领取失败（HTTP ' + claim.status + '）' + why;
   }
 
+  const earned = Object.hasOwn(acct, '_earnedThisRun') ? acct._earnedThisRun : null;
+  delete acct._earnedThisRun;
   await putAccount(env, acct);
   return {
     id: acct.id,
     label: acct.label,
     state: acct.lastState,
     msg: acct.lastMsg,
-    points: acct.lastState === 'checked' ? (acct.lastCredit ?? null) : 0,
+    points: acct.lastState === 'checked' ? earned : 0,
     totalCredit: acct.totalCredit ?? null,
   };
 }
@@ -1109,8 +1113,9 @@ async function handleInspect(request, env) {
   const sent = Object.keys(authHeaders(at, region, rh)).filter((k) => k !== 'authorization');
   const idf = await machineIdentityFor(acct, env);
   // 和签到判定同一口径：只有权益类活动是 CLAIMED 才算今日已领，营销卡不算
-  const claimed = rows.some((row) => isClaimedStatus(row.claimStatus));
-  const hasBenefitRow = rows.some((row) => /^(CLAIM_BENEFIT|DAILY_CHECKIN|SIGN_IN)$/i.test(String(row?.actionType || '')));
+  const benefitRows = rows.filter((row) => /^(CLAIM_BENEFIT|DAILY_CHECKIN|SIGN_IN)$/i.test(String(row?.actionType || '')));
+  const claimed = benefitRows.some((row) => isClaimedStatus(row.claimStatus));
+  const hasBenefitRow = benefitRows.length > 0;
   return json({
     label: acct.label,
     region: region.key,

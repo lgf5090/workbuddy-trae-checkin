@@ -186,8 +186,10 @@ async function requestDeviceCode(region) {
   const deviceCode = str(body.device_code);
   const userCode = str(body.user_code);
   const authUrl = str(body.verification_uri_complete) || str(body.verification_uri) || str(body.verification_url);
-  if (!r.ok || !deviceCode || !userCode || !authUrl) {
-    const why = str(body.error_description) || str(body.error) || ('HTTP ' + r.status);
+  let validAuthUrl = false;
+  try { validAuthUrl = !!authUrl && new URL(authUrl).protocol === 'https:'; } catch {}
+  if (!r.ok || !deviceCode || !userCode || !validAuthUrl) {
+    const why = str(body.error_description) || str(body.error) || (!validAuthUrl && authUrl ? '授权链接非 HTTPS' : 'HTTP ' + r.status);
     throw new Error('申请设备码失败：' + why);
   }
   return {
@@ -204,7 +206,7 @@ async function refreshTokens(env, acct, region) {
   const refreshToken = str(acct.refreshToken);
   if (!refreshToken) {
     const err = new Error('账号缺少 refreshToken，请删除后重新授权');
-    err.fatal = true;
+    err.fatal = false;
     throw err;
   }
   const r = await postForm(region.account + '/oauth2/token', {
@@ -219,7 +221,7 @@ async function refreshTokens(env, acct, region) {
     const detail = str(r.json && r.json.error_description);
     const err = new Error('刷新令牌失败：' + (detail || error || ('HTTP ' + r.status)));
     err.fatal = error === 'invalid_grant' || error === 'invalid_client' || error === 'unauthorized_client'
-      || error === 'invalid_token' || r.status === 400 || r.status === 401 || r.status === 403;
+      || error === 'invalid_token' || r.status === 401 || r.status === 403;
     throw err;
   }
   let t;
@@ -227,7 +229,7 @@ async function refreshTokens(env, acct, region) {
     t = parseTokenResponse(r.json, refreshToken);
   } catch (e) {
     const err = new Error('刷新令牌响应异常：' + (e.message || e));
-    err.fatal = true;
+    err.fatal = false;
     throw err;
   }
   acct.accessToken = t.accessToken;
@@ -332,13 +334,14 @@ async function sendRequest(req) {
 function classifyApiResponse(r) {
   if (r.status === 401 || r.status === 403) return { ok: false, auth: true, msg: 'HTTP ' + r.status };
   if (r.status === 429) return { ok: false, rate: true, msg: 'HTTP 429' };
-  if (r.status >= 500) return { ok: false, rate: true, msg: 'HTTP ' + r.status };
+  if (r.status >= 500) return { ok: false, msg: 'HTTP ' + r.status };
   if (r.status >= 400) return { ok: false, msg: 'HTTP ' + r.status };
   if (!r.json || typeof r.json !== 'object') return { ok: false, msg: '响应不是 JSON' };
   const base = r.json.base_resp || r.json.baseResp || {};
   const rawCode = base.status_code !== undefined ? base.status_code
     : (base.code !== undefined ? base.code : r.json.code);
-  const code = rawCode === undefined || rawCode === null ? 0 : Number(rawCode);
+  const code = rawCode === undefined || rawCode === null ? 0
+    : (rawCode === '' || typeof rawCode === 'boolean' ? NaN : Number(rawCode));
   if (code !== 0) {
     const msg = str(base.status_msg || base.msg || r.json.msg || r.json.message) || ('code=' + code);
     const auth = code === 1022100011 || code === 401 || code === 403
@@ -380,6 +383,7 @@ async function minimaxApi(env, region, path, { method = 'GET', token, subject = 
       // 鉴权失败或限流换 plain 没意义；签名/参数类失败才用精简请求兜底
       if (c.auth || c.rate) break;
     }
+    if (sawAuth || sawRate) break;
   }
   const err = new Error(problems.join('；') || '请求失败');
   err.auth = sawAuth;

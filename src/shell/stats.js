@@ -95,8 +95,9 @@ async function buildStats(env, days) {
   const n = Math.min(Math.max(Number(days) || 30, 1), 180);
   const cacheKey = String(n);
   const statsCache = statsCacheOf(env);
-  if (statsCache && Date.now() - statsCache.at < 120000 && statsCache.key === cacheKey && statsCache.value) {
-    return statsCache.value;
+  const hit = statsCache && statsCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 120000 && hit.value) {
+    return hit.value;
   }
   const list = dayRange(n);
   const months = Array.from(new Set(list.map((d) => d.slice(0, 7))));
@@ -116,16 +117,11 @@ async function buildStats(env, days) {
   }
   await Promise.all(jobs);
 
-  // 新格式按天一个键：只读请求区间内的日期；旧的整月键继续兼容。
-  // 日键写入时间按天记下来，后面 delta 判断新旧时用它，别被同月其它天的写入带偏。
+  // 优先读跨平台每日聚合键 stat:all:YYYY-MM-DD（5 平台合 1 键，读次数降为 1/5）；
+  // 没有聚合键的历史日期自动回退读旧的分平台日键，保证老数据零丢失。
   const dayAt = {};
-  const dayTasks = [];
-  for (const p of STAT_PLATFORMS) {
-    dayAt[p.key] = {};
-    for (const d of list) dayTasks.push({ platform: p.key, day: d });
-  }
-  await runPool(dayTasks, 16, async ({ platform, day }) => {
-    const bucket = await readStatDay(env, platform, day);
+  for (const p of STAT_PLATFORMS) dayAt[p.key] = {};
+  const mergeDayBucket = (platform, day, bucket) => {
     const ids = Object.keys(bucket).filter((k) => k !== '__at');
     if (!ids.length) return;
     const month = day.slice(0, 7);
@@ -148,14 +144,44 @@ async function buildStats(env, days) {
     }
     const at = Number(bucket.__at) || 0;
     if (at) (dayAt[platform][month] || (dayAt[platform][month] = {}))[day] = at;
+  };
+
+  const missingDays = [];
+  await runPool(list, 16, async (day) => {
+    let agg = null;
+    try {
+      const raw = await env.KV.get('stat:all:' + day);
+      if (raw) agg = JSON.parse(raw);
+    } catch { agg = null; }
+    if (agg && typeof agg === 'object') {
+      for (const p of STAT_PLATFORMS) {
+        if (agg[p.key] && typeof agg[p.key] === 'object') {
+          mergeDayBucket(p.key, day, agg[p.key]);
+        }
+      }
+      return;
+    }
+    missingDays.push(day);
   });
 
+  if (missingDays.length) {
+    const dayTasks = [];
+    for (const p of STAT_PLATFORMS) {
+      for (const d of missingDays) dayTasks.push({ platform: p.key, day: d });
+    }
+    await runPool(dayTasks, 16, async ({ platform, day }) => {
+      const bucket = await readStatDay(env, platform, day);
+      mergeDayBucket(platform, day, bucket);
+    });
+  }
+
   // 合并锁冲突时留下的 delta：积分取最大、余额缺失保留旧值、状态按时间后写覆盖
+  const daySet = new Set(list);
   await Promise.all(STAT_PLATFORMS.map(async (p) => {
-    const deltas = await readStatDeltas(env, p.key, new Set(list));
+    const deltas = await readStatDeltas(env, p.key, daySet);
     for (const delta of deltas) {
       const day = String(delta.day || '');
-      if (!list.includes(day)) continue;
+      if (!daySet.has(day)) continue;
       const month = day.slice(0, 7);
       if (!boxes[p.key][month]) boxes[p.key][month] = {};
       const bucket = boxes[p.key][month][day] || (boxes[p.key][month][day] = {});
@@ -327,9 +353,11 @@ async function buildStats(env, days) {
     generatedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
   };
   if (statsCache) {
-    statsCache.at = Date.now();
-    statsCache.key = cacheKey;
-    statsCache.value = result;
+    if (statsCache.size >= 8 && !statsCache.has(cacheKey)) {
+      const oldest = statsCache.keys().next().value;
+      if (oldest !== undefined) statsCache.delete(oldest);
+    }
+    statsCache.set(cacheKey, { at: Date.now(), value: result });
   }
   return result;
 }
