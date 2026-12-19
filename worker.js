@@ -11697,17 +11697,49 @@ function opsHtmlDoubao(a){
     + '<button data-more="doubao|' + id + '" title="更多操作（含删除，触屏/键盘可用）" aria-label="更多操作">⋯</button>';
 }
 
+let sessionEpoch = 0;
+let wbGen = 0, qoderGen = 0, mmGen = 0, dbQrGen = 0;
+function safeHttpUrl(u){
+  try {
+    const p = new URL(String(u || ''));
+    return (p.protocol === 'https:' || p.protocol === 'http:') ? p.href : '';
+  } catch(e){ return ''; }
+}
+function copyText(txt){
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    return navigator.clipboard.writeText(txt).catch(function(){ return copyTextFallback(txt); });
+  }
+  return copyTextFallback(txt);
+}
+function copyTextFallback(txt){
+  return new Promise(function(resolve, reject){
+    const ta = document.createElement('textarea');
+    ta.value = String(txt || '');
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch(e){ ok = false; }
+    document.body.removeChild(ta);
+    if(ok) resolve(); else reject(new Error('copy failed'));
+  });
+}
+
 function api(path, opts){
   opts = opts || {};
   const ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
   const timeoutMs = Number(opts.timeout) > 0 ? Number(opts.timeout) : 30000;
   const timer = ctrl ? setTimeout(function(){ try{ ctrl.abort(); }catch(e){} }, timeoutMs) : 0;
   const clear = function(){ if(timer) clearTimeout(timer); };
+  const headers = opts.body !== undefined ? { 'Content-Type':'application/json' } : {};
+  const myEpoch = sessionEpoch;
   const req = fetch(path, {
     method: opts.method || 'GET',
     body: opts.body,
     credentials: 'same-origin',
-    headers: { 'Content-Type':'application/json' },
+    headers: headers,
     signal: ctrl ? ctrl.signal : undefined,
   }).catch(function(e){
     if(e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')))){
@@ -11720,18 +11752,19 @@ function api(path, opts){
       // HTTP 200 但不是 JSON（网关错误页/空响应）不能当成成功对象继续渲染
       if(res.status === 401){
         const msg = '登录已失效，请重新登录';
-        logout(msg, false);
+        if(state.tok && myEpoch === sessionEpoch) logout(msg, false);
         throw new Error(msg);
       }
       throw new Error('响应无法解析（HTTP ' + res.status + '）');
     }).then(function(data){
+      const obj = data && typeof data === 'object' ? data : {};
       // 401 只在管理员密码失效时登出；业务错误（如 Cookie 失效）用 422 + code，不能把管理员踢下线
-      if(res.status === 401 && data.code !== 'COOKIE_DEAD'){
-        const msg = data.error || '登录已失效，请重新登录';
-        logout(msg, false);
+      if(res.status === 401 && obj.code !== 'COOKIE_DEAD'){
+        const msg = obj.error || '登录已失效，请重新登录';
+        if(state.tok && myEpoch === sessionEpoch) logout(msg, false);
         throw new Error(msg);
       }
-      if(!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      if(!res.ok) throw new Error(obj.error || ('HTTP ' + res.status));
       return data;
     });
   }).then(function(v){ clear(); return v; }, function(e){ clear(); throw e; });
@@ -11787,7 +11820,32 @@ function logout(msg, notifyServer){
   try { if(qoderWin && !qoderWin.closed) qoderWin.close(); } catch(e){}
   try { if(mmWin && !mmWin.closed) mmWin.close(); } catch(e){}
   wbWin = null; qoderWin = null; mmWin = null;
+  sessionEpoch++;
+  wbGen++; qoderGen++; mmGen++; dbQrGen++;
   stopWbQr(); stopQoderQr(); stopMmQr(); stopDbQr(); stopDbSms();
+  const smsBtn = $('#dbSmsSend');
+  if(smsBtn){ smsBtn.disabled = false; smsBtn.textContent = '发送验证码'; }
+  wbState = ''; qoderNonce = ''; mmNonce = ''; dbQrNonce = ''; dbSmsNonce = '';
+  ['backupPass','backupFile','tgToken','qqSecret','bkKey','emailApiToken','dbCookie','dbPhone','dbSmsCode','wbImpUid','wbImpToken','traeQrUrl','qdMachineToken','qdMachineType','qdMachineCode','qdMachineId','uiModalInput'].forEach(function(id){
+    const el = document.getElementById(id);
+    if(el) el.value = '';
+  });
+  ['tgToken','qqSecret','bkKey','emailApiToken','backupPass'].forEach(function(id){
+    const el = document.getElementById(id);
+    if(el && el.type === 'text') el.type = 'password';
+  });
+  const showSec = document.getElementById('nvShowSecrets');
+  if(showSec) showSec.checked = false;
+  ['traeQrStatus','traeQrErr','wbQrStatus','wbImportMsg','qoderQrStatus','mmQrStatus','dbQrStatus','dbSmsStatus','dbSmsMsg','dbAddMsg'].forEach(function(id){
+    const el = document.getElementById(id);
+    if(el) el.textContent = '';
+  });
+  const qrImg = document.getElementById('dbQrImg');
+  if(qrImg){ qrImg.hidden = true; qrImg.removeAttribute('src'); }
+  const qrBox = document.getElementById('dbQrBox');
+  if(qrBox) qrBox.hidden = true;
+  const smsBox = document.getElementById('dbSmsBox');
+  if(smsBox) smsBox.hidden = true;
   document.querySelectorAll('.nv-mask').forEach(function(m){ m.hidden = true; });
   if(uiModalCleanup){ try{ uiModalCleanup(); }catch(e){} }
   const ctx = document.getElementById('ctxMenu');
@@ -11821,6 +11879,9 @@ function logout(msg, notifyServer){
   // 换账号登录时不能沿用上一个账号的乐观签到状态/迁移标记
   recentSign.clear();
   traeBackfilled.clear();
+  if(typeof pendingAdded !== 'undefined') Object.keys(pendingAdded).forEach(function(k){ delete pendingAdded[k]; });
+  if(typeof pendingRenames !== 'undefined') Object.keys(pendingRenames).forEach(function(k){ delete pendingRenames[k]; });
+  nvReady = false;
   for(const k in loadSeq) loadSeq[k] = 0;
   for(const k in listSearch) listSearch[k] = '';
   for(const k in listPage) listPage[k] = 1;
@@ -12783,8 +12844,8 @@ function renderDoubao(d){
     },
     rowCells: function(a, now){ 
       const gain = a.signedToday && a.lastState === 'checked' && a.lastCredit != null
-        ? '+' + a.lastCredit
-        : (a.lastState === 'available' && a.lastCredit ? '+' + a.lastCredit + ' 待领' : '—');
+        ? '+' + esc(a.lastCredit)
+        : (a.lastState === 'available' && a.lastCredit ? '+' + esc(a.lastCredit) + ' 待领' : '—');
       return statusCellHtml(a, now, tagDoubao, msgDoubao)
         + '<td class="num" data-label="本次">' + gain + '</td>'
         + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
@@ -12916,11 +12977,11 @@ function statChart(rows, compact, metric){
       y -= h;
       s += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barW.toFixed(1)
         + '" height="' + h.toFixed(1) + '" rx="1.5" fill="var(' + c[1] + ')">'
-        + '<title>' + r.d + ' · ' + API_URL.name[c[0]] + ' ' + sign + v + unit + '</title></rect>';
+        + '<title>' + esc(r.d) + ' · ' + esc(API_URL.name[c[0]]) + ' ' + sign + esc(v) + unit + '</title></rect>';
     });
     if((i % labelEvery === 0 && i !== hidePrev) || i === lastI){
       s += '<text x="' + (x + barW / 2).toFixed(1) + '" y="' + (H - 7)
-        + '" text-anchor="middle" font-size="' + fs + '" fill="var(--dim)">' + r.d.slice(5) + '</text>';
+        + '" text-anchor="middle" font-size="' + fs + '" fill="var(--dim)">' + esc(String(r.d || '').slice(5)) + '</text>';
     }
   });
   if(!max){
@@ -12941,10 +13002,11 @@ function statDonut(ps, total){
     const len = C * v;
     // 份额按当前（可能被筛选过）的 total 现算，不用服务端算好的全量 share，筛选平台后饼图才准
     const pct = Math.round(v * 1000) / 10;
-    s += '<circle cx="100" cy="100" r="' + R + '" fill="none" stroke="var(--c-' + p.key + ')" stroke-width="20"'
+    const pk = PLATFORM_KEYS.indexOf(p.key) >= 0 ? p.key : 'trae';
+    s += '<circle cx="100" cy="100" r="' + R + '" fill="none" stroke="var(--c-' + pk + ')" stroke-width="20"'
       + ' stroke-dasharray="' + len.toFixed(2) + ' ' + (C - len).toFixed(2) + '"'
       + ' stroke-dashoffset="' + (-acc).toFixed(2) + '" transform="rotate(-90 100 100)">'
-      + '<title>' + p.name + ' ' + p.points + '（' + pct + '%）</title></circle>';
+      + '<title>' + esc(p.name) + ' ' + esc(p.points) + '（' + esc(pct) + '%）</title></circle>';
     acc += len;
   });
   s += '<text x="100" y="97" text-anchor="middle" font-size="21" font-weight="700" fill="var(--txt)">'
@@ -13099,9 +13161,8 @@ function renderStats(d){
   const fSuccessRate = fOk + fFail ? round1(fOk / (fOk + fFail) * 100) : null;
   const fFailRate = fOk + fFail ? round1(fFail / (fOk + fFail) * 100) : null;
   const fToday = filteredRows.length ? filteredRows[filteredRows.length - 1].total : 0;
-  const filteredName = shownKeys.length < 5 ? '已筛选平台' : '全部平台';
-  // 其它标签显示「已签 / 总数」，这里显示积分会让人误读；统一成已签账号数
-  // 其它标签显示「已签 / 总数」，这里显示积分会让人误读；统一成同一口径
+  const filteredName = shownKeys.length < PLATFORM_KEYS.length ? '已筛选平台' : '全部平台';
+  // 其它标签显示「已签 / 总数」，这里统一成同一口径
   $('#cntStats').textContent = signedCount(allAccounts());
 
   const KI = {
@@ -13120,9 +13181,10 @@ function renderStats(d){
       + (sub ? '<div class="s">' + sub + '</div>' : '') + '</div>';
   };
   const avg = fActiveDays ? round1(fAll / fActiveDays) : 0;
+  const rng = d.range || {};
   let html = '<div class="kpis">'
-    + kpi('今日', fmtNum(fToday), d.range.to + ' · ' + filteredName, '', KI.today)
-    + kpi('区间合计', fmtNum(fAll), d.range.days + ' 天 · ' + filteredName, '', KI.total)
+    + kpi('今日', fmtNum(fToday), esc(rng.to || '—') + ' · ' + filteredName, '', KI.today)
+    + kpi('区间合计', fmtNum(fAll), esc(rng.days || rows.length) + ' 天 · ' + filteredName, '', KI.total)
     + kpi('日均', fmtNum(avg), fActiveDays + ' 个活跃日', '', KI.avg)
     + kpi('最佳单日', fmtNum(fBest.total), fBest.d || '—', '', KI.best)
     + kpi('连续签到', (s.streak || 0) + ' 天', '全部平台 · 至少一个账号成功', '', KI.streak)
@@ -13983,18 +14045,7 @@ $('#traeQrUrl').addEventListener('paste', function(){
   setTimeout(function(){ if($('#traeQrUrl').value.trim()) claimTrae(); }, 0);
 });
 
-/* 回调页若与本控制台同源，子窗口会直接通知这里 */
-window.addEventListener('message', function(e){
-  if(e.origin !== location.origin) return;
-  const d = e.data || {};
-  if(d.type !== 'trae-login') return;
-  if(d.ok){
-    $('#traeQrStatus').textContent = '登录成功，已保存为「' + (d.label || '') + '」';
-    load('trae');
-  }else{
-    $('#traeQrStatus').textContent = '登录未完成，请重试';
-  }
-});
+/* 弹窗已断开 opener，不再保留死代码 postMessage 监听，统一走手动粘贴回调地址 */
 
 /* ---------------- WorkBuddy 扫码登录 ---------------- */
 
@@ -14003,6 +14054,7 @@ function stopWbQr(){ if(wbTimer){ clearInterval(wbTimer); wbTimer = null; } }
 
 $('#wbQr').onclick = function(){
   stopWbQr();
+  const myGen = ++wbGen;
   const btn = $('#wbQr');
   btn.disabled = true; btn.textContent = '获取中…';
   showErr('wb', '');
@@ -14018,16 +14070,22 @@ $('#wbQr').onclick = function(){
 
   api('/wb/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
     .then(function(d){
+      if(myGen !== wbGen) return;
+      const safeUrl = safeHttpUrl(d.authUrl);
+      if(!safeUrl){
+        if(win && !win.closed){ try { win.close(); } catch(e){} }
+        throw new Error('授权链接协议不合法');
+      }
       wbState = d.state;
       let opened = false;
       if(win && !win.closed){
-        try { win.location.href = d.authUrl; opened = true; } catch(e) { opened = false; }
+        try { win.location.href = safeUrl; opened = true; } catch(e) { opened = false; }
       }
       if(opened){
         $('#wbQrStatus').textContent = '已在新窗口打开' + regionName + '登录页，扫码并确认，本页会自动保存账号。';
       }else{
         $('#wbQrStatus').innerHTML = '新窗口被拦截了：'
-          + '<a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener">点这里打开登录页</a>';
+          + '<a href="' + esc(safeUrl) + '" target="_blank" rel="noopener">点这里打开登录页</a>';
       }
       btn.textContent = '添加账号';
       btn.disabled = false;
@@ -14035,6 +14093,7 @@ $('#wbQr').onclick = function(){
       let n = 0;
       let inflight = false, errs = 0;
       wbTimer = setInterval(function(){
+        if(myGen !== wbGen){ stopWbQr(); return; }
         if(document.hidden) return; // 页面在后台时暂停轮询，回前台后继续
         // 上游慢于 2.5 秒时不能让多个 poll 同时在途：第一个成功会删掉会话，
         // 第二个就会拿到 400，把「登录成功」覆盖成报错。
@@ -14046,6 +14105,7 @@ $('#wbQr').onclick = function(){
         }
         inflight = true;
         api('/wb/api/login/poll?state=' + encodeURIComponent(wbState)).then(function(r){
+          if(myGen !== wbGen) return;
           errs = 0;
           if(r.status === 'ok'){
             stopWbQr();
@@ -14057,6 +14117,7 @@ $('#wbQr').onclick = function(){
             scheduleAddedReload('wb');
           }
         }).catch(function(e){
+          if(myGen !== wbGen) return;
           const msg = String(e.message || e);
           // 会话过期是终态；网络抖动、5xx 容忍 3 次再放弃，否则一次抖动就要重新扫码
           if(/过期/.test(msg) || ++errs >= 3){
@@ -14117,7 +14178,10 @@ function bindQoderAdd(sel, region, regionName){
   const btn = $(sel);
   btn.onclick = function(){
     stopQoderQr();
+    const myGen = ++qoderGen;
+    const other = $('#qoderAddCn') === btn ? $('#qoderAddIntl') : $('#qoderAddCn');
     btn.disabled = true;
+    if(other) other.disabled = true;
     const old = btn.textContent;
     btn.textContent = '获取中…';
     showErr('qoder', '');
@@ -14129,23 +14193,31 @@ function bindQoderAdd(sel, region, regionName){
 
     api('/qoder/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
       .then(function(d){
+        if(myGen !== qoderGen) return;
+        const safeUrl = safeHttpUrl(d.authUrl);
+        if(!safeUrl){
+          if(win && !win.closed){ try { win.close(); } catch(e){} }
+          throw new Error('授权链接协议不合法');
+        }
         qoderNonce = d.nonce;
         let opened = false;
         if(win && !win.closed){
-          try { win.location.href = d.authUrl; opened = true; } catch(e) { opened = false; }
+          try { win.location.href = safeUrl; opened = true; } catch(e) { opened = false; }
         }
         if(opened){
           $('#qoderQrStatus').textContent = '已在新窗口打开' + regionName + '授权页，登录并确认后本页会自动保存账号。';
         }else{
           $('#qoderQrStatus').innerHTML = '新窗口被拦截了：'
-            + '<a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener">点这里打开' + regionName + '授权页</a>';
+            + '<a href="' + esc(safeUrl) + '" target="_blank" rel="noopener">点这里打开' + regionName + '授权页</a>';
         }
         btn.textContent = old;
         btn.disabled = false;
+        if(other) other.disabled = false;
 
         let n = 0;
         let inflight = false, errs = 0;
         qoderTimer = setInterval(function(){
+          if(myGen !== qoderGen){ stopQoderQr(); return; }
           if(document.hidden) return; // 后台标签页暂停轮询
           if(inflight) return;
           if(n++ > 340){
@@ -14155,6 +14227,7 @@ function bindQoderAdd(sel, region, regionName){
           }
           inflight = true;
           api('/qoder/api/login/poll?nonce=' + encodeURIComponent(qoderNonce)).then(function(r){
+            if(myGen !== qoderGen) return;
             errs = 0;
             if(r.status === 'ok'){
               stopQoderQr();
@@ -14168,6 +14241,7 @@ function bindQoderAdd(sel, region, regionName){
               $('#qoderQrStatus').textContent = String(r.error || '授权会话已过期，请重新添加账号');
             }
           }).catch(function(e){
+            if(myGen !== qoderGen) return;
             const msg = String(e.message || e);
             if(/过期/.test(msg) || ++errs >= 3){
               stopQoderQr();
@@ -14181,6 +14255,7 @@ function bindQoderAdd(sel, region, regionName){
         showErr('qoder', e);
         btn.textContent = old;
         btn.disabled = false;
+        if(other) other.disabled = false;
       });
   };
 }
@@ -14209,12 +14284,18 @@ $('#mmAdd').onclick = function(){
 
   api('/mm/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
     .then(function(d){
+      const myGen = ++mmGen;
+      const safeUrl = safeHttpUrl(d.authUrl);
+      if(!safeUrl){
+        if(win && !win.closed){ try { win.close(); } catch(e){} }
+        throw new Error('授权链接协议不合法');
+      }
       mmNonce = d.nonce;
       let opened = false;
       if(win && !win.closed){
-        try { win.location.href = d.authUrl; opened = true; } catch(e){ opened = false; }
+        try { win.location.href = safeUrl; opened = true; } catch(e){ opened = false; }
       }
-      const link = '<a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener">打开授权页</a>';
+      const link = '<a href="' + esc(safeUrl) + '" target="_blank" rel="noopener">打开授权页</a>';
       const code = d.userCode ? '设备码：<b>' + esc(d.userCode) + '</b>；' : '';
       $('#mmQrStatus').innerHTML = code + (opened ? '请在已打开的窗口确认授权' : '新窗口被拦截，' + link) + '，完成后自动保存账号。';
       btn.textContent = old;
@@ -14223,6 +14304,7 @@ $('#mmAdd').onclick = function(){
       let n = 0;
       let inflight = false, errs = 0;
       mmTimer = setInterval(function(){
+        if(myGen !== mmGen){ stopMmQr(); return; }
         if(document.hidden) return; // 后台标签页暂停轮询
         if(inflight) return;
         if(n++ > 300){
@@ -14232,6 +14314,7 @@ $('#mmAdd').onclick = function(){
         }
         inflight = true;
         api('/mm/api/login/poll?nonce=' + encodeURIComponent(mmNonce)).then(function(r){
+          if(myGen !== mmGen) return;
           errs = 0;
           if(r.status === 'ok'){
             stopMmQr();
@@ -14245,6 +14328,7 @@ $('#mmAdd').onclick = function(){
             $('#mmQrStatus').textContent = String(r.error || '设备码已过期，请重新添加账号');
           }
         }).catch(function(e){
+          if(myGen !== mmGen) return;
           const msg = String(e.message || e);
           if(/过期/.test(msg) || ++errs >= 3){
             stopMmQr();
@@ -14428,8 +14512,10 @@ function bindDoubaoAdd(){
           $('#dbQrStatus').textContent = d.message || '请用手机「豆包」App 扫码并确认登录';
           qrBtn.disabled = false;
           qrBtn.textContent = '刷新二维码';
+          const myGen = ++dbQrGen;
           let n = 0, inflight = false, errs = 0;
           dbQrTimer = setInterval(function(){
+            if(myGen !== dbQrGen){ stopDbQr(); return; }
             if(document.hidden) return; // 后台标签页暂停轮询
             if(inflight) return;
             if(n++ > 200){
@@ -14439,6 +14525,7 @@ function bindDoubaoAdd(){
             }
             inflight = true;
             api('/doubao/api/login/qr/poll?nonce=' + encodeURIComponent(dbQrNonce)).then(function(r){
+              if(myGen !== dbQrGen) return;
               errs = 0;
               if(r.status === 'ok'){
                 stopDbQr();
@@ -15071,12 +15158,7 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
       if(!el) return;
       const txt = el.value || el.textContent || '';
       const done = function(){ b.textContent = '已复制'; setTimeout(function(){ b.textContent = '复制'; }, 1400); };
-      if(navigator.clipboard && navigator.clipboard.writeText){
-        navigator.clipboard.writeText(txt).then(done, function(){ b.textContent = '复制失败'; });
-      } else {
-        if(el.select) el.select();
-        try { document.execCommand('copy'); done(); } catch(e){ b.textContent = '复制失败'; }
-      }
+      copyText(txt).then(done, function(){ b.textContent = '复制失败'; setTimeout(function(){ b.textContent = '复制'; }, 1400); });
     };
   });
 
