@@ -10629,7 +10629,7 @@ const PAGE_CSS = `
     --secondary:rgb(244,244,245);
     --secondary-foreground:rgb(24,24,27);
     --muted:rgb(244,244,245);
-    --muted-foreground:rgb(113,113,122);
+    --muted-foreground:rgb(82,82,91);
     --accent:rgb(244,244,245);
     --accent-foreground:rgb(24,24,27);
     --destructive:rgb(220,38,38);
@@ -10666,10 +10666,10 @@ const PAGE_CSS = `
     --bar:rgba(255,255,255,.86);
 
     /* 语义色 */
-    --ok:rgb(5,150,105);--ok-bg:rgba(5,150,105,.10);
-    --warn:rgb(180,83,9);--warn-bg:rgba(217,119,6,.12);
-    --bad:rgb(220,38,38);--bad-bg:rgba(220,38,38,.09);
-    --idle:rgb(113,113,122);--idle-bg:rgba(24,24,27,.055);
+    --ok:rgb(4,120,87);--ok-bg:rgba(5,150,105,.10);
+    --warn:rgb(146,64,14);--warn-bg:rgba(217,119,6,.12);
+    --bad:rgb(185,28,28);--bad-bg:rgba(220,38,38,.09);
+    --idle:rgb(82,82,91);--idle-bg:rgba(24,24,27,.055);
     --c-trae:rgb(5,150,105);--c-wb:rgb(37,99,235);--c-qoder:rgb(124,58,237);--c-doubao:rgb(8,145,178);--c-mm:rgb(234,88,12);
     --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
   }
@@ -10835,7 +10835,7 @@ const PAGE_CSS = `
   }
   textarea{width:100%;padding:9px 11px;border:1px solid var(--input);border-radius:8px;
     background:var(--surface);outline:none;resize:vertical;transition:border-color .15s,box-shadow .15s}
-  input::placeholder,textarea::placeholder{color:var(--dim);opacity:.9}
+  input::placeholder,textarea::placeholder{color:var(--dim);opacity:1}
   input:not([type=checkbox]):not([type=radio]):not([type=file]):focus,
   select:focus,textarea:focus{border-color:var(--txt);box-shadow:0 0 0 3px var(--ring)}
   input[type=file]{font-size:var(--fs-xs);color:var(--dim)}
@@ -10947,9 +10947,10 @@ const PAGE_CSS = `
     background:var(--bar);
     background:color-mix(in srgb,var(--background) 92%,transparent);
     -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-top:1px solid var(--line)}
-  .bottom-item{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
-    height:100%;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--dim);
-    font-size:var(--fs-xs);font-weight:500}
+  .bottom-item{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
+    height:100%;padding:0 2px;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--dim);
+    font-size:var(--fs-xs);font-weight:500;overflow:hidden}
+  .bottom-item>span:not(.bi-ico){max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .bottom-item svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;
     stroke-linecap:round;stroke-linejoin:round}
   .bottom-item .bi-ico{display:grid;place-items:center;height:26px;width:44px;border-radius:999px;
@@ -11031,7 +11032,7 @@ const PAGE_CSS = `
   .page-err{margin:0 0 14px}
   .page-err:empty{display:none}
   .panel-grid{display:grid;gap:20px;grid-template-columns:minmax(0,1fr);align-items:start}
-  .side-col{display:grid;gap:20px;min-width:0;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+  .side-col{display:grid;gap:20px;min-width:0;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr))}
   .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:20px;
         box-shadow:var(--sh-1);min-width:0}
   .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
@@ -11104,7 +11105,8 @@ const PAGE_CSS = `
   .pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;font-size:var(--fs-xs);color:var(--dim)}
   .list .pager{margin:0;padding:12px 18px 16px;border-top:1px solid var(--line)}
   .pager button{height:30px;padding:0 11px;font-size:var(--fs-xs);font-weight:500;box-shadow:none}
-  tr.off td{opacity:.6}
+  tr.off td{color:var(--dim)}
+  tr.off td .tag{opacity:.85}
   .bulk-bar{display:flex;align-items:center;gap:9px;padding:8px 10px;
             background:var(--muted);border:1px solid var(--line);border-radius:8px;font-size:var(--fs-xs)}
   .list .bulk-bar{margin:0 18px 12px}
@@ -11147,7 +11149,7 @@ const PAGE_CSS = `
     .list td.ops button[data-info] .op-t,
     .list td.ops button[data-machine] .op-t,
     .list td.ops button[data-cookie] .op-t,
-    .list td.ops button[data-mode] .op-t{display:none}
+    .list td.ops button[data-mode] .op-t{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
     .list td.ops button[data-bal],
     .list td.ops button[data-info],
     .list td.ops button[data-machine],
@@ -11197,7 +11199,7 @@ const PAGE_CSS = `
   code{font-family:var(--mono);font-size:var(--fs-xs);background:var(--idle-bg);color:var(--txt);
        padding:2px 6px;border-radius:5px}
   .empty{color:var(--dim);text-align:center;padding:30px 16px;font-size:var(--fs-sm)}
-  .err{color:var(--bad);font-size:var(--fs-xs);margin-top:10px;white-space:pre-wrap;max-height:180px;overflow:auto}
+  .err{color:var(--bad);font-size:var(--fs-xs);margin-top:10px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto}
   .broken-box{max-height:none}
   .broken-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
   .sessions-list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
@@ -11207,7 +11209,8 @@ const PAGE_CSS = `
   .sessions-list small{display:block;margin-top:2px}
   .cur-tag{font-size:var(--fs-xs);padding:0 6px;border-radius:999px;background:var(--ok-bg);color:var(--ok);margin-left:4px}
   .broken-item{display:inline-flex;align-items:center;gap:6px;background:var(--surface-2);border:1px solid var(--line);
-    border-radius:6px;padding:2px 6px;font-size:var(--fs-xs)}
+    border-radius:6px;padding:2px 6px;font-size:var(--fs-xs);max-width:100%}
+  .broken-item code{word-break:break-all}
   .broken-item button{font-size:var(--fs-xs);padding:0 7px;height:26px}
   .db-lab{display:block;font-size:var(--fs-xs);font-weight:550;color:var(--txt);margin:14px 0 6px}
   .db-inp{width:100%;font-size:var(--fs-sm)}
@@ -11265,7 +11268,7 @@ const PAGE_CSS = `
   .db-pre{font-family:var(--mono);white-space:pre-wrap;font-size:var(--fs-base);line-height:1.6}
 
   @keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-  .login-card,.sheet{animation:rise .28s ease both}
+  .login-card{animation:rise .28s ease both}
   @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
   @media (forced-colors:active){
     :focus-visible{outline:2px solid CanvasText;outline-offset:2px}
@@ -11280,6 +11283,7 @@ const PAGE_CSS = `
   @media (prefers-reduced-transparency: reduce){
     .app-header,.bottom-nav,.sidebar-backdrop,.nv-mask{-webkit-backdrop-filter:none;backdrop-filter:none}
     .app-header,.bottom-nav{background:var(--bg)}
+    .sidebar-backdrop,.nv-mask{background:rgba(9,9,11,.72)}
   }
 
   @media (max-width:1400px){
@@ -11287,7 +11291,14 @@ const PAGE_CSS = `
     .list td.ops button{padding:0 7px;font-size:var(--fs-xs)}
   }
   /* 内容区宽度足够时再并排显示侧栏卡片：侧栏折叠会改变内容宽度，按容器而不是视口判断 */
-  @container (min-width:1180px){
+  .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+  @supports not (container-type: inline-size){
+    @media (min-width:1360px){
+      .panel-grid{grid-template-columns:minmax(0,1fr) 340px}
+      .side-col{grid-template-columns:minmax(0,1fr)}
+    }
+  }
+  @container (min-width:1040px){
     .panel-grid{grid-template-columns:minmax(0,1fr) 340px}
     .side-col{grid-template-columns:minmax(0,1fr)}
   }
@@ -11304,11 +11315,12 @@ const PAGE_CSS = `
     .list td{display:flex;align-items:center;justify-content:space-between;gap:14px;
              padding:5px 0;border:0;text-align:right}
     .list td::before{content:attr(data-label);flex:0 0 auto;text-align:left;font-size:var(--fs-xs);color:var(--dim)}
-    .list td.labcell{font-size:var(--fs-base);padding:0 26px 9px 0;margin-bottom:5px;border-bottom:1px solid var(--line);
-                     justify-content:flex-start;gap:8px;text-align:left}
+    .list td.labcell{font-size:var(--fs-base);padding:0 36px 9px 0;margin-bottom:5px;border-bottom:1px solid var(--line);
+                     justify-content:flex-start;gap:8px;text-align:left;white-space:normal}
+    .list td.labcell .lab-wrap{flex-wrap:wrap;row-gap:4px}
     .list td.labcell::before{display:none}
-    .list td.sel{position:absolute;top:10px;right:12px;padding:0;border:0}
-    .list td.sel input{width:17px;height:17px}
+    .list td.sel{position:absolute;top:10px;right:12px;width:auto;padding:0;border:0}
+    .list td.sel input{width:20px;height:20px}
     .list td.st{flex-wrap:wrap;justify-content:flex-end}
     .list td.st>div{flex:1 1 100%;text-align:right;margin-top:4px}
     .list td.ops{flex-wrap:wrap;justify-content:flex-end;gap:6px;padding-top:10px}
@@ -11321,6 +11333,8 @@ const PAGE_CSS = `
     .page-actions{width:100%}
     .page-actions button{flex:1 1 auto}
     .table-head,.table-tools{padding-left:14px;padding-right:14px}
+    .table-tools{flex-wrap:wrap}
+    .table-tools .search-field{flex:1 1 100%;max-width:none}
     .list tbody{padding-left:14px;padding-right:14px}
     .list .thint{padding-left:14px;padding-right:14px}
   }
@@ -11521,11 +11535,14 @@ const PAGE_CSS = `
     .pager button,.list .pen,.broken-item button{min-width:44px;min-height:44px}
     .ctx-item{height:44px}
     .icon-btn{width:44px;height:44px}
-    .nv-x{width:40px;height:40px}
+    .nv-x{width:44px;height:44px}
+    .nv-foot button,.page-actions button,.bulk-bar button,.nv-copy{min-height:44px}
     .sheet-item{height:46px}
     .nav-item{height:44px}
-    .sort-sel{height:42px}
+    .sort-sel{height:44px}
     .sw::before{content:"";position:absolute;inset:-10px}
+    .list td.sel input{position:relative}
+    .list td.sel input::after{content:"";position:absolute;inset:-12px}
   }
 `;
 
@@ -15734,7 +15751,7 @@ const PAGE_HTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <title>签到控制台 · Trae + WorkBuddy + Qoder + 豆包 + MiniMax Code</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=${BUILD}">
@@ -15934,7 +15951,7 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="table-tools">
             <div class="search-field">
               <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-              <input data-search="trae" placeholder="搜索备注 / ID / 状态" aria-label="搜索 Trae 账号">
+              <input type="search" data-search="trae" placeholder="搜索备注 / ID / 状态" aria-label="搜索 Trae 账号">
             </div>
             <span class="list-count" id="cntFilter-trae"></span>
             <select data-sortsel="trae" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select>
@@ -15988,7 +16005,7 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="table-tools">
             <div class="search-field">
               <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-              <input data-search="wb" placeholder="搜索备注 / ID / 状态" aria-label="搜索 WorkBuddy 账号">
+              <input type="search" data-search="wb" placeholder="搜索备注 / ID / 状态" aria-label="搜索 WorkBuddy 账号">
             </div>
             <span class="list-count" id="cntFilter-wb"></span>
             <select data-sortsel="wb" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select>
@@ -16055,7 +16072,7 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="table-tools">
             <div class="search-field">
               <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-              <input data-search="qoder" placeholder="搜索备注 / ID / 地区 / 状态" aria-label="搜索 Qoder 账号">
+              <input type="search" data-search="qoder" placeholder="搜索备注 / ID / 地区 / 状态" aria-label="搜索 Qoder 账号">
             </div>
             <span class="list-count" id="cntFilter-qoder"></span>
             <select data-sortsel="qoder" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select>
@@ -16106,7 +16123,7 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="table-tools">
             <div class="search-field">
               <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-              <input data-search="doubao" placeholder="搜索备注 / ID / 类型 / 状态" aria-label="搜索豆包账号">
+              <input type="search" data-search="doubao" placeholder="搜索备注 / ID / 类型 / 状态" aria-label="搜索豆包账号">
             </div>
             <span class="list-count" id="cntFilter-doubao"></span>
             <select data-sortsel="doubao" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select>
@@ -16183,7 +16200,7 @@ const PAGE_HTML = `<!DOCTYPE html>
           <div class="table-tools">
             <div class="search-field">
               <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-              <input data-search="mm" placeholder="搜索备注 / ID / 地区 / 状态" aria-label="搜索 MiniMax Code 账号">
+              <input type="search" data-search="mm" placeholder="搜索备注 / ID / 地区 / 状态" aria-label="搜索 MiniMax Code 账号">
             </div>
             <span class="list-count" id="cntFilter-mm"></span>
             <select data-sortsel="mm" class="sort-sel" aria-label="排序"><option value="">默认排序</option><option value="label:1">备注 ↑</option><option value="label:-1">备注 ↓</option><option value="state:1">状态 ↑</option><option value="state:-1">状态 ↓</option><option value="lastRun:-1">上次运行 ↓</option><option value="lastRun:1">上次运行 ↑</option></select>
