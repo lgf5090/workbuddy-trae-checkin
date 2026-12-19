@@ -8227,7 +8227,7 @@ function htmlResponse(body, status = 200) {
     'ETag': '"' + pageEtag() + '"',
     'Content-Security-Policy':
       "default-src 'self' blob:; script-src 'self'; " +
-      "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
+      "style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
       "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     // same-origin-allow-popups：保留跨窗口隔离能力，同时允许扫码登录弹窗跨域导航后仍能被打开方引用/关闭
     'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
@@ -10926,7 +10926,7 @@ const PAGE_CSS = `
   .eyebrow{font-size:var(--fs-xs);letter-spacing:.01em;color:var(--dim);display:flex;align-items:center;gap:8px}
   .eyebrow .ver{display:inline-block;padding:1px 7px;border-radius:999px;border:1px solid var(--line);
     background:var(--muted);color:var(--dim);font-size:var(--fs-xs);font-family:var(--mono);letter-spacing:0}
-  h1{font-size:var(--fs-md);line-height:1.3;margin:1px 0 0;font-weight:650;letter-spacing:-.015em}
+  h1{font-size:var(--fs-md);line-height:1.3;margin:1px 0 0;font-weight:600;letter-spacing:-.015em}
 
   /* 登录 */
   #loginView{min-height:calc(100vh - 44px);min-height:calc(100dvh - 44px);display:flex;align-items:center;justify-content:center;
@@ -10936,7 +10936,7 @@ const PAGE_CSS = `
   .auth-intro{min-width:0}
   .auth-intro .brand .mark{width:42px;height:42px;border-radius:12px}
   .auth-intro .brand .mark svg{width:22px;height:22px}
-  .auth-title{margin:30px 0 0;font-size:clamp(30px,4vw,44px);line-height:1.16;letter-spacing:-.035em;font-weight:650}
+  .auth-title{margin:30px 0 0;font-size:clamp(30px,4vw,44px);line-height:1.16;letter-spacing:-.035em;font-weight:600}
   .auth-lead{margin:16px 0 0;color:var(--dim);font-size:var(--fs-base);line-height:1.7;max-width:46ch}
   .auth-points{list-style:none;margin:26px 0 0;padding:0;display:grid;gap:10px}
   .auth-points li{display:flex;align-items:flex-start;gap:9px;font-size:var(--fs-xs);color:var(--dim);line-height:1.6}
@@ -10949,11 +10949,11 @@ const PAGE_CSS = `
   .plat-chip .plat-icon svg{width:100%;height:100%}
   .login-card{width:100%;max-width:400px;justify-self:end;padding:28px;background:var(--surface);
     border:1px solid var(--line);border-radius:14px;box-shadow:var(--sh-2)}
-  .auth-card-title{margin:0;font-size:var(--fs-md);font-weight:650;letter-spacing:-.02em}
+  .auth-card-title{margin:0;font-size:var(--fs-md);font-weight:600;letter-spacing:-.02em}
   .auth-sub{margin:6px 0 22px;font-size:var(--fs-xs);color:var(--dim)}
   .auth-foot{margin-top:18px;padding-top:14px;border-top:1px solid var(--line);font-size:var(--fs-xs);color:var(--dim)}
   .login-card .hint{font-size:var(--fs-xs);line-height:1.7;margin-top:12px}
-  .lbl{display:block;font-size:var(--fs-sm);font-weight:550;color:var(--txt);margin-bottom:8px}
+  .lbl{display:block;font-size:var(--fs-sm);font-weight:500;color:var(--txt);margin-bottom:8px}
   .field{display:flex;gap:8px}
   .field input{flex:1;min-width:0}
   @media (max-width:900px){
@@ -10988,7 +10988,7 @@ const PAGE_CSS = `
     linear-gradient(135deg,currentColor 50%,transparent 50%);
     background-position:calc(100% - 16px) 15px,calc(100% - 11px) 15px;background-size:5px 5px;background-repeat:no-repeat;
     padding-right:32px;color:var(--txt)}
-  button{font:inherit;font-size:var(--fs-sm);font-weight:550;display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  button{font:inherit;font-size:var(--fs-sm);font-weight:500;display:inline-flex;align-items:center;justify-content:center;gap:7px;
     height:36px;padding:0 14px;border-radius:8px;border:1px solid var(--line-2);background:var(--surface);color:var(--txt);
     cursor:pointer;white-space:nowrap;box-shadow:var(--sh-1);
     transition:background .15s,border-color .15s,color .15s,opacity .15s,transform .08s}
@@ -11041,7 +11041,7 @@ const PAGE_CSS = `
   .avatar{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;flex:0 0 auto;
     background:var(--primary);color:var(--primary-foreground);font-size:var(--fs-xs);font-weight:600}
   .su-meta{flex:1;min-width:0;line-height:1.3}
-  .su-meta b{display:block;font-size:var(--fs-xs);font-weight:550;white-space:nowrap}
+  .su-meta b{display:block;font-size:var(--fs-xs);font-weight:500;white-space:nowrap}
   .su-meta small{display:block;font-size:var(--fs-xs);color:var(--dim);white-space:nowrap}
   .sidebar-user .icon-btn{width:28px;height:28px;flex:0 0 auto}
 
@@ -11091,7 +11091,7 @@ const PAGE_CSS = `
     -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-top:1px solid var(--line)}
   .bottom-item{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
     height:100%;padding:0 2px;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--dim);
-    font-size:var(--fs-xs);font-weight:500;overflow:hidden}
+    font-size:11px;font-weight:500;overflow:hidden;white-space:nowrap}
   .bottom-item>span:not(.bi-ico){max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .bottom-item svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;
     stroke-linecap:round;stroke-linejoin:round}
@@ -11113,7 +11113,7 @@ const PAGE_CSS = `
   .sheet-grip{width:36px;height:4px;border-radius:999px;background:var(--line-2);margin:4px auto 10px}
   .sheet-title{margin:0;padding:0 8px 8px;font-size:var(--fs-xs);font-weight:500;color:var(--dim)}
   .sheet-item{display:flex;align-items:center;gap:10px;width:100%;height:44px;padding:0 10px;border:0;
-    border-radius:8px;background:transparent;box-shadow:none;color:var(--txt);font-size:var(--fs-base);font-weight:450;
+    border-radius:8px;background:transparent;box-shadow:none;color:var(--txt);font-size:var(--fs-base);font-weight:400;
     justify-content:flex-start;text-align:left;text-decoration:none}
   .sheet-item svg{width:17px;height:17px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:2;
     stroke-linecap:round;stroke-linejoin:round;color:var(--dim)}
@@ -11167,7 +11167,7 @@ const PAGE_CSS = `
   .panel{min-width:0;container-type:inline-size}
   .page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px}
   .page-head-text{min-width:0}
-  .page-head-text h2{margin:0;font-size:var(--fs-lg);line-height:1.3;font-weight:650;letter-spacing:-.02em}
+  .page-head-text h2{margin:0;font-size:var(--fs-lg);line-height:1.3;font-weight:600;letter-spacing:-.02em}
   .page-head-text p{margin:4px 0 0;font-size:var(--fs-xs);color:var(--dim);max-width:72ch}
   .page-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
   .page-actions button{height:34px;font-size:var(--fs-xs);padding:0 12px}
@@ -11175,6 +11175,7 @@ const PAGE_CSS = `
   .page-err:empty{display:none}
   .panel-grid{display:grid;gap:20px;grid-template-columns:minmax(0,1fr);align-items:start}
   .side-col{display:grid;gap:20px;min-width:0;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr))}
+  .side-col:has(> :only-child){max-width:520px}
   .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:20px;
         box-shadow:var(--sh-1);min-width:0}
   .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
@@ -11224,7 +11225,7 @@ const PAGE_CSS = `
   .list tbody tr{transition:background .12s}
   .list tbody tr:hover{background:var(--muted)}
   .list tbody tr:last-child td{border-bottom:0}
-  .list td.labcell{font-weight:550}
+  .list td.labcell{font-weight:500}
   .list .sel{width:36px;padding-left:10px;padding-right:2px;text-align:center}
   .list .sel input{width:15px;height:15px;accent-color:var(--pri)}
   .list .lab-wrap{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%}
@@ -11239,7 +11240,7 @@ const PAGE_CSS = `
                  stroke-linecap:round;stroke-linejoin:round}
   .list .pen:hover,.list .pen:focus-visible{color:var(--txt);border-color:var(--line);background:var(--surface)}
   .list .lab-edit-wrap{display:inline-flex;align-items:center;gap:4px;max-width:100%;flex-wrap:nowrap}
-  .list .lab-edit{font:inherit;font-weight:550;font-size:var(--fs-sm);padding:4px 8px;width:auto;min-width:110px;
+  .list .lab-edit{font:inherit;font-weight:500;font-size:var(--fs-sm);padding:4px 8px;width:auto;min-width:110px;
                   max-width:190px;flex:1 1 auto;border:1px solid var(--txt);border-radius:6px;background:var(--surface);
                   color:var(--txt);box-shadow:0 0 0 3px var(--ring);outline:none}
   .list .lab-btn{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;
@@ -11274,6 +11275,8 @@ const PAGE_CSS = `
     border-radius:50%;transition:.15s;box-shadow:0 1px 2px rgba(9,9,11,.25)}
   .sw input:checked + i{background:var(--pri)}
   .sw input:checked + i::after{transform:translateX(14px);background:var(--pri-ink)}
+  .sw input:disabled + i{opacity:.5;cursor:not-allowed}
+  .sw input:disabled{cursor:not-allowed}
   .sw input:focus-visible + i{outline:2px solid var(--txt);outline-offset:2px}
   @media (pointer:coarse){
     .sw{width:42px;height:24px}
@@ -11286,7 +11289,7 @@ const PAGE_CSS = `
 
   .list .num{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:var(--fs-xs)}
   .list .time{font-family:var(--mono);font-size:var(--fs-xs);color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
-  .list .na{color:var(--dim);font-size:var(--fs-xs);font-weight:450}
+  .list .na{color:var(--dim);font-size:var(--fs-xs);font-weight:400}
   .list table button{height:28px;padding:0 9px;border-radius:7px;border-color:transparent;background:transparent;
     color:var(--dim);font-size:var(--fs-xs);font-weight:500;box-shadow:none;gap:4px;transition:background .15s,color .15s}
   .list table button:hover{background:var(--surface);border-color:var(--line);color:var(--txt);transform:none;box-shadow:none}
@@ -11363,24 +11366,10 @@ const PAGE_CSS = `
     border-radius:6px;padding:2px 6px;font-size:var(--fs-xs);max-width:100%}
   .broken-item code{word-break:break-all}
   .broken-item button{font-size:var(--fs-xs);padding:0 7px;height:26px}
-  .db-lab{display:block;font-size:var(--fs-xs);font-weight:550;color:var(--txt);margin:14px 0 6px}
+  .db-lab{display:block;font-size:var(--fs-xs);font-weight:500;color:var(--txt);margin:14px 0 6px}
   .db-inp{width:100%;font-size:var(--fs-sm)}
   .db-cookie{width:100%;min-height:96px;resize:vertical;font-size:var(--fs-xs);line-height:1.6;font-family:var(--mono)}
   .db-inp:focus,.db-cookie:focus{border-color:var(--txt);box-shadow:0 0 0 3px var(--ring)}
-
-  /* 设备通行证 */
-  .pass-input{width:100%;box-sizing:border-box;margin-top:4px;padding:9px 11px;border:1px solid var(--input);
-    border-radius:8px;background:var(--surface-2);color:var(--txt);font-family:var(--mono);font-size:var(--fs-xs);
-    line-height:1.55;resize:vertical;outline:none;transition:border-color .15s,box-shadow .15s}
-  .pass-input:focus{border-color:var(--txt);box-shadow:0 0 0 3px var(--ring)}
-  .pass-ok{display:flex;align-items:center;gap:8px;margin-top:4px;padding:9px 11px;border-radius:8px;
-    background:var(--ok-bg);color:var(--ok);font-size:var(--fs-xs);font-family:var(--mono);word-break:break-all}
-  .pass-bad{background:var(--warn-bg);color:var(--warn)}
-  .pass-help{margin-top:10px;padding:11px 12px;border-radius:8px;background:var(--surface-2);border:1px solid var(--line)}
-  .pass-help pre{margin:6px 0 0;font-family:var(--mono);font-size:var(--fs-xs);line-height:1.6;color:var(--txt);
-    white-space:pre-wrap;word-break:break-all}
-  .pass-steps{margin:10px 0 0;padding-left:18px;font-size:var(--fs-xs);color:var(--dim);line-height:1.7}
-  .pass-steps li{margin:2px 0}
 
   /* 工具类 */
   .hint-mt{margin:5px 0 0}
@@ -11536,11 +11525,16 @@ const PAGE_CSS = `
   .rank td{padding:8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;vertical-align:middle}
   .rank tr:last-child td{border-bottom:0}
   .rank tbody tr:hover{background:var(--muted)}
-  .rank .p{font-weight:550}
+  .rank .p{font-weight:500}
   .rank th.sortable{cursor:pointer;user-select:none}
   .rank th.sortable:hover{color:var(--txt)}
-  .rank .bar{height:5px;border-radius:999px;background:var(--idle-bg);overflow:hidden;min-width:56px}
-  .rank .bar i{display:block;height:100%;border-radius:999px}
+  .rank .bar{height:6px;border-radius:999px;background:var(--idle-bg);overflow:hidden;min-width:56px}
+  .rank .bar-svg{display:block;width:100%;height:6px}
+  .rank .bar-fill-trae{fill:var(--c-trae)}
+  .rank .bar-fill-wb{fill:var(--c-wb)}
+  .rank .bar-fill-qoder{fill:var(--c-qoder)}
+  .rank .bar-fill-doubao{fill:var(--c-doubao)}
+  .rank .bar-fill-mm{fill:var(--c-mm)}
   .rank .tag{margin-left:0}
   .rank-more{margin-top:12px;width:100%;font-size:var(--fs-xs);height:32px}
   .fail-panel{margin-top:16px}
@@ -11548,7 +11542,7 @@ const PAGE_CSS = `
     background-color:var(--surface);color:var(--txt);outline:none;cursor:pointer}
   select.sel:focus{border-color:var(--txt);box-shadow:0 0 0 3px var(--ring)}
   .stat-table{margin-top:16px;padding:0;overflow:hidden}
-  .stat-table summary{padding:14px 18px;cursor:pointer;font-weight:550;color:var(--txt);font-size:var(--fs-sm)}
+  .stat-table summary{padding:14px 18px;cursor:pointer;font-weight:500;color:var(--txt);font-size:var(--fs-sm)}
   .stat-table summary:hover{background:var(--muted)}
   .stat-table-body{padding:0 18px 16px;overflow-x:auto}
   .stat-table table{width:100%;border-collapse:collapse;margin-top:4px;font-size:var(--fs-xs);font-variant-numeric:tabular-nums}
@@ -11625,7 +11619,7 @@ const PAGE_CSS = `
   .nv-os button.on{background:var(--surface);color:var(--txt);box-shadow:var(--sh-1)}
   .nv-foot{display:flex;align-items:center;gap:9px;padding:12px 20px;border-top:1px solid var(--line);
     background:var(--surface-2)}
-  .nv-foot button{height:34px;padding:0 15px;font-size:var(--fs-sm);font-weight:550}
+  .nv-foot button{height:34px;padding:0 15px;font-size:var(--fs-sm);font-weight:500}
   .nv-foot button.pri{background:var(--pri);color:var(--pri-ink);border-color:var(--pri)}
   .nv-foot button.pri:hover{opacity:.9}
   .nv-msg{flex:1;font-size:var(--fs-xs);color:var(--dim);min-height:16px}
@@ -11667,7 +11661,7 @@ const PAGE_CSS = `
   .ctx-menu.show{opacity:1;transform:scale(1);pointer-events:auto}
   .ctx-item{display:flex;align-items:center;gap:9px;height:32px;padding:0 10px;border-radius:6px;cursor:pointer;
     transition:background .12s;color:var(--txt);border:none;background:none;width:100%;font:inherit;
-    font-size:var(--fs-sm);font-weight:450;text-align:left;box-shadow:none}
+    font-size:var(--fs-sm);font-weight:400;text-align:left;box-shadow:none}
   .ctx-item:hover{background:var(--muted)}
   .ctx-item svg{width:14px;height:14px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:2;
     stroke-linecap:round;stroke-linejoin:round;opacity:.7}
@@ -11682,6 +11676,7 @@ const PAGE_CSS = `
     select,textarea,
     .list .lab-edit,
     .header-search input{font-size:16px}
+    input:not([type=checkbox]):not([type=radio]):not([type=file]),select{min-height:44px}
     .list table button{min-height:44px;padding:0 12px}
     .list .lab-btn{min-width:38px;min-height:38px;padding:0}
     .pager button,.list .pen,.broken-item button{min-width:44px;min-height:44px}
@@ -11695,6 +11690,8 @@ const PAGE_CSS = `
     .sw::before{content:"";position:absolute;inset:-10px}
     .list td.sel input{position:relative}
     .list td.sel input::after{content:"";position:absolute;inset:-12px}
+    .list .sel{position:relative}
+    .list .sel input::before{content:"";position:absolute;inset:-12px}
   }
 `;
 
@@ -11852,17 +11849,18 @@ function opsHtmlDoubao(a){
   const id = esc(a.id);
   const signed = !!a.signedToday;
   const off = a.enabled === false;
-  return '<button class="go" data-one="doubao|' + id + '|0"'
+  const goLabel = a.autoClaim ? (off ? '停用' : signed ? '已签' : '签到') : (off ? '停用' : '查询');
+  return '<button class="go" data-one="doubao|' + id + '|0" aria-label="' + goLabel + '"'
     + (signed || off ? ' disabled title="' + (off ? '账号已停用，请先启用' : '今日已完成，点「重签」可强制再查一次') + '"' : '')
-    + '>' + ICON_CHECK + '<span class="op-t">' + (a.autoClaim ? (off ? '停用' : signed ? '已签' : '签到') : (off ? '停用' : '查询')) + '</span></button>'
-    + (a.autoClaim ? '<button class="re" data-one="doubao|' + id + '|1"'
+    + '>' + ICON_CHECK + '<span class="op-t">' + goLabel + '</span></button>'
+    + (a.autoClaim ? '<button class="re" data-one="doubao|' + id + '|1" aria-label="重签"'
       + (off ? ' disabled title="账号已停用，请先启用"' : ' title="忽略今日已签重新查询；今天已尝试领取则不会重复提交"')
       + '>' + ICON_REFRESH + '<span class="op-t">重签</span></button>' : '')
-    + '<button data-cookie="' + id + '" title="更新 Cookie">' + ICON_COOKIE + '<span class="op-t">Cookie</span></button>'
-    + '<button data-mode="' + id + '" data-on="' + (a.autoClaim ? '1' : '0') + '" title="切换自动领取">'
+    + '<button data-cookie="' + id + '" title="更新 Cookie" aria-label="更新 Cookie">' + ICON_COOKIE + '<span class="op-t">Cookie</span></button>'
+    + '<button data-mode="' + id + '" data-on="' + (a.autoClaim ? '1' : '0') + '" title="切换自动领取" aria-label="' + (a.autoClaim ? '自动领取已开启，点击切换' : '自动领取已关闭，点击切换') + '">'
       + ICON_TOGGLE + '<span class="op-t">' + (a.autoClaim ? '自动：开' : '自动：关') + '</span></button>'
-    + '<button data-bal="doubao|' + id + '" title="查询活动里带的最新余额（只读，不会领取）">' + ICON_BAL + '<span class="op-t">查余额</span></button>'
-    + '<button data-info="doubao|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '<span class="op-t">信息</span></button>'
+    + '<button data-bal="doubao|' + id + '" title="查询活动里带的最新余额（只读，不会领取）" aria-label="查余额">' + ICON_BAL + '<span class="op-t">查余额</span></button>'
+    + '<button data-info="doubao|' + id + '" title="查看积分/连签/累计等账户信息" aria-label="账户信息">' + ICON_INFO + '<span class="op-t">信息</span></button>'
     + '<button data-more="doubao|' + id + '" title="更多操作（含删除，触屏/键盘可用）" aria-label="更多操作">⋯</button>';
 }
 
@@ -12119,7 +12117,7 @@ function opsHtml(p, a){
   const signed = !!a.signedToday;
   const off = a.enabled === false;
   const machine = p === 'qoder'
-    ? '<button data-machine="' + id + '"' + (a.machine && a.machine.configured && !a.machine.own ? ' class="shared"' : '')
+    ? '<button data-machine="' + id + '" aria-label="设备身份"' + (a.machine && a.machine.configured && !a.machine.own ? ' class="shared"' : '')
       + ' title="' + (a.machine && a.machine.own
         ? '这个账号有自己的设备身份，点这里查看或修改'
         : a.machine && a.machine.configured
@@ -12135,14 +12133,15 @@ function opsHtml(p, a){
       : p === 'mm'
         ? '刷新今日签到状态与连签（MiniMax Code 没有余额接口）'
         : '查询平台最新余额（只读，不会签到）';
-  return '<button class="go" data-one="' + p + '|' + id + '|0"'
+  const goLabel = off ? '停用' : signed ? '已签' : '签到';
+  return '<button class="go" data-one="' + p + '|' + id + '|0" aria-label="' + goLabel + '"'
     + (signed || off ? ' disabled title="' + (off ? '账号已停用，请先启用' : '今日已签，点「重签」可强制再提交一次') + '"' : ' title="只签这个账号，已签会跳过"')
-    + '>' + ICON_CHECK + '<span class="op-t">' + (off ? '停用' : signed ? '已签' : '签到') + '</span></button>'
-    + '<button class="re" data-one="' + p + '|' + id + '|1"'
+    + '>' + ICON_CHECK + '<span class="op-t">' + goLabel + '</span></button>'
+    + '<button class="re" data-one="' + p + '|' + id + '|1" aria-label="重签"'
     + (off ? ' disabled title="账号已停用，请先启用"' : ' title="忽略今日已签，重新提交一次"') + '>' + ICON_REFRESH + '<span class="op-t">重签</span></button>'
     + machine
-    + '<button data-bal="' + p + '|' + id + '" title="' + balTitle + '">' + ICON_BAL + '<span class="op-t">' + balText + '</span></button>'
-    + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息">' + ICON_INFO + '<span class="op-t">信息</span></button>'
+    + '<button data-bal="' + p + '|' + id + '" title="' + balTitle + '" aria-label="' + balText + '">' + ICON_BAL + '<span class="op-t">' + balText + '</span></button>'
+    + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息" aria-label="账户信息">' + ICON_INFO + '<span class="op-t">信息</span></button>'
     + '<button data-more="' + p + '|' + id + '" title="更多操作（含删除，触屏/键盘可用）" aria-label="更多操作">⋯</button>';
 }
 
@@ -13295,13 +13294,14 @@ function statRank(accs){
     + '</tr></thead><tbody>'
     + shown.map(function(a){
         const pct = a.points > 0 ? Math.max(2, Math.round(a.points / max * 100)) : 0;
+        const pKey = PLATFORM_KEYS.indexOf(a.platform) >= 0 ? a.platform : 'trae';
         return '<tr>'
           + '<td><span class="p">' + esc(a.label) + '</span></td>'
-          + '<td><span class="tag t-idle">' + (API_URL.name[a.platform] || a.platform) + '</span></td>'
+          + '<td><span class="tag t-idle">' + esc(API_URL.name[a.platform] || a.platform) + '</span></td>'
           + '<td class="p">' + fmtNum(a.points) + '</td>'
-          + '<td class="bar-cell"><div class="bar"><i style="width:' + pct + '%;background:var(--c-' + a.platform + ')"></i></div></td>'
-          + '<td>' + a.okDays + '</td>'
-          + '<td' + (a.failDays > 0 ? ' class="fr"' : '') + '>' + a.failDays + '</td>'
+          + '<td class="bar-cell"><div class="bar"><svg class="bar-svg" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect x="0" y="0" width="' + pct + '" height="6" rx="3" class="bar-fill-' + pKey + '"/></svg></div></td>'
+          + '<td>' + esc(a.okDays) + '</td>'
+          + '<td' + (a.failDays > 0 ? ' class="fr"' : '') + '>' + esc(a.failDays) + '</td>'
           + '</tr>';
       }).join('') + '</tbody></table>';
   if(sorted.length > 8){
@@ -14227,10 +14227,10 @@ $('#statExport').onclick = function(){
     '合计', '成功', '失败',
     ...keys.map(function(k){ return names[k] + '失败'; }),
   ].join(',')];
-  // 防止 CSV 公式注入：以 = + - @ 开头的单元格前加单引号
+  // 防止 CSV 公式注入：以 = + - @ \t \r 开头的单元格前加单引号
   const csvCell = function(v){
     let s = String(v == null ? '' : v);
-    if(/^[=+\-@]/.test(s)) s = "'" + s;
+    if(/^[=+\-@\\t\\r]/.test(s)) s = "'" + s;
     return '"' + s.replace(/"/g, '""') + '"';
   };
   d.days.forEach(function(r){
@@ -16427,7 +16427,7 @@ const PAGE_HTML = `<!DOCTYPE html>
             </div>
             <div class="side-sep"></div>
             <label class="db-lab" for="dbCookie">手动粘贴 Cookie</label>
-            <textarea class="db-cookie" id="dbCookie" placeholder="从 www.doubao.com/chat/ 的 Network 里复制完整 Cookie；必须包含 sessionid 或 sessionid_ss" spellcheck="false"></textarea>
+            <textarea class="db-cookie" id="dbCookie" placeholder="从 www.doubao.com/chat/ 的 Network 里复制完整 Cookie；必须包含 sessionid 或 sessionid_ss" spellcheck="false" autocomplete="off"></textarea>
             <button class="block mt8" id="dbAdd">粘贴 Cookie 添加</button>
             <div class="err" id="dbAddMsg"></div>
             <div class="side-note">手机号验证码登录走官方 passport 协议（纯 HTTP）：Worker 自动取 CSRF、签名并发送验证码，验证后跟随跳转收集完整 Cookie；若触发图形滑块、零信任环境校验或强制扫码，会提示改用下方扫码登录。扫码登录同样是 passport 纯 HTTP 协议，作为短信登录的备选。签到请求按豆包电脑版 2.36.x 的 aid / 版本号 / 设备号 / SamanthaDoubao UA 对齐；710010702 多为开放窗口未到或风控，会节流后重试；飞书企业号可能不参与活动。</div>
@@ -16734,7 +16734,7 @@ const PAGE_HTML = `<!DOCTYPE html>
               <option value="cn">国内版（桌面端环境号 0）</option>
             </select>
           </div>
-          <div class="nv-row"><span>Token</span><input id="qdMachineToken" placeholder="machineToken" autocomplete="off" spellcheck="false"></div>
+          <div class="nv-row"><span>Token</span><input id="qdMachineToken" type="password" placeholder="machineToken" autocomplete="new-password" spellcheck="false"></div>
           <div class="nv-row"><span>Type</span><input id="qdMachineType" placeholder="machineType" autocomplete="off" spellcheck="false"></div>
           <div class="nv-row"><span>Code</span><input id="qdMachineCode" placeholder="machineCode（可选）" autocomplete="off" spellcheck="false"></div>
           <div class="nv-row"><span>MID</span><input id="qdMachineId" placeholder="auth.machine-id（可选）" autocomplete="off" spellcheck="false"></div>
