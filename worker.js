@@ -14709,10 +14709,18 @@ $('#backupImport').onclick = function(){
 };
 
 /* 主密钥迁移：先 dryRun 预览数量，确认后再真正写回 */
-function rekeyTotal(r){
-  let n = Number((r.notify || {}).migrated || 0);
-  Object.keys(r.platforms || {}).forEach(function(k){ n += Number((r.platforms[k] || {}).migrated || 0); });
+function rekeyStats(r){
+  const n = { migrated: Number((r.notify || {}).migrated || 0), busy: Number((r.notify || {}).busy || 0), failed: Number((r.notify || {}).failed || 0) };
+  Object.keys(r.platforms || {}).forEach(function(k){
+    const st = r.platforms[k] || {};
+    n.migrated += Number(st.migrated || 0);
+    n.busy += Number(st.busy || 0);
+    n.failed += Number(st.failed || 0);
+  });
   return n;
+}
+function rekeyTotal(r){
+  return rekeyStats(r).migrated;
 }
 $('#rekeyBtn').onclick = function(){
   const btn = this;
@@ -14720,15 +14728,29 @@ $('#rekeyBtn').onclick = function(){
   backupMessage('正在预览迁移范围…');
   api('/api/maintenance/rekey', { method:'POST', body: JSON.stringify({ confirm:'REKEY', dryRun:true }), timeout:120000 })
     .then(function(r){
-      const n = rekeyTotal(r);
+      const st = rekeyStats(r);
       btn.disabled = false;
-      if(!n){ backupMessage('没有需要迁移的账号（全部已是新密钥）'); return; }
-      uiConfirm('将把 ' + n + ' 条记录从旧密钥迁移到新密钥。\\n迁移完成后可删除 MASTER_KEY_OLD。确定继续？', function(){
+      if(!st.migrated){
+        if(st.failed > 0 || st.busy > 0){
+          backupMessage('预览发现 ' + st.busy + ' 条繁忙、' + st.failed + ' 条读取失败，请勿删除 MASTER_KEY_OLD，请检查错误后重试');
+        } else {
+          backupMessage('没有需要迁移的账号（全部已是新密钥）');
+        }
+        return;
+      }
+      uiConfirm('将把 ' + st.migrated + ' 条记录从旧密钥迁移到新密钥。\\n仅在全部成功（无繁忙/失败）后再删除 MASTER_KEY_OLD。确定继续？', function(){
         btn.disabled = true;
         backupMessage('迁移中…');
         api('/api/maintenance/rekey', { method:'POST', body: JSON.stringify({ confirm:'REKEY', dryRun:false }), timeout:120000 })
           .then(function(r2){
-            backupMessage('已迁移 ' + rekeyTotal(r2) + ' 条记录到新密钥，现在可以删除 MASTER_KEY_OLD');
+            const st2 = rekeyStats(r2);
+            const errs = Array.isArray(r2.errors) ? r2.errors : [];
+            if(st2.busy > 0 || st2.failed > 0 || errs.length > 0){
+              const tail = errs.length ? '（首条错误：' + String(errs[0].error || errs[0]).slice(0, 80) + '）' : '';
+              backupMessage('已迁移 ' + st2.migrated + ' 条，但仍有 ' + st2.busy + ' 条繁忙、' + st2.failed + ' 条失败，请勿删除 MASTER_KEY_OLD，稍后重试' + tail);
+            } else {
+              backupMessage('已迁移 ' + st2.migrated + ' 条记录到新密钥，现在可以删除 MASTER_KEY_OLD');
+            }
             return loadAll();
           })
           .catch(function(e){ backupMessage('迁移失败：' + String(e.message || e)); })
