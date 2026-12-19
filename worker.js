@@ -11107,9 +11107,18 @@ const PAGE_CSS = `
   .list .pen svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2;
                  stroke-linecap:round;stroke-linejoin:round}
   .list .pen:hover,.list .pen:focus-visible{color:var(--txt);border-color:var(--line);background:var(--surface)}
-  .list .lab-edit{font:inherit;font-weight:550;font-size:var(--fs-sm);padding:4px 8px;width:auto;min-width:130px;
-                  max-width:210px;border:1px solid var(--txt);border-radius:6px;background:var(--surface);
+  .list .lab-edit-wrap{display:inline-flex;align-items:center;gap:4px;max-width:100%;flex-wrap:nowrap}
+  .list .lab-edit{font:inherit;font-weight:550;font-size:var(--fs-sm);padding:4px 8px;width:auto;min-width:110px;
+                  max-width:190px;flex:1 1 auto;border:1px solid var(--txt);border-radius:6px;background:var(--surface);
                   color:var(--txt);box-shadow:0 0 0 3px var(--ring);outline:none}
+  .list .lab-btn{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;
+                 flex:0 0 auto;border-radius:6px;font-size:var(--fs-sm);line-height:1;border:1px solid var(--line);
+                 background:var(--surface);color:var(--dim);cursor:pointer;box-shadow:none}
+  .list .lab-btn:hover,.list .lab-btn:focus-visible{background:var(--muted);color:var(--txt)}
+  .list .lab-btn.lab-ok{color:var(--ok);border-color:var(--ok)}
+  .list .lab-btn.lab-ok:hover,.list .lab-btn.lab-ok:focus-visible{background:var(--ok-bg);color:var(--ok)}
+  .list .lab-btn.lab-cancel{color:var(--bad)}
+  .list .lab-btn.lab-cancel:hover,.list .lab-btn.lab-cancel:focus-visible{background:var(--bad-bg);color:var(--bad)}
   .list .thint{color:var(--dim);font-size:var(--fs-xs);margin:0;padding:0 18px 16px}
   .sort-sel{display:none;flex:0 0 auto;height:34px;font-size:var(--fs-xs);max-width:46%}
   .list-count{color:var(--dim);font-size:var(--fs-xs);white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -11543,6 +11552,7 @@ const PAGE_CSS = `
     .list .lab-edit,
     .header-search input{font-size:16px}
     .list table button{min-height:44px;padding:0 12px}
+    .list .lab-btn{min-width:38px;min-height:38px;padding:0}
     .pager button,.list .pen,.broken-item button{min-width:44px;min-height:44px}
     .ctx-item{height:44px}
     .icon-btn{width:44px;height:44px}
@@ -11907,8 +11917,8 @@ function logout(msg, notifyServer){
   // 换账号登录时不能沿用上一个账号的乐观签到状态/迁移标记
   recentSign.clear();
   traeBackfilled.clear();
-  if(typeof pendingAdded !== 'undefined') Object.keys(pendingAdded).forEach(function(k){ delete pendingAdded[k]; });
-  if(typeof pendingRenames !== 'undefined') Object.keys(pendingRenames).forEach(function(k){ delete pendingRenames[k]; });
+  if(typeof pendingAdded !== 'undefined') Object.keys(pendingAdded).forEach(function(k){ if(pendingAdded[k] && pendingAdded[k].clear) pendingAdded[k].clear(); });
+  if(typeof pendingRenames !== 'undefined') Object.keys(pendingRenames).forEach(function(k){ if(pendingRenames[k] && pendingRenames[k].clear) pendingRenames[k].clear(); });
   nvReady = false;
   for(const k in loadSeq) loadSeq[k] = 0;
   for(const k in listSearch) listSearch[k] = '';
@@ -12292,7 +12302,7 @@ function labCellHtml(p, id, label, extra){
     + '</button></span>';
 }
 
-/* 就地改名：把单元格换成输入框，回车/失焦保存，Esc 放弃 */
+/* 就地改名：显示输入框与 ✓/✗ 按钮，回车/点 ✓ 乐观更新并提交，Esc/点 ✗ 取消 */
 function startRename(el){
   const td = el.closest('td');
   if(!td || td.querySelector('.lab-edit')) return;
@@ -12303,9 +12313,14 @@ function startRename(el){
   const extra = wrap ? Array.prototype.filter.call(wrap.children, function(n){
     return !n.classList.contains('lab') && !n.classList.contains('pen');
   }).map(function(n){ return n.outerHTML; }).join('') : '';
-  td.innerHTML = '<input class="lab-edit" maxlength="40" aria-label="备注" ' +
-                 'title="回车保存，Esc 取消" value="' + esc(old) + '">';
+  td.innerHTML = '<div class="lab-edit-wrap">'
+               + '<input class="lab-edit" maxlength="40" aria-label="备注" title="回车保存，Esc 取消" value="' + esc(old) + '">'
+               + '<button type="button" class="lab-btn lab-ok" aria-label="保存备注" title="保存（Enter）">✓</button>'
+               + '<button type="button" class="lab-btn lab-cancel" aria-label="取消修改" title="取消（Esc）">✕</button>'
+               + '</div>';
   const input = td.querySelector('.lab-edit');
+  const okBtn = td.querySelector('.lab-ok');
+  const cancelBtn = td.querySelector('.lab-cancel');
   input.focus();
   input.select();
 
@@ -12316,17 +12331,34 @@ function startRename(el){
     done = true;
     const v = input.value.trim();
     if(!save || !v || v === old){ restore(); return; }
-    input.disabled = true;
+    // 先乐观更新界面（避免等 KV 锁往返让用户以为没反应）；失败时回滚并明确提示
+    const myEpoch = sessionEpoch;
+    applyRenameLocal(p, id, v);
     const url = API_URL.rename[p];
     api(url, { method:'POST', body: JSON.stringify({ id:id, label:v }) })
-      .then(function(){ applyRenameLocal(p, id, v); })
-      .catch(function(e){ showErr(p, e); restore(); });
+      .then(function(){
+        if(myEpoch !== sessionEpoch) return;
+        toast('备注已更新');
+      })
+      .catch(function(e){
+        if(myEpoch !== sessionEpoch) return;
+        if(pendingRenames[p] && pendingRenames[p].get(String(id)) && pendingRenames[p].get(String(id)).label === v){
+          pendingRenames[p].delete(String(id));
+        }
+        applyRenameLocal(p, id, old);
+        showErr(p, e);
+        toast('备注保存失败：' + String((e && e.message) || e));
+      });
   }
   input.addEventListener('keydown', function(ev){
+    if(ev.isComposing || ev.keyCode === 229) return;
     if(ev.key === 'Enter'){ ev.preventDefault(); finish(true); }
     else if(ev.key === 'Escape'){ ev.preventDefault(); finish(false); }
   });
-  input.addEventListener('blur', function(){ finish(true); });
+  okBtn.addEventListener('mousedown', function(ev){ ev.preventDefault(); });
+  cancelBtn.addEventListener('mousedown', function(ev){ ev.preventDefault(); });
+  okBtn.addEventListener('click', function(ev){ ev.preventDefault(); ev.stopPropagation(); finish(true); });
+  cancelBtn.addEventListener('click', function(ev){ ev.preventDefault(); ev.stopPropagation(); finish(false); });
 }
 
 /* 行内事件统一委托到 document：列表重渲染不再逐行重新绑定，账号多时也不会积累监听器 */
