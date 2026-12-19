@@ -6,7 +6,7 @@ import { FAIL_STATES, STAT_OK_STATES, STAT_TTL, mergeFailStreak, mergeStatState 
 import { invalidateStatsCache } from './stats-cache.js';
 import { _openRecordWithKeys, _sealRecord, oldMasterKeys } from '../lib/crypto.js';
 import { _enc, b64urlEncode, bjDay, randomHex } from '../lib/encoding.js';
-import { json, readBody } from '../lib/http.js';
+import { json, readBody, readResponseTextBounded } from '../lib/http.js';
 import { friendlyError, logEvent, recordMetric } from '../lib/log.js';
 import { fetchWithTimeout, runBatchSize, runBatchTimeoutMs, runBudgetMs, runParentSubreqBudget, runPool, selfFetchImpl, withKvLock } from '../lib/runtime.js';
 
@@ -379,12 +379,12 @@ function makePlatformKit(spec) {
     const size = () => _enc.encode(JSON.stringify(meta)).length;
     if (size() > 1000) meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
     if (size() > 1000) meta = { ...meta, lastMsg: '' };
-    if (size() > 1024) meta = undefined;
+    if (size() > 1000) meta = undefined;
     // 封印（HKDF + AES-GCM）期间可能有人删了这个账号：写回前再确认一次，
     // 把「读 tombstone → 封印 → 写回」的窗口收窄到最后一次读。
     if (await isDeleted(env, acct.id)) return false;
     try {
-      await kv(env).put(key, text, { metadata: meta });
+      await kv(env).put(key, text, meta ? { metadata: meta } : undefined);
     } catch (e) {
       logEvent(env, 'error', 'account.persist_failed', {
         platform,
@@ -591,9 +591,11 @@ function makePlatformKit(spec) {
    * 分片自请求：一次最多处理 RUN_BATCH_SIZE 个账号，让子调用各自拥有独立配额。
    * 父调用只为每个分片花 1 个子请求，账号数再多也不会先把自己的配额打满。
    */
-  async function selfRunBatch(origin, env, ids, force) {
+  async function selfRunBatch(origin, env, ids, force, deadline = 0) {
     const path = selfPrefix + '/api/run-batch';
-    const bodyText = JSON.stringify({ ids, force, stats: false });
+    const remMs = deadline && Number.isFinite(deadline) ? Math.max(5000, deadline - Date.now()) : runBatchTimeoutMs(env);
+    const timeoutMs = Math.min(runBatchTimeoutMs(env), remMs);
+    const bodyText = JSON.stringify({ ids, force, stats: false, ...(deadline ? { deadline } : {}) });
     const token = await signSelfToken(env, 'POST', path, bodyText, 60000, origin);
     if (!token) throw new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
     const res = await fetchWithTimeout(
@@ -603,12 +605,13 @@ function makePlatformKit(spec) {
         headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
         body: bodyText,
       },
-      runBatchTimeoutMs(env),
+      timeoutMs,
       selfFetchImpl(env)
     );
     let data = null;
     try {
-      data = await res.json();
+      const text = await readResponseTextBounded(res, 1024 * 1024);
+      data = text ? JSON.parse(text) : null;
     } catch {
       logEvent(env, 'warn', 'self_request.bad_json', { platform, status: res.status });
     }
@@ -684,7 +687,12 @@ function makePlatformKit(spec) {
     const ignoredIds = all.slice(limit);
     if (!ids.length) return json({ error: '缺少 ids' }, 400);
     const force = body.force === true || body.force === 1 || body.force === '1';
-    const results = await runIdsLocally(env, ids, force, Date.now() + runBatchTimeoutMs(env));
+    const bodyDeadline = Number(body.deadline);
+    const localDeadline = Date.now() + runBatchTimeoutMs(env);
+    const effectiveDeadline = Number.isFinite(bodyDeadline) && bodyDeadline > 0
+      ? Math.min(localDeadline, bodyDeadline)
+      : localDeadline;
+    const results = await runIdsLocally(env, ids, force, effectiveDeadline);
     if (body.stats !== false) await recordStats(env, results);
     return json({ results, ...(ignoredIds.length ? { ignoredIds } : {}) });
   }
@@ -734,7 +742,7 @@ function makePlatformKit(spec) {
       if (sharedBudget) sharedBudget.remaining--;
       dispatched++;
       try {
-        const got = await selfRunBatch(origin, env, ids, force);
+        const got = await selfRunBatch(origin, env, ids, force, deadline);
         const byId = new Map(got.map((r) => [String(r && r.id), r]));
         return chunk.map((meta) => byId.get(meta.id) || {
           id: meta.id,

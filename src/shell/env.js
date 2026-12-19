@@ -2,6 +2,7 @@
  * 外壳：绑定适配（KV 前缀隔离）/ 平台模块清单 / 全局启停
  */
 import { trustedCtx } from '../core/auth.js';
+import { ROOT_KV } from '../core/stats-cache.js';
 import { PLATFORM_KEYS } from '../config/platforms.js';
 import { friendlyError } from '../lib/log.js';
 import { Doubao } from '../platforms/doubao.js';
@@ -30,10 +31,10 @@ async function kvRetry(fn) {
   try {
     return await fn();
   } catch (e) {
-    const msg = String(e.message || e);
-    // 大小写不敏感，并覆盖 429/限流措辞；同一个键每秒只能写一次，等 1 秒再重试
-    if (/too many requests|rate.?limit|429|internal error/i.test(msg)) {
-      await new Promise((r) => setTimeout(r, 1000));
+    const msg = String((e && e.message) || e);
+    // 大小写不敏感，并覆盖 429/限流措辞；同一个键每秒只能写一次，加随机抖动避免重试风暴
+    if (/too many requests|rate.?limit|\b429\b|internal error/i.test(msg)) {
+      await new Promise((r) => setTimeout(r, 1000 + Math.floor(Math.random() * 250)));
       return await fn();
     }
     throw e;
@@ -75,10 +76,10 @@ function kvFor(env, prefix) {
   return missingKV('未绑定 KV：请给 Worker 添加一个 KV 命名空间，变量名填 KV');
 }
 
-function traeEnv(env) {
+/** 通用模块环境变量适配器：仅透传 ROOT_KV 符号作缓存隔离键，不暴露未加前缀的 KV */
+function commonModuleEnv(env) {
   return {
-    TRAE_KV: kvFor(env, 'trae:'),
-    TRAE_MASTER_KEY: env.MASTER_KEY,
+    [ROOT_KV]: env.KV,
     MASTER_KEY_OLD: env.MASTER_KEY_OLD,
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
@@ -96,22 +97,19 @@ function traeEnv(env) {
   };
 }
 
+function traeEnv(env) {
+  return {
+    TRAE_KV: kvFor(env, 'trae:'),
+    TRAE_MASTER_KEY: env.MASTER_KEY,
+    ...commonModuleEnv(env),
+  };
+}
+
 function wbEnv(env) {
   return {
     WB_KV: kvFor(env, 'wb:'),
     WB_MASTER_KEY: env.MASTER_KEY,
-    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
-    ADMIN_TOKEN: env.ADMIN_TOKEN,
-    CRON_SECRET: env.CRON_SECRET,
-    INTERNAL_SECRET: env.INTERNAL_SECRET,
-    SESSION_SECRET: env.SESSION_SECRET,
-    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
-    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
-    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
-    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
-    LOG_LEVEL: env.LOG_LEVEL,
-    METRICS: env.METRICS,
-    SELF: env.SELF,
+    ...commonModuleEnv(env),
   };
 }
 
@@ -119,18 +117,7 @@ function qoderEnv(env) {
   return {
     QODER_KV: kvFor(env, 'qoder:'),
     QODER_MASTER_KEY: env.MASTER_KEY,
-    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
-    ADMIN_TOKEN: env.ADMIN_TOKEN,
-    CRON_SECRET: env.CRON_SECRET,
-    INTERNAL_SECRET: env.INTERNAL_SECRET,
-    SESSION_SECRET: env.SESSION_SECRET,
-    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
-    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
-    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
-    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
-    LOG_LEVEL: env.LOG_LEVEL,
-    METRICS: env.METRICS,
-    SELF: env.SELF,
+    ...commonModuleEnv(env),
     // 设备身份（可选）：让请求来自一台真实客户端。国际版必需，国内版不校验。
     // 由本机 Qoder 客户端 / qodercli 的 runtime-info 组件生成，Worker 造不出来。
     // 两个地区用各自客户端生成的身份；带 _INTL / _CN 的优先，未配置时回落到通用名。
@@ -161,18 +148,7 @@ function doubaoEnv(env) {
   return {
     DOUBAO_KV: kvFor(env, 'doubao:'),
     DOUBAO_MASTER_KEY: env.MASTER_KEY,
-    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
-    ADMIN_TOKEN: env.ADMIN_TOKEN,
-    CRON_SECRET: env.CRON_SECRET,
-    INTERNAL_SECRET: env.INTERNAL_SECRET,
-    SESSION_SECRET: env.SESSION_SECRET,
-    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
-    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
-    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
-    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
-    LOG_LEVEL: env.LOG_LEVEL,
-    METRICS: env.METRICS,
-    SELF: env.SELF,
+    ...commonModuleEnv(env),
   };
 }
 const PLATFORM_RUNTIME = {
@@ -187,18 +163,7 @@ function mmEnv(env) {
   return {
     MM_KV: kvFor(env, 'mm:'),
     MM_MASTER_KEY: env.MASTER_KEY,
-    MASTER_KEY_OLD: env.MASTER_KEY_OLD,
-    ADMIN_TOKEN: env.ADMIN_TOKEN,
-    CRON_SECRET: env.CRON_SECRET,
-    INTERNAL_SECRET: env.INTERNAL_SECRET,
-    SESSION_SECRET: env.SESSION_SECRET,
-    RUN_BUDGET_MS: env.RUN_BUDGET_MS,
-    RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
-    RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
-    RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
-    LOG_LEVEL: env.LOG_LEVEL,
-    METRICS: env.METRICS,
-    SELF: env.SELF,
+    ...commonModuleEnv(env),
     MINIMAX_DESKTOP_VERSION: env.MINIMAX_DESKTOP_VERSION,
   };
 }

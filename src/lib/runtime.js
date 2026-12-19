@@ -39,16 +39,15 @@ function runBudgetMs(env) {
 }
 
 /**
- * 一次自请求最多处理几个账号。
- * 子调用各自拥有独立的 50 子请求配额，所以分片大小要看「每账号请求数 × 账号数」：
- *   Trae 走 checked 路径是 status → 签到前余额 → claim → status → 签到后余额
- *   （必要时再查一次）共 5~8 个，刷新令牌再加 1~3 个，5xx 还会重试一次，
- *   所以 Trae 默认 4 个；WorkBuddy / Qoder / 豆包请求数少，保持 6 个。
+ * 批量签到每个分片包含几个账号：
+ *   Trae 单账号最多 12 次 HTTP/KV 操作，默认 4 个；
+ *   WorkBuddy 国际版与 MiniMax 国内版单账号请求较多，默认 3 个；
+ *   Qoder / 豆包保持 6 个。
  * 父调用只为每个分片花 1 个子请求，账号多时不会把父调用的配额打满。
- * 可用 RUN_BATCH_SIZE（全局）或 RUN_BATCH_SIZE_BY_PLATFORM='{"trae":4,"wb":8}' 覆盖。
+ * 可用 RUN_BATCH_SIZE（全局）或 RUN_BATCH_SIZE_BY_PLATFORM='{"trae":4,"wb":3}' 覆盖。
  */
 const RUN_BATCH_SIZE = 6;
-const RUN_BATCH_SIZE_DEFAULT = { trae: 4 };
+const RUN_BATCH_SIZE_DEFAULT = { trae: 4, wb: 3, mm: 3 };
 function runBatchSize(env, platform) {
   let n = Number(env && env.RUN_BATCH_SIZE);
   if (platform && env && env.RUN_BATCH_SIZE_BY_PLATFORM) {

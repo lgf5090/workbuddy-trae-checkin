@@ -84,9 +84,10 @@ async function verifySelfToken(env, request) {
   // best-effort（KV 最终一致），读失败不阻塞自请求。
   if (env && env.KV) {
     const usedKey = 'self:used:' + parts[1] + ':' + String(parts[2]).slice(0, 32);
+    const replayTtl = Math.max(60, Math.ceil((exp - Date.now()) / 1000) + 30);
     try {
       if (await env.KV.get(usedKey)) return false;
-      await env.KV.put(usedKey, '1', { expirationTtl: 120 });
+      await env.KV.put(usedKey, '1', { expirationTtl: replayTtl });
     } catch { /* KV 异常时保持可用 */ }
   }
   return true;
@@ -458,9 +459,9 @@ async function guardAdmin(request, env, { allowInternal = false } = {}) {
   if (!internalToken && !sessionToken) {
     return { ok: false, res: json({ error: '登录已失效，请重新登录' }, 401) };
   }
-  // 内部令牌校验的是与登录相同的秘密：失败必须进入同一个失败桶并消耗边缘限流，
-  // 否则 run-one / run-batch 这 8 个入口就是不计数的爆破通道（审计第 6 条）。
-  if (internalToken) {
+  // 只有路由确实允许内部令牌时，失败才计入边缘限流与失败桶
+  const checkInternal = allowInternal && Boolean(internalToken);
+  if (checkInternal) {
     const edge = await edgeLoginLimit(env, ip);
     if (edge.blocked) return { ok: false, res: json({ error: '登录尝试过多，请稍后重试' }, 429) };
   }
@@ -468,7 +469,7 @@ async function guardAdmin(request, env, { allowInternal = false } = {}) {
   if (rl.blocked) {
     return { ok: false, res: json({ error: `登录尝试过多，请 ${rl.retryAfter} 秒后重试` }, 429) };
   }
-  if (internalToken) await recordLoginFailure(env, ip);
+  if (checkInternal) await recordLoginFailure(env, ip);
   // 过期标签页/跨站请求带来的无效会话不计入密码错误桶，避免把管理员自己锁在门外。
   return { ok: false, res: json({ error: '登录已失效，请重新登录' }, 401) };
 }

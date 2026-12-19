@@ -3,7 +3,7 @@
  */
 import { effectiveVersions } from '../config/upstream.js';
 import { PLATFORM_KEYS } from '../config/platforms.js';
-import { SESSION_TTL, checkAdmin, checkLoginRate, clearLoginRate, cookieValue, edgeLoginLimit, guardAdmin, invalidateSessionDev, rateLimitIp, recordLoginFailure, requireCron, revokeSessions, safeEqual, sessionCookie, signSession, trustedCtx } from '../core/auth.js';
+import { SESSION_TTL, checkAdmin, checkLoginRate, clearLoginRate, cookieValue, edgeLoginLimit, guardAdmin, invalidateSessionDev, rateLimitIp, recordLoginFailure, requireCron, revokeSessions, safeEqual, sessionCookie, sessionFloor, signSession, trustedCtx } from '../core/auth.js';
 import { QQ_OPENID_HELPER, isEmailAddress, isPublicHttpsUrl, loadNotifyConfigStrict, notifyChannels, notifyConfigForUi, notifyManualFailure, notifyRun, openidHelperSha256, saveNotifyConfig, sendLoginAlertThrottled } from '../core/notify.js';
 import { SELF_ORIGIN_KEY, checkCrossSite, readSelfOriginValue, rememberSelfOrigin } from '../core/self-origin.js';
 import { masterKeyCandidates, oldMasterKeys } from '../lib/crypto.js';
@@ -239,6 +239,8 @@ export default {
           currentSid = String(d.sid || '');
         } catch { /* 解不出就当不知道当前会话 */ }
         const sessions = [];
+        const floor = await sessionFloor(env).catch(() => 0);
+        const now = Date.now();
         let cursor;
         try {
           do {
@@ -252,6 +254,8 @@ export default {
                 if (!raw) continue;
                 try { d = JSON.parse(raw); } catch { continue; }
               }
+              // 过滤已过期或早于全局吊销水位的会话
+              if (Number(d.exp || 0) <= now || Number(d.iat || 0) < floor) continue;
               sessions.push({ sid, iat: d.iat, exp: d.exp, ua: d.ua || '', current: sid === currentSid });
             }
             cursor = r.list_complete ? null : r.cursor;
