@@ -1226,6 +1226,7 @@ function makePlatformKit(spec) {
       }
       if (!locked.busy) {
         await recordStatOk(env, day, rows);
+        await writeStatAllDay(env, platform, day, rows).catch(() => null);
         return;
       }
       // 抢不到当天锁时不再直接丢弃：写一条按天的小 delta，由统计读取时合并。
@@ -1246,6 +1247,7 @@ function makePlatformKit(spec) {
         expirationTtl: 8 * 86400,
       });
       await recordStatOk(env, day, rows);
+      await writeStatAllDay(env, platform, day, rows).catch(() => null);
     } catch {
       /* 统计是旁路，坏了不影响签到 */
     }
@@ -10240,6 +10242,44 @@ async function readStatMonth(env, platform, month) {
   }
 }
 
+/** 写入跨平台每日聚合统计键 stat:all:YYYY-MM-DD（5 平台合为一键，读取次数降为 1/5） */
+async function writeStatAllDay(env, platform, day, rows) {
+  if (!env || !env.KV || !platform || !rows || !rows.length) return;
+  const key = 'stat:all:' + day;
+  const apply = async () => {
+    let all = {};
+    const raw = await env.KV.get(key);
+    if (raw) {
+      try { all = JSON.parse(raw) || {}; } catch { all = {}; }
+    }
+    const box = all[platform] && typeof all[platform] === 'object' ? all[platform] : {};
+    for (const r of rows) {
+      const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
+      const bal = r.credits == null ? NaN : Number(r.credits);
+      const label = String(r.label || '').slice(0, 40);
+      const prev = box[r.id];
+      const prevPt = prev ? Number(prev[1]) || 0 : 0;
+      const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
+      const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
+      box[r.id] = [
+        mergeStatState(prev ? prev[0] : '', r.state),
+        Math.max(prevPt, pt),
+        balNow == null ? prevBal : balNow,
+        label || (prev ? prev[3] || '' : ''),
+      ];
+    }
+    box.__at = Date.now();
+    all[platform] = box;
+    await env.KV.put(key, JSON.stringify(all), { expirationTtl: STAT_TTL });
+  };
+  let locked = { busy: true };
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, 80 * (1 << attempt) + Math.random() * 80));
+    locked = await withKvLock(env.KV, key, apply, 15000);
+    if (!locked.busy) break;
+  }
+}
+
 /** 新格式：stat:YYYY-MM-DD = { [id]: [state, points, balance, label], __at } */
 async function readStatDay(env, platform, day) {
   try {
@@ -10334,16 +10374,11 @@ async function buildStats(env, days) {
   }
   await Promise.all(jobs);
 
-  // 新格式按天一个键：只读请求区间内的日期；旧的整月键继续兼容。
-  // 日键写入时间按天记下来，后面 delta 判断新旧时用它，别被同月其它天的写入带偏。
+  // 优先读跨平台每日聚合键 stat:all:YYYY-MM-DD（5 平台合 1 键，读次数降为 1/5）；
+  // 没有聚合键的历史日期自动回退读旧的分平台日键，保证老数据零丢失。
   const dayAt = {};
-  const dayTasks = [];
-  for (const p of STAT_PLATFORMS) {
-    dayAt[p.key] = {};
-    for (const d of list) dayTasks.push({ platform: p.key, day: d });
-  }
-  await runPool(dayTasks, 16, async ({ platform, day }) => {
-    const bucket = await readStatDay(env, platform, day);
+  for (const p of STAT_PLATFORMS) dayAt[p.key] = {};
+  const mergeDayBucket = (platform, day, bucket) => {
     const ids = Object.keys(bucket).filter((k) => k !== '__at');
     if (!ids.length) return;
     const month = day.slice(0, 7);
@@ -10366,7 +10401,36 @@ async function buildStats(env, days) {
     }
     const at = Number(bucket.__at) || 0;
     if (at) (dayAt[platform][month] || (dayAt[platform][month] = {}))[day] = at;
+  };
+
+  const missingDays = [];
+  await runPool(list, 16, async (day) => {
+    let agg = null;
+    try {
+      const raw = await env.KV.get('stat:all:' + day);
+      if (raw) agg = JSON.parse(raw);
+    } catch { agg = null; }
+    if (agg && typeof agg === 'object') {
+      for (const p of STAT_PLATFORMS) {
+        if (agg[p.key] && typeof agg[p.key] === 'object') {
+          mergeDayBucket(p.key, day, agg[p.key]);
+        }
+      }
+      return;
+    }
+    missingDays.push(day);
   });
+
+  if (missingDays.length) {
+    const dayTasks = [];
+    for (const p of STAT_PLATFORMS) {
+      for (const d of missingDays) dayTasks.push({ platform: p.key, day: d });
+    }
+    await runPool(dayTasks, 16, async ({ platform, day }) => {
+      const bucket = await readStatDay(env, platform, day);
+      mergeDayBucket(platform, day, bucket);
+    });
+  }
 
   // 合并锁冲突时留下的 delta：积分取最大、余额缺失保留旧值、状态按时间后写覆盖
   const daySet = new Set(list);
