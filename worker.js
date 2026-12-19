@@ -1384,7 +1384,10 @@ function makePlatformKit(spec) {
     for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
     let fallbackUsed = false;
     let selfSkipped = false;
-    const parentBudget = runParentSubreqBudget(env);
+    const sharedBudget = env && env.RUN_PARENT_BUDGET && typeof env.RUN_PARENT_BUDGET === 'object'
+      ? env.RUN_PARENT_BUDGET
+      : null;
+    const parentBudget = sharedBudget ? (Number(sharedBudget.total) || runParentSubreqBudget(env)) : runParentSubreqBudget(env);
     let dispatched = 0;
 
     const grouped = await runPool(chunks, 2, async (chunk) => {
@@ -1396,7 +1399,8 @@ function makePlatformKit(spec) {
           msg: '本次运行时间预算已到，留到下一轮',
         }));
       }
-      if (dispatched >= parentBudget) {
+      const exhausted = sharedBudget ? sharedBudget.remaining <= 0 : dispatched >= parentBudget;
+      if (exhausted) {
         // 父调用的子请求预算用完了：继续发分片只会让整次调用在
         // 「Too many subrequests」里失败，剩余账号明确标记为待处理。
         logEvent(env, 'warn', 'self_request.budget', { platform, accounts: chunk.length, budget: parentBudget });
@@ -1409,6 +1413,7 @@ function makePlatformKit(spec) {
         }));
       }
       const ids = chunk.map((meta) => meta.id);
+      if (sharedBudget) sharedBudget.remaining--;
       dispatched++;
       try {
         const got = await selfRunBatch(origin, env, ids, force);
@@ -8513,15 +8518,23 @@ function expandIpv6(s) {
   return [...left, ...Array(missing).fill('0'), ...right];
 }
 
-/** 限流按 IP 聚合：IPv6 收拢到 /64，避免轮换地址后缀绕过登录失败计数 */
+/** 限流按 IP 聚合：IPv6 收拢到 /64（规范化去前导零，IPv4 映射地址还原为 IPv4），避免轮换后缀或前导零绕过 */
 function rateLimitIp(ip) {
   const s = String(ip || '').trim();
   if (!s) return '';
   if (!s.includes(':')) return s;
   const groups = expandIpv6(s);
   // 解析失败时按原值兜底，避免把不同来源错误合并到同一个键
-  if (!groups) return s + '::/64';
-  return groups.slice(0, 4).map((g) => g || '0').join(':') + '::/64';
+  if (!groups) return s.toLowerCase() + '::/64';
+  if (groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return s.toLowerCase() + '::/64';
+  const norm = groups.map((g) => parseInt(g, 16).toString(16));
+  // ::ffff:a.b.c.d（IPv4-mapped IPv6）还原成 IPv4，避免所有映射地址共用 0:0:0:0::/64 桶
+  if (norm[0] === '0' && norm[1] === '0' && norm[2] === '0' && norm[3] === '0' && norm[4] === '0' && norm[5] === 'ffff') {
+    const n1 = parseInt(norm[6], 16);
+    const n2 = parseInt(norm[7], 16);
+    return `${(n1 >> 8) & 255}.${n1 & 255}.${(n2 >> 8) & 255}.${n2 & 255}`;
+  }
+  return norm.slice(0, 4).join(':') + '::/64';
 }
 
 async function checkLoginRate(env, ip) {
@@ -8693,7 +8706,7 @@ function repath(request, path) {
 }
 
 /** 以内部请求的方式驱动某个平台的 /api/run，拿到它的汇总；deadline 为整轮共享截止时间 */
-async function runPlatform(mod, env, origin, force, deadline = 0, ctx = null) {
+async function runPlatform(mod, env, origin, force, deadline = 0, ctx = null, sharedBudget = null) {
   // origin 缺失（刚部署、还没人登录过）时用占位域名走模块内部逻辑；
   // 模块里的自请求会失败并降级为直接执行，不会因为拿不到域名整批失败。
   const base = String(origin || '').trim() || 'http://internal';
@@ -8703,7 +8716,8 @@ async function runPlatform(mod, env, origin, force, deadline = 0, ctx = null) {
     headers: { 'Content-Type': 'application/json' },
     body: '{}',
   });
-  const runEnv = deadline ? { ...env, RUN_DEADLINE: deadline } : env;
+  let runEnv = deadline ? { ...env, RUN_DEADLINE: deadline } : env;
+  if (sharedBudget) runEnv = { ...runEnv, RUN_PARENT_BUDGET: sharedBudget };
   const res = await mod.fetch(req, runEnv, trustedCtx(ctx));
   const data = await res.json().catch(() => ({ error: 'HTTP ' + res.status }));
   return data;
@@ -9096,7 +9110,7 @@ function cronPlatforms(env, cron) {
  * Cloudflare Cron Trigger 与外部 /cron 共用的一轮运行。
  * 结果写进 system:cron:last（/api/version 与统计页可见），调用方用 waitUntil 承接。
  */
-async function runCronJob(env, cron, ctx = null) {
+async function runCronJob(env, cron, ctx = null, opts = {}) {
   const startedAt = Date.now();
   logEvent(env, 'info', 'cron.start', { cron });
   try {
@@ -9115,7 +9129,9 @@ async function runCronJob(env, cron, ctx = null) {
     const keys = cronPlatforms(env, cron);
     const selfReady = !!(origin || (env.SELF && typeof env.SELF.fetch === 'function'));
     if (!selfReady) logEvent(env, 'warn', 'cron.no_self_origin', { cron });
-    const result = await runAll(env, origin, false, keys, { deadline: startedAt + runBudgetMs(env), ctx });
+    const rawDl = Number(opts && opts.deadline);
+    const deadline = Number.isFinite(rawDl) && rawDl > 0 ? Math.min(startedAt + runBudgetMs(env), rawDl) : startedAt + runBudgetMs(env);
+    const result = await runAll(env, origin, false, keys, { deadline, ctx });
     const elapsed = Date.now() - startedAt;
     const notifyErrors = (result.notifyError && result.notifyError.length) || 0;
     logEvent(env, 'info', 'cron.done', {
@@ -9164,16 +9180,18 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
   const out = {};
   const all = platformModules(env);
   const picked = keys ? all.filter(([k]) => keys.includes(k)) : all;
-  // 整轮共享一个截止时间：所有平台都不能超过它（而不是每个平台重新计 240s）。
+  // 整轮共享一个截止时间与父子请求预算：避免 5 个平台各自计满预算触发 Too many subrequests。
   const rawDeadline = Number(opts.deadline);
   const deadline = Number.isFinite(rawDeadline) && rawDeadline > 0 ? rawDeadline : Date.now() + runBudgetMs(env);
+  const parentBudgetTotal = runParentSubreqBudget(env);
+  const sharedBudget = { total: parentBudgetTotal, remaining: parentBudgetTotal };
   // 五平台并行（并发 2）：串行时最坏总时长会超过 Cron 的 15 分钟墙钟。
   const done = await runPool(picked, 2, async ([key, mod, e]) => {
     if (Date.now() >= deadline) {
       return [key, { error: '本次运行时间预算已到，留到下一轮' }];
     }
     try {
-      return [key, await runPlatform(mod, e, origin, force, deadline, opts.ctx)];
+      return [key, await runPlatform(mod, e, origin, force, deadline, opts.ctx, sharedBudget)];
     } catch (err) {
       return [key, { error: err.message || String(err) }];
     }
@@ -10268,14 +10286,14 @@ function statsCacheOf(env) {
   if (!key) return null;
   let c = _statsCaches.get(key);
   if (!c) {
-    c = { at: 0, key: '', value: null };
+    c = new Map();
     _statsCaches.set(key, c);
   }
   return c;
 }
 function invalidateStatsCache(env) {
   const c = statsCacheOf(env);
-  if (c) { c.at = 0; c.key = ''; c.value = null; }
+  if (c) c.clear();
 }
 
 async function buildStats(env, days) {
@@ -10283,8 +10301,9 @@ async function buildStats(env, days) {
   const n = Math.min(Math.max(Number(days) || 30, 1), 180);
   const cacheKey = String(n);
   const statsCache = statsCacheOf(env);
-  if (statsCache && Date.now() - statsCache.at < 120000 && statsCache.key === cacheKey && statsCache.value) {
-    return statsCache.value;
+  const hit = statsCache && statsCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 120000 && hit.value) {
+    return hit.value;
   }
   const list = dayRange(n);
   const months = Array.from(new Set(list.map((d) => d.slice(0, 7))));
@@ -10339,11 +10358,12 @@ async function buildStats(env, days) {
   });
 
   // 合并锁冲突时留下的 delta：积分取最大、余额缺失保留旧值、状态按时间后写覆盖
+  const daySet = new Set(list);
   await Promise.all(STAT_PLATFORMS.map(async (p) => {
-    const deltas = await readStatDeltas(env, p.key, new Set(list));
+    const deltas = await readStatDeltas(env, p.key, daySet);
     for (const delta of deltas) {
       const day = String(delta.day || '');
-      if (!list.includes(day)) continue;
+      if (!daySet.has(day)) continue;
       const month = day.slice(0, 7);
       if (!boxes[p.key][month]) boxes[p.key][month] = {};
       const bucket = boxes[p.key][month][day] || (boxes[p.key][month][day] = {});
@@ -10515,9 +10535,11 @@ async function buildStats(env, days) {
     generatedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
   };
   if (statsCache) {
-    statsCache.at = Date.now();
-    statsCache.key = cacheKey;
-    statsCache.value = result;
+    if (statsCache.size >= 8 && !statsCache.has(cacheKey)) {
+      const oldest = statsCache.keys().next().value;
+      if (oldest !== undefined) statsCache.delete(oldest);
+    }
+    statsCache.set(cacheKey, { at: Date.now(), value: result });
   }
   return result;
 }
@@ -16580,7 +16602,7 @@ export default {
         // 外部调度器（cron-job.org / GitHub Actions / curl）通常 30~60 秒就超时：
         // 同步跑完再返回，账号多时客户端会先断开。改成后台执行 + 立即 202，
         // 结果写进 system:cron:last，由 /api/version 与统计页查看。
-        ctx.waitUntil(runCronJob(env, 'external', ctx));
+        ctx.waitUntil(runCronJob(env, 'external', ctx, { deadline: Date.now() + Math.min(runBudgetMs(env), 25000) }));
         return json({ accepted: true }, 202);
       }
 
@@ -16914,10 +16936,11 @@ export default {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
         const force = url.searchParams.get('force') === '1';
-        // 改为后台任务 + 立即 202：同步等待几分钟容易被浏览器/代理断连并让用户误判失败
+        // 改为后台任务 + 立即 202：HTTP waitUntil 在 CF 上受约 30s 墙钟限制，
+        // 预算收拢到 25s 内，确保能在被平台强杀前落盘最终状态（完整长跑请走 Cron Trigger）
         const jobId = randomHex(8);
         const startedAt = Date.now();
-        const deadline = startedAt + runBudgetMs(env);
+        const deadline = startedAt + Math.min(runBudgetMs(env), 25000);
         if (env.KV) {
           await env.KV.put('system:job:' + jobId, JSON.stringify({
             id: jobId, status: 'running', at: startedAt, force,
