@@ -752,7 +752,7 @@ async function _openRecordWithKeys(keys, infoStr, text, aad) {
 /* 改一处五个平台一起生效。                                            */
 /* ================================================================== */
 
-const STAT_TTL = 300 * 86400;
+const STAT_TTL = 30 * 86400;
 const FAIL_STATES = new Set(['error', 'token_dead']);
 const OK_STATES = new Set(['checked', 'already']);
 /* 统计里算「这天签到了」的状态：和外壳 STAT_OK 保持一致 */
@@ -10416,7 +10416,7 @@ function invalidateStatsCache(env) {
 
 async function buildStats(env, days) {
   if (!env.KV) throw new Error('未绑定 KV：统计需要 KV 命名空间');
-  const n = Math.min(Math.max(Math.floor(Number(days)) || 30, 1), 180);
+  const n = Math.min(Math.max(Math.floor(Number(days)) || 30, 1), 30);
   const cacheKey = String(n);
   const statsCache = statsCacheOf(env);
   const cached = statsCache && statsCache.get(cacheKey);
@@ -13158,7 +13158,7 @@ function loadStats(days, force){
   box.innerHTML = '<div class="empty">统计中…</div>';
   return api('/api/stats?days=' + statDays)
     .then(function(d){
-      if(seq !== statsSeq) return; // 快速切换 7/30/90 天时丢弃过期响应
+      if(seq !== statsSeq) return; // 快速切换 7/15/30 天时丢弃过期响应
       statsKey = key; statsAt = Date.now(); renderStats(d);
     })
     .catch(function(e){
@@ -14193,7 +14193,11 @@ function topOpenModal(){
 })();
 document.querySelectorAll('#statRange button').forEach(function(b){
   b.onclick = function(){
-    document.querySelectorAll('#statRange button').forEach(function(x){ x.classList.toggle('on', x === b); });
+    document.querySelectorAll('#statRange button').forEach(function(x){
+      const on = x === b;
+      x.classList.toggle('on', on);
+      x.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
     loadStats(Number(b.dataset.days));
   };
 });
@@ -16496,10 +16500,10 @@ const PAGE_HTML = `<!DOCTYPE html>
           <p>按天汇总各平台实际到账积分、成功率与失败账号，数据只保存在你自己的 KV。</p>
         </div>
         <div class="page-actions">
-          <div class="seg" id="statRange">
-            <button type="button" data-days="7">7 天</button>
-            <button type="button" data-days="30" class="on">30 天</button>
-            <button type="button" data-days="90">90 天</button>
+          <div class="seg" id="statRange" role="group" aria-label="统计时间范围">
+            <button type="button" data-days="7" aria-pressed="false">7 天</button>
+            <button type="button" data-days="15" aria-pressed="false">15 天</button>
+            <button type="button" data-days="30" class="on" aria-pressed="true">30 天</button>
           </div>
           <button type="button" id="statExport">导出 CSV</button>
         </div>
