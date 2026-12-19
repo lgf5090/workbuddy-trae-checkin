@@ -186,6 +186,7 @@ async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}
 async function refreshTokens(refreshToken, region = REGIONS.cn, uid = '') {
   const { status, json } = await wbFetch(region, '/v2/plugin/auth/token/refresh', {
     uid,
+    retries: 0,
     headers: {
       'X-Refresh-Token': refreshToken,
       'X-Auth-Refresh-Source': 'plugin',

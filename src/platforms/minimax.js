@@ -146,9 +146,10 @@ function parseTokenResponse(body, previousRefresh = '') {
   const accessToken = str(body && body.access_token);
   const refreshToken = str(body && body.refresh_token) || previousRefresh;
   const tokenType = str(body && body.token_type).toLowerCase();
-  const expiresIn = Math.max(60, num(body && body.expires_in) || 3600);
+  const rawExpires = num(body && body.expires_in) || 3600;
+  const expiresIn = Math.min(365 * 86400, Math.max(60, rawExpires));
   const claims = jwtClaims(accessToken);
-  const rawScope = body && (body.scope != null ? body.scope : (claims.scope != null ? claims.scope : claims.scp));
+  const rawScope = (body && body.scope) || claims.scope || claims.scp;
   const scopes = Array.isArray(rawScope)
     ? rawScope.map(String)
     : (typeof rawScope === 'string' ? rawScope.split(/\s+/).filter(Boolean) : []);
@@ -334,7 +335,7 @@ async function sendRequest(req) {
 function classifyApiResponse(r) {
   if (r.status === 401 || r.status === 403) return { ok: false, auth: true, msg: 'HTTP ' + r.status };
   if (r.status === 429) return { ok: false, rate: true, msg: 'HTTP 429' };
-  if (r.status >= 500) return { ok: false, msg: 'HTTP ' + r.status };
+  if (r.status >= 500) return { ok: false, serverError: true, msg: 'HTTP ' + r.status };
   if (r.status >= 400) return { ok: false, msg: 'HTTP ' + r.status };
   if (!r.json || typeof r.json !== 'object') return { ok: false, msg: '响应不是 JSON' };
   const base = r.json.base_resp || r.json.baseResp || {};

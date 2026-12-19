@@ -324,6 +324,7 @@ async function refreshTokens(acct) {
     const r = await traeFetch(EP.exchangeLegacy, {
       headers: { Accept: 'application/json', 'User-Agent': UA },
       body,
+      retries: 0,
     });
     const token = r.json?.Result?.Token;
     if (r.status >= 400 || !token) throw new Error('刷新令牌失败: ' + explainRefreshErr(r.json, r.text));
@@ -358,6 +359,7 @@ async function refreshTokens(acct) {
     const r = await traeFetch(EP.exchange, {
       headers: { 'x-cloudide-token': '' },
       body,
+      retries: 0,
     });
     const token = r.json?.Result?.Token;
     if (r.status < 400 && token) {
@@ -373,7 +375,7 @@ async function refreshTokens(acct) {
 
 /** 提交签到：0 成功 / 9095 今日已签 / 9074 限流 */
 async function claim(token, acct) {
-  const r = await traeFetch(EP.claim, { headers: ugHeaders(token, acct), body: REQ_BODY });
+  const r = await traeFetch(EP.claim, { headers: ugHeaders(token, acct), body: REQ_BODY, retries: 0 });
   if (!r.json) return { status: r.status, code: '?', msg: String(r.text).slice(0, 160), points: null };
   const data = r.json.data;
   const rawPoints = data && typeof data === 'object' ? data.points ?? null : null;
@@ -635,6 +637,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   let res = await claim(token, acct);
 
   // 业务 code 缺失时，HTTP 401/403 本身也足以判定凭证失效（上游偶发只回状态码）。
+  let effBalBefore = balBefore;
   if (AUTH_FAIL_CODES.includes(res.code) || res.status === 401 || res.status === 403) {
     try {
       rtBefore = String(acct.refreshToken || '');
@@ -642,8 +645,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       token = t.accessToken;
       acct.refreshToken = t.refreshToken;
       acct.accessToken = token;
+      acct.tokenRefreshedAt = Date.now();
       await putAccount(env, acct);
-      rtBefore = String(acct.refreshToken || '');
+      // 刷新后重新拉一次签到前余额，避免差额丢失
+      if (effBalBefore == null) effBalBefore = await creditsOf(token, acct, { fallback: false }).catch(() => null);
       res = await claim(token, acct);
     } catch (e) {
       if (!retried) {
@@ -730,15 +735,15 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   let bal = null;
   let amount = null;
   let source = '';
-  if (balBefore != null) {
+  if (effBalBefore != null) {
     bal = await creditsOf(token, acct, { fallback: false }).catch(() => null);
-    amount = creditedFrom(balBefore, bal);
+    amount = creditedFrom(effBalBefore, bal);
     if (amount == null) {
       // 余额更新可能比 checked_in 晚一拍，等 1.2 秒再补一次
       await new Promise((r) => setTimeout(r, 1200));
       const b2 = await creditsOf(token, acct, { fallback: false }).catch(() => null);
       if (b2 != null) bal = b2;
-      amount = creditedFrom(balBefore, bal);
+      amount = creditedFrom(effBalBefore, bal);
     }
     if (amount != null) source = 'balance';
   }
@@ -757,9 +762,9 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   acct.creditSource = source || 'unknown';
   // 按实际到账推断套餐：200 及以上按会员，100/150 按免费
   if (amount != null) acct.plan = amount >= 200 ? 'member' : 'free';
-  acct.totalCredit = (acct.totalCredit ?? 0) + (Number(amount) || 0);
+  acct.totalCredit = Math.round(((acct.totalCredit ?? 0) + (Number(amount) || 0)) * 100) / 100;
   acct.totalSigned = (acct.totalSigned ?? 0) + 1;
-  acct.credits = bal ?? balBefore ?? acct.credits ?? null;
+  acct.credits = bal ?? effBalBefore ?? acct.credits ?? null;
   if (bal != null) acct.balanceAt = now;
   acct.cooldownUntil = 0;
   await putAccount(env, acct);
@@ -1394,7 +1399,7 @@ async function handleLoginClaim(request, env) {
 
   // 只接受 Trae 官方的本机回调地址；不要信任粘贴任意 URL 的 host。
   if (u.hostname !== 'placeholder.local') {
-    if (!['127.0.0.1', 'localhost'].includes(u.hostname) || u.port !== '17388') {
+    if (u.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(u.hostname) || u.port !== '17388') {
       return json({ error: '只接受 http://127.0.0.1:17388/... 的 Trae 回调地址' }, 400);
     }
   }

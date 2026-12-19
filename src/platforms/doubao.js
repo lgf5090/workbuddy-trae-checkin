@@ -777,6 +777,7 @@ async function handleQrPoll(request, env) {
     return json({ status: 'expired', error: '二维码已过期，请刷新二维码' });
   }
   const jar = sess.jar && typeof sess.jar === 'object' ? sess.jar : {};
+  const jarBefore = JSON.stringify(jar);
   const headers = sess.csrf ? { 'x-tt-passport-csrf-token': sess.csrf } : {};
   let parsed;
   try {
@@ -801,7 +802,8 @@ async function handleQrPoll(request, env) {
   };
 
   if (stage === 'waiting' || stage === 'scanned') {
-    await saveSession().catch(() => null);
+    // 仅在 jar 有变化时写入 KV，避免扫码轮询无谓烧掉日写配额
+    if (JSON.stringify(jar) !== jarBefore) await saveSession().catch(() => null);
     return json({ status: stage, message: stage === 'scanned' ? '已扫码，请在手机上确认登录' : '等待扫码' });
   }
   if (stage === 'expired' || stage === 'canceled') {
@@ -1303,7 +1305,7 @@ async function handleCookie(request, env) {
   const body = await readBody(request);
   if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const id = String(body.id || '').trim();
-  if (!id) return json({ error: '账号不存在' }, 404);
+  if (!id) return json({ error: '缺少 id' }, 400);
   if (String(body.cookie || '').length > 8192) {
     return json({ error: 'Cookie 过长（上限 8KB）' }, 400);
   }
@@ -1356,8 +1358,9 @@ async function handleMode(request, env) {
   const body = await readBody(request);
   if (!body) return json({ error: '请求体JSON格式错误' }, 400);
   const id = String(body.id || '').trim();
-  if (!id) return json({ error: '账号不存在' }, 404);
-  const autoClaim = body.autoClaim === true;
+  if (!id) return json({ error: '缺少 id' }, 400);
+  if (typeof body.autoClaim !== 'boolean') return json({ error: '缺少 autoClaim（true/false）' }, 400);
+  const autoClaim = body.autoClaim;
   const locked = await kit.withAccountLock(env, id, async (acct) => {
     if (!acct) return null;
     acct.autoClaim = autoClaim;

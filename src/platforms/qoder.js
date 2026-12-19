@@ -594,6 +594,7 @@ async function refreshAccount(acct) {
   const region = regionOf(acct.region);
   const r = await qoderFetch(region, EP.refresh, {
     method: 'POST',
+    retries: 0,
     headers: { 'user-agent': 'qoder-local-proxy', 'content-type': 'application/json' },
     body: { refresh_token: rt },
   });
@@ -882,9 +883,10 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     } else {
       acct.lastState = 'checked';
       acct.lastOkDate = today;
+      acct.cooldownUntil = 0;
       if (amount != null) {
         acct.lastCredit = amount;
-        acct.totalCredit = Number(acct.totalCredit || 0) + amount;
+        acct.totalCredit = Math.round((Number(acct.totalCredit || 0) + amount) * 100) / 100;
       }
       acct.totalSigned = Number(acct.totalSigned || 0) + 1;
       acct.lastMsg = (amount != null ? '领取成功 +' + amount + ' credits' : '领取成功（上游未返回到账额度）') + typeTag;
