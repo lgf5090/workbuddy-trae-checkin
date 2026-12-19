@@ -1102,6 +1102,7 @@ function makePlatformKit(spec) {
     const size = () => _enc.encode(JSON.stringify(meta)).length;
     if (size() > 1000) meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
     if (size() > 1000) meta = { ...meta, lastMsg: '' };
+    if (size() > 1024) meta = undefined;
     // 封印（HKDF + AES-GCM）期间可能有人删了这个账号：写回前再确认一次，
     // 把「读 tombstone → 封印 → 写回」的窗口收窄到最后一次读。
     if (await isDeleted(env, acct.id)) return false;
@@ -1609,6 +1610,7 @@ function makePlatformKit(spec) {
       return true;
     });
     if (locked.busy) return json({ error: '账号正在处理中，请稍后重试' }, 409);
+    invalidateStatsCache(env);
     logEvent(env, 'info', 'accounts.remove', { platform, account: id });
     return json({ ok: true, removed: id });
   }
@@ -1617,10 +1619,11 @@ function makePlatformKit(spec) {
   async function handleBulkRemove(request, env) {
     const body = await readBody(request);
     if (!body) return json({ error: '请求体JSON格式错误' }, 400);
-    const ids = (Array.isArray(body.ids) ? body.ids : [])
-      .map((x) => String(x ?? '').trim())
-      .filter(Boolean)
-      .slice(0, 100);
+    const ids = Array.from(new Set(
+      (Array.isArray(body.ids) ? body.ids : [])
+        .map((x) => String(x ?? '').trim())
+        .filter(Boolean)
+    )).slice(0, 100);
     if (!ids.length) return json({ error: '缺少 ids' }, 400);
     const removed = [];
     const failed = [];
@@ -1641,6 +1644,7 @@ function makePlatformKit(spec) {
       }
     });
     logEvent(env, 'info', 'accounts.bulk_remove', { platform, removed: removed.length, failed: failed.length });
+    if (removed.length) invalidateStatsCache(env);
     return json({ ok: true, removed, failed });
   }
 
@@ -1666,6 +1670,7 @@ function makePlatformKit(spec) {
     }
     if (locked.busy) return json({ error: '账号正在处理，请稍后重试' }, 409);
     if (!locked.value) return json({ error: '账号不存在' }, 404);
+    invalidateStatsCache(env);
     return json({ ok: true, id, label });
   }
 
@@ -8078,7 +8083,7 @@ async function _readRawBounded(request, limit = MAX_BODY_BYTES) {
     const stream = request.body;
     if (!stream || typeof stream.getReader !== 'function') {
       const raw = await request.text();
-      if (raw.length > limit) return { ok: false, tooLarge: true };
+      if (_enc.encode(raw).byteLength > limit) return { ok: false, tooLarge: true };
       return { ok: true, text: raw };
     }
     const reader = stream.getReader();
@@ -8403,11 +8408,12 @@ async function signSession(env, ttlSec = SESSION_TTL, ua = '') {
 }
 
 /** 全局吊销水位：/api/logout 写入当前时间，早于它的会话全部失效。
-    读一次缓存 15 秒，正常请求不会每个都打 KV；吊销后最多 15 秒全边缘生效。 */
-let _sessionFloor = { at: 0, value: 0 };
+    按 env.KV 命名空间隔离缓存 15 秒，正常请求不会每个都打 KV；吊销后最多 15 秒全边缘生效。 */
+const _sessionFloors = new WeakMap();
 async function sessionFloor(env) {
   if (!env.KV) return 0;
-  if (Date.now() - _sessionFloor.at < 15000) return _sessionFloor.value;
+  const cached = _sessionFloors.get(env.KV);
+  if (cached && Date.now() - cached.at < 15000) return cached.value;
   let v = 0;
   try {
     v = Number(await env.KV.get('session:floor')) || 0;
@@ -8416,16 +8422,18 @@ async function sessionFloor(env) {
     // 不缓存失败值，KV 恢复后下一次请求即可继续。
     return Date.now();
   }
-  _sessionFloor = { at: Date.now(), value: v };
+  _sessionFloors.set(env.KV, { at: Date.now(), value: v });
   return v;
 }
 
 async function revokeSessions(env) {
   const now = Date.now();
-  // 先更新本 isolate 的水位，再写 KV；KV 写失败由调用方返回 5xx 让操作者重试，
-  // 不能把「吊销失败」当成功返回（审计第 12 条）。
-  _sessionFloor = { at: now, value: now };
-  if (env.KV) await env.KV.put('session:floor', String(now));
+  // 先写 KV 成功再更新本 isolate 的水位：若 KV 写失败由调用方返回 5xx，
+  // 不会让本实例误失效 15 秒而其它边缘仍保持登录。
+  if (env.KV) {
+    await env.KV.put('session:floor', String(now));
+    _sessionFloors.set(env.KV, { at: now, value: now });
+  }
   return now;
 }
 
@@ -9630,7 +9638,7 @@ async function notifyChannels(env) {
 
   const t = cfg.telegram || {};
   if (t.enabled !== false && str(t.token) && str(t.chatId)) {
-    ch.telegram = { token: str(t.token), chatId: str(t.chatId), onlyOnFailure: t.onlyOnFailure === true };
+    ch.telegram = { token: str(t.token), chatId: str(t.chatId), onlyOnFailure: t.onlyOnFailure !== false };
   }
 
   const q = cfg.qq || {};
@@ -9640,7 +9648,7 @@ async function notifyChannels(env) {
       secret: str(q.secret),
       openid: str(q.openid),
       sandbox: !!q.sandbox,
-      onlyOnFailure: q.onlyOnFailure === true,
+      onlyOnFailure: q.onlyOnFailure !== false,
     };
   }
 
@@ -9687,12 +9695,12 @@ async function notifyConfigForUi(env) {
   const em = cfg.email || {};
   return {
     telegram: { enabled: t.enabled !== false, token: mask(t.token), chatId: t.chatId || '', tokenSet: !!t.token,
-      onlyOnFailure: t.onlyOnFailure === true },
+      onlyOnFailure: t.onlyOnFailure !== false },
     qq: {
       enabled: q.enabled !== false,
       appId: q.appId || '', secret: mask(q.secret), secretSet: !!q.secret,
       openid: q.openid || '', sandbox: !!q.sandbox,
-      onlyOnFailure: q.onlyOnFailure === true,
+      onlyOnFailure: q.onlyOnFailure !== false,
     },
     bark: {
       enabled: bk.enabled !== false,
@@ -9735,6 +9743,9 @@ async function notifyFetch(url, { method = 'POST', headers = {}, body, timeout =
 
 /* ---- Telegram ---- */
 async function sendTelegram(cfg, text) {
+  if (!/^\d+:[A-Za-z0-9_-]+$/.test(String(cfg.token || ''))) {
+    throw new Error('Telegram Bot Token 格式无效');
+  }
   const r = await notifyFetch('https://api.telegram.org/bot' + cfg.token + '/sendMessage', {
     headers: { 'content-type': 'application/json' },
     body: { chat_id: cfg.chatId, text: clipNotifyText(text, 3500), disable_web_page_preview: true },
@@ -17220,7 +17231,7 @@ export default {
             secret: limPick(qIn, 'secret', prev.qq, 512),
             openid: limPick(qIn, 'openid', prev.qq, 256),
             // 前端旧版本不传 sandbox：undefined 时保留旧值，避免保存一次就把沙箱关掉
-            sandbox: qIn.sandbox !== undefined ? !!qIn.sandbox : !!prev.qq?.sandbox,
+            sandbox: boolIn(qIn.sandbox, !!prev.qq?.sandbox),
             onlyOnFailure: boolIn(qIn, 'onlyOnFailure', prev.qq, true),
           },
           bark: {
