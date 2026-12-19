@@ -69,6 +69,7 @@ test('/api/stats 会合并抢锁失败时留下的按天 delta', async (t) => {
     day: today,
     rows: [['a1', 'error', 0, null, 'A'], ['a2', 'checked', 5, null, 'B']],
   }));
+  await h.kv.put('trae:statd:dirty', '1');
 
   const { cookie } = await h.login();
   const data = await (await h.fetch('/api/stats?days=1', { headers: cookieHeader(cookie) })).json();

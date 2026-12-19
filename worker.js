@@ -904,8 +904,16 @@ function makePlatformKit(spec) {
   /**
    * 账号级锁：所有“读整条记录 → 修改 → 写回”的入口都应在锁内重读，
    * 避免后写者用旧快照覆盖刚轮换的 refreshToken。
+   * 批量签到持有平台级运行锁 lock:run:<platform> 时，这里先用 1 次便宜的读避让。
    */
   async function withAccountLock(env, id, fn, ttlMs = 300000, { tolerateError = false } = {}) {
+    try {
+      const runRaw = await kv(env).get('lock:run:' + platform);
+      if (runRaw) {
+        const cur = JSON.parse(runRaw);
+        if (Number(cur.exp || 0) > Date.now()) return { ok: false, busy: true };
+      }
+    } catch { /* 读不到按无平台锁继续由账号锁保护 */ }
     return withKvLock(kv(env), 'acct:' + id, async () => {
       let fresh;
       if (tolerateError) {
@@ -917,43 +925,49 @@ function makePlatformKit(spec) {
     }, ttlMs);
   }
 
-  /** 在账号锁内执行签到：批量、单账号、Cron 本地降级共用同一把锁。 */
+  /** 锁内执行签到核心逻辑：供单账号锁与平台级批量锁共用 */
+  async function execSigninCore(env, acct, fresh, opts = {}) {
+    if (!fresh) return { id: acct.id, label: acct.label, state: 'error', msg: '账号不存在或已删除' };
+    if (fresh.enabled === false) {
+      return { id: fresh.id, label: fresh.label, state: 'disabled', msg: '账号已停用，本次签到已跳过' };
+    }
+    const tracker = { last: null };
+    signinTrackers.set(acct.id, tracker);
+    let r;
+    try {
+      r = await signin(env, fresh, opts);
+      // 失败计数也在锁内合并：直接改签到时最后成功写出的内存对象再落盘，
+      // 不做「写后回读 KV」——那会拿到旧快照并覆盖刚轮换的 refreshToken / 签到结果。
+      if (r && r.state && r.state !== 'busy') {
+        const target = tracker.last || fresh;
+        const { was, next } = mergeFailStreak(target, r.state);
+        r.failStreak = next;
+        if (next !== was) await putAccount(env, target);
+      }
+    } finally {
+      if (signinTrackers.get(acct.id) === tracker) signinTrackers.delete(acct.id);
+    }
+    return r;
+  }
+
+  /** 在账号锁（或外层已持有的平台级批量锁）内执行签到。 */
   async function runSigninLocked(env, acct, opts = {}) {
     const startedAt = Date.now();
     // 快路径：今天已经签过、且平台确认这次不需要任何维护工作时，不拿账号锁。
-    // 锁的 put + delete 是两次 KV 写（delete 也计入写配额），「今日已签、跳过」这条
-    // 最快的路径原本也要付这个代价；账号多了会先撞上免费版每天 1000 次写的上限。
     const fast = !opts.force && acct && acct.enabled !== false && typeof spec.skipFast === 'function'
       ? spec.skipFast(acct)
       : null;
     let out = fast;
     if (!out) {
-      const locked = await withAccountLock(env, acct.id, async (fresh) => {
-        if (!fresh) return { id: acct.id, label: acct.label, state: 'error', msg: '账号不存在或已删除' };
-        if (fresh.enabled === false) {
-          return { id: fresh.id, label: fresh.label, state: 'disabled', msg: '账号已停用，本次签到已跳过' };
-        }
-        const tracker = { last: null };
-        signinTrackers.set(acct.id, tracker);
-        let r;
-        try {
-          r = await signin(env, fresh, opts);
-          // 失败计数也在锁内合并：直接改签到时最后成功写出的内存对象再落盘，
-          // 不做「写后回读 KV」——那会拿到旧快照并覆盖刚轮换的 refreshToken / 签到结果。
-          if (r && r.state && r.state !== 'busy') {
-            const target = tracker.last || fresh;
-            const { was, next } = mergeFailStreak(target, r.state);
-            r.failStreak = next;
-            if (next !== was) await putAccount(env, target);
-          }
-        } finally {
-          if (signinTrackers.get(acct.id) === tracker) signinTrackers.delete(acct.id);
-        }
-        return r;
-      });
-      out = locked.busy
-        ? { id: acct.id, label: acct.label, state: 'busy', msg: '另一个任务正在处理该账号' }
-        : locked.value;
+      if (opts.skipAcctLock) {
+        // 调用方已持有 lock:run:<platform>，跳过 33 次单账号锁 put+delete（节省 ~50% 写删配额）
+        out = await execSigninCore(env, acct, acct, opts);
+      } else {
+        const locked = await withAccountLock(env, acct.id, (fresh) => execSigninCore(env, acct, fresh, opts));
+        out = locked.busy
+          ? { id: acct.id, label: acct.label, state: 'busy', msg: '另一个任务正在处理该账号' }
+          : locked.value;
+      }
     }
     if (out && out.state) {
       const level = FAIL_STATES.has(out.state)
@@ -1193,6 +1207,15 @@ function makePlatformKit(spec) {
     const index = Number(day.slice(8, 10)) - 1;
     if (!(index >= 0 && index <= 30)) return;
     const key = 'statok:' + day.slice(0, 7);
+    // 先读后锁：全部位图已置 '1' 时直接返回，补跑/重跑 0 次 put + 0 次 delete
+    try {
+      const preRaw = await kv(env).get(key);
+      if (preRaw) {
+        const preBox = JSON.parse(preRaw) || {};
+        const allSet = ids.every((id) => String(preBox[id] || '')[index] === '1');
+        if (allSet) return;
+      }
+    } catch { /* 预读失败走正常加锁路径 */ }
     const apply = async () => {
       let box = {};
       const raw = await kv(env).get(key);
@@ -1229,8 +1252,8 @@ function makePlatformKit(spec) {
    * 别把「本期累计 / 累计领取」当成余额写进来。
    */
   async function recordStats(env, results, day = bjDay()) {
-    // busy 只是「这轮没轮到」，不能覆盖当天已有的签到状态
-    const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy');
+    // busy（这轮没轮到）与 skipped（当天已成功、未变更）都不必重写统计键
+    const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy' && r.state !== 'skipped');
     if (!rows.length) return;
     const sc = streakCacheOf(env);
     if (sc) { sc.at = 0; sc.value = new Map(); }
@@ -1293,6 +1316,8 @@ function makePlatformKit(spec) {
       await kv(env).put('statd:' + day + ':' + at.toString(36) + '-' + randomHex(3), JSON.stringify({ at, day, rows: lines }), {
         expirationTtl: 8 * 86400,
       });
+      // 写脏标记：buildStats 先读 1 次便宜的 get，无冲突时彻底省掉 5 次 statd: list
+      await kv(env).put('statd:dirty', '1', { expirationTtl: 8 * 86400 }).catch(() => null);
       await recordStatOk(env, day, rows);
       await writeStatAllDay(env, platform, day, rows).catch(() => null);
     } catch {
@@ -1323,11 +1348,11 @@ function makePlatformKit(spec) {
    * 分片自请求：一次最多处理 RUN_BATCH_SIZE 个账号，让子调用各自拥有独立配额。
    * 父调用只为每个分片花 1 个子请求，账号数再多也不会先把自己的配额打满。
    */
-  async function selfRunBatch(origin, env, ids, force, deadline = 0) {
+  async function selfRunBatch(origin, env, ids, force, deadline = 0, batchLocked = false) {
     const path = selfPrefix + '/api/run-batch';
     const remMs = deadline && Number.isFinite(deadline) ? Math.max(5000, deadline - Date.now()) : runBatchTimeoutMs(env);
     const timeoutMs = Math.min(runBatchTimeoutMs(env), remMs);
-    const bodyText = JSON.stringify({ ids, force, stats: false, ...(deadline ? { deadline } : {}) });
+    const bodyText = JSON.stringify({ ids, force, stats: false, ...(batchLocked ? { batchLocked: true } : {}), ...(deadline ? { deadline } : {}) });
     const token = await signSelfToken(env, 'POST', path, bodyText, 60000, origin);
     if (!token) throw new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
     const res = await fetchWithTimeout(
@@ -1376,8 +1401,9 @@ function makePlatformKit(spec) {
   }
 
   /** 本地兜底：只在一个分片内执行，避免父调用把所有账号的上游请求都揽下来 */
-  async function runIdsLocally(env, ids, force, deadline = 0) {
+  async function runIdsLocally(env, ids, force, deadline = 0, opts = {}) {
     const results = [];
+    const skipAcctLock = opts && opts.skipAcctLock === true;
     for (const id of ids) {
       let label = id;
       // 兜底路径同样要守预算：分片超时后父调用会本地重跑同一批账号，
@@ -1394,7 +1420,7 @@ function makePlatformKit(spec) {
           continue;
         }
         label = acct.label || id;
-        const r = await runSigninLocked(env, acct, { force });
+        const r = await runSigninLocked(env, acct, { force, skipAcctLock });
         results.push(r);
       } catch (e) {
         if (acct) {
@@ -1419,17 +1445,45 @@ function makePlatformKit(spec) {
     const ignoredIds = all.slice(limit);
     if (!ids.length) return json({ error: '缺少 ids' }, 400);
     const force = body.force === true || body.force === 1 || body.force === '1';
+    const skipAcctLock = body.batchLocked === true;
     const bodyDeadline = Number(body.deadline);
     const localDeadline = Date.now() + runBatchTimeoutMs(env);
     const effectiveDeadline = Number.isFinite(bodyDeadline) && bodyDeadline > 0
       ? Math.min(localDeadline, bodyDeadline)
       : localDeadline;
-    const results = await runIdsLocally(env, ids, force, effectiveDeadline);
+    const results = await runIdsLocally(env, ids, force, effectiveDeadline, { skipAcctLock });
     if (body.stats !== false) await recordStats(env, results);
     return json({ results, ...(ignoredIds.length ? { ignoredIds } : {}) });
   }
 
-  /** 批量签到：按分片自请求（独立配额），自请求不通时只本地兜底一个分片 */
+  /** 基于 metadata 在派发分片前提前跳过已完成账号：省掉无用的 selfRunBatch 与 self:used:* 写入 */
+  function metaSkipRow(m) {
+    const meta = m && m.metadata && typeof m.metadata === 'object' ? m.metadata : null;
+    if (!meta || meta.v !== META_VER || meta.enabled === false) return null;
+    const today = bjDay(Date.now());
+    if (platform === 'trae') {
+      if (
+        meta.lastOkDate === today &&
+        meta.ranToday === true &&
+        meta.creditVerified === true &&
+        !(Number(meta.cooldownUntil || 0) > Date.now()) &&
+        (meta.lastState === 'checked' || meta.lastState === 'already')
+      ) {
+        return {
+          id: m.id,
+          label: meta.label || m.id,
+          state: 'skipped',
+          msg: '今日已完成',
+          points: meta.lastCredit ?? null,
+          credits: meta.credits ?? null,
+        };
+      }
+      return null;
+    }
+    return typeof spec.skipFast === 'function' ? spec.skipFast(meta) : null;
+  }
+
+  /** 批量签到：派发前基于 metadata 跳过已完成账号；用 1 把平台级运行锁替代逐账号锁 */
   async function handleRun(request, env, force) {
     const list = await listEnabledAccounts(env);
     const origin = new URL(request.url).origin;
@@ -1437,82 +1491,101 @@ function makePlatformKit(spec) {
     const rawDeadline = Number(env.RUN_DEADLINE);
     const sharedDeadline = Number.isFinite(rawDeadline) && rawDeadline > 0 ? rawDeadline : Infinity;
     const deadline = Math.min(Date.now() + runBudgetMs(env), sharedDeadline);
-    const chunks = [];
-    const batch = runBatchSize(env, platform);
-    for (let i = 0; i < list.length; i += batch) chunks.push(list.slice(i, i + batch));
-    let fallbackUsed = false;
-    let selfSkipped = false;
-    const sharedBudget = env && env.RUN_PARENT_BUDGET && typeof env.RUN_PARENT_BUDGET === 'object'
-      ? env.RUN_PARENT_BUDGET
-      : null;
-    const parentBudget = sharedBudget ? (Number(sharedBudget.total) || runParentSubreqBudget(env)) : runParentSubreqBudget(env);
-    let dispatched = 0;
+    const preSkipped = [];
+    const pendingList = [];
+    for (const m of list) {
+      const fast = !force ? metaSkipRow(m) : null;
+      if (fast) preSkipped.push(fast);
+      else pendingList.push(m);
+    }
 
-    const grouped = await runPool(chunks, 2, async (chunk) => {
-      if (Date.now() >= deadline) {
-        return chunk.map((meta) => ({
-          id: meta.id,
-          label: (meta.metadata && meta.metadata.label) || meta.id,
-          state: 'busy',
-          msg: '本次运行时间预算已到，留到下一轮',
-        }));
-      }
-      const exhausted = sharedBudget ? sharedBudget.remaining <= 0 : dispatched >= parentBudget;
-      if (exhausted) {
-        // 父调用的子请求预算用完了：继续发分片只会让整次调用在
-        // 「Too many subrequests」里失败，剩余账号明确标记为待处理。
-        logEvent(env, 'warn', 'self_request.budget', { platform, accounts: chunk.length, budget: runParentSubreqBudget(env) });
-        recordMetric(env, 'self_request', [platform, 'budget'], [chunk.length]);
-        return chunk.map((meta) => ({
-          id: meta.id,
-          label: (meta.metadata && meta.metadata.label) || meta.id,
-          state: 'busy',
-          msg: '本次运行的子请求预算已到，留到下一轮',
-        }));
-      }
-      const ids = chunk.map((meta) => meta.id);
-      if (sharedBudget) sharedBudget.remaining--;
-      dispatched++;
-      try {
-        const got = await selfRunBatch(origin, env, ids, force, deadline);
-        const byId = new Map(got.map((r) => [String(r && r.id), r]));
-        return chunk.map((meta) => byId.get(meta.id) || {
-          id: meta.id,
-          label: (meta.metadata && meta.metadata.label) || meta.id,
-          state: 'error',
-          msg: '自请求没有返回这个账号的结果',
+    let executed = [];
+    let selfSkipped = false;
+    if (pendingList.length) {
+      const chunks = [];
+      const batch = runBatchSize(env, platform);
+      for (let i = 0; i < pendingList.length; i += batch) chunks.push(pendingList.slice(i, i + batch));
+      let fallbackUsed = false;
+      const sharedBudget = env && env.RUN_PARENT_BUDGET && typeof env.RUN_PARENT_BUDGET === 'object'
+        ? env.RUN_PARENT_BUDGET
+        : null;
+      const parentBudget = sharedBudget ? (Number(sharedBudget.total) || runParentSubreqBudget(env)) : runParentSubreqBudget(env);
+      let dispatched = 0;
+
+      const runLockTtl = Math.min(Math.max(runBudgetMs(env), 60000), 600000);
+      const locked = await withKvLock(kv(env), 'run:' + platform, async () => {
+        const grouped = await runPool(chunks, 2, async (chunk) => {
+          if (Date.now() >= deadline) {
+            return chunk.map((meta) => ({
+              id: meta.id,
+              label: (meta.metadata && meta.metadata.label) || meta.id,
+              state: 'busy',
+              msg: '本次运行时间预算已到，留到下一轮',
+            }));
+          }
+          const exhausted = sharedBudget ? sharedBudget.remaining <= 0 : dispatched >= parentBudget;
+          if (exhausted) {
+            logEvent(env, 'warn', 'self_request.budget', { platform, accounts: chunk.length, budget: parentBudget });
+            recordMetric(env, 'self_request', [platform, 'budget'], [chunk.length]);
+            return chunk.map((meta) => ({
+              id: meta.id,
+              label: (meta.metadata && meta.metadata.label) || meta.id,
+              state: 'busy',
+              msg: '本次运行的子请求预算已到，留到下一轮',
+            }));
+          }
+          const ids = chunk.map((meta) => meta.id);
+          if (sharedBudget) sharedBudget.remaining--;
+          dispatched++;
+          try {
+            const got = await selfRunBatch(origin, env, ids, force, deadline, true);
+            const byId = new Map(got.map((r) => [String(r && r.id), r]));
+            return chunk.map((meta) => byId.get(meta.id) || {
+              id: meta.id,
+              label: (meta.metadata && meta.metadata.label) || meta.id,
+              state: 'error',
+              msg: '自请求没有返回这个账号的结果',
+            });
+          } catch (e) {
+            if (fallbackUsed) {
+              selfSkipped = true;
+              logEvent(env, 'warn', 'self_request.skipped', {
+                platform,
+                accounts: chunk.length,
+                error: friendlyError(e),
+              });
+              recordMetric(env, 'self_request', [platform, 'skipped'], [chunk.length]);
+              return chunk.map((meta) => ({
+                id: meta.id,
+                label: (meta.metadata && meta.metadata.label) || meta.id,
+                state: 'busy',
+                msg: '自请求不可用，本次未执行：' + friendlyError(e),
+              }));
+            }
+            fallbackUsed = true;
+            logEvent(env, 'warn', 'self_request.fallback', {
+              platform,
+              accounts: chunk.length,
+              error: friendlyError(e),
+            });
+            recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
+            return await runIdsLocally(env, ids, force, deadline, { skipAcctLock: true });
+          }
         });
-      } catch (e) {
-        if (fallbackUsed) {
-          selfSkipped = true;
-          // 已经本地跑过一个分片：继续兜底会把父调用的子请求配额吃光，
-          // 剩余分片明确标记为待处理，留到下一轮。
-          logEvent(env, 'warn', 'self_request.skipped', {
-            platform,
-            accounts: chunk.length,
-            error: friendlyError(e),
-          });
-          recordMetric(env, 'self_request', [platform, 'skipped'], [chunk.length]);
-          return chunk.map((meta) => ({
+        return grouped.flat();
+      }, runLockTtl);
+      executed = locked.busy
+        ? pendingList.map((meta) => ({
             id: meta.id,
             label: (meta.metadata && meta.metadata.label) || meta.id,
             state: 'busy',
-            msg: '自请求不可用，本次未执行：' + friendlyError(e),
-          }));
-        }
-        fallbackUsed = true;
-        logEvent(env, 'warn', 'self_request.fallback', {
-          platform,
-          accounts: chunk.length,
-          error: friendlyError(e),
-        });
-        recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-        return await runIdsLocally(env, ids, force, deadline);
-      }
-    });
+            msg: '本平台正在批量签到中，请稍后重试',
+          }))
+        : (locked.value || []);
+    }
 
-    const results = grouped.flat();
-    await recordStats(env, results);
+    const results = [...preSkipped, ...executed];
+    await recordStats(env, executed);
     return json({
       at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
       accounts: results.length,
@@ -2325,7 +2398,7 @@ const kit = makePlatformKit({
     if (acct.lastOkDate !== bjDay(now)) return null;
     if (Number(acct.cooldownUntil || 0) > now) return null;
     const staleCredit = acct.lastCredit != null && !['balance', 'claim'].includes(String(acct.creditSource || ''));
-    const staleBalance = !acct.balanceAt || now - Number(acct.balanceAt) > 6 * 3600e3;
+    const staleBalance = !acct.balanceAt || now - Number(acct.balanceAt) > 24 * 3600e3;
     if (staleCredit || staleBalance) return null;
     return {
       id: acct.id,
@@ -10366,6 +10439,11 @@ const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
  */
 async function readStatDeltas(env, platform, days) {
   const prefix = platform + ':statd:';
+  // 无冲突脏标记时跳过 list（正常路径 99.9% 无 delta，省下 5 次 list/次）
+  try {
+    const dirty = await env.KV.get(prefix + 'dirty');
+    if (!dirty) return [];
+  } catch { /* 读失败兜底走 list */ }
   const keys = [];
   try {
     let cursor;
@@ -13774,7 +13852,10 @@ function load(p){
 
 function loadAll(){
   loadCronStatus();
-  return Promise.all([load('trae'), load('wb'), load('qoder'), load('doubao'), load('mm'), loadStats(null, true)]);
+  const tasks = [load('trae'), load('wb'), load('qoder'), load('doubao'), load('mm')];
+  // 仅在统计标签激活时拉取统计，避免每次打开控制台多耗 5~10 次 KV list
+  if(state.tab === 'stats') tasks.push(loadStats(null, true));
+  return Promise.all(tasks);
 }
 
 /* Cron 最近一次运行状态：由服务端 scheduled 写入 KV，控制台只读展示 */
