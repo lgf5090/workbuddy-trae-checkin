@@ -3118,10 +3118,14 @@ async function saveScannedAccountInner(env, { label, refreshToken, accessToken, 
       old.publicKeyPem = String(device.publicKeyPem || '');
       old.clientId = String(clientId || old.clientId || '');
       old.platformCode = String(platform || old.platformCode || '');
-      old.lastState = 'new';
+      old.tokenRefreshedAt = Date.now();
       old.failStreak = 0;
       old.cooldownUntil = 0;
-      old.lastMsg = '重新扫码登录，已更新令牌';
+      // 今天已签成功时只换令牌，保留状态/文案/备注/积分等全部列不变
+      if (!(old.lastOkDate === bjDay() && (old.lastState === 'checked' || old.lastState === 'already'))) {
+        old.lastState = 'new';
+        old.lastMsg = '重新扫码登录，已更新令牌';
+      }
       if (!(await putAccount(env, old))) return null;
       return old;
     });
@@ -3732,10 +3736,13 @@ async function persistAccountInner(env, { refreshToken, label, accessToken, regi
       if (cleanDomain) old.domain = cleanDomain;
       old.region = reg.key;
       old.tokenRefreshedAt = Date.now();
-      old.lastState = 'new';
       old.failStreak = 0;
       old.cooldownUntil = 0;
-      old.lastMsg = '重新扫码登录，已更新令牌';
+      // 今天已签成功时只换令牌，保留状态/文案/备注/积分等全部列不变
+      if (!(old.lastOkDate === bjDay() && (old.lastState === 'checked' || old.lastState === 'already'))) {
+        old.lastState = 'new';
+        old.lastMsg = '重新扫码登录，已更新令牌';
+      }
       if (!old.label) old.label = name;
       if (!(await putAccount(env, old))) return null;
       return old;
@@ -5022,10 +5029,13 @@ async function persistAccountInner(env, { accessToken, refreshToken, userId, ema
         if (machineId) old.machineId = String(machineId || '');
         if (uid) old.userId = uid;
         old.tokenRefreshedAt = Date.now();
-        old.lastState = 'new';
         old.failStreak = 0;
         old.cooldownUntil = 0;
-        old.lastMsg = '重新授权，已更新令牌';
+        // 今天已签成功时只换令牌，保留状态/文案/备注/积分等全部列不变
+        if (!(old.lastOkDate === bjDay() && (old.lastState === 'checked' || old.lastState === 'already'))) {
+          old.lastState = 'new';
+          old.lastMsg = '重新授权，已更新令牌';
+        }
         if (!(await putAccount(env, old))) return null;
         return old;
       });
@@ -7877,10 +7887,13 @@ async function persistAccountInner(env, { accessToken, refreshToken, expiresAtMs
       if (uid) fresh.subject = uid;
       fresh.region = reg.key;
       fresh.tokenRefreshedAt = Date.now();
-      fresh.lastState = 'new';
-      fresh.lastMsg = '重新授权，已更新令牌';
       fresh.failStreak = 0;
       fresh.cooldownUntil = 0;
+      // 今天已签成功时只换令牌，保留状态/文案/备注/积分等全部列不变
+      if (!(fresh.lastOkDate === bjDay() && (fresh.lastState === 'checked' || fresh.lastState === 'already'))) {
+        fresh.lastState = 'new';
+        fresh.lastMsg = '重新授权，已更新令牌';
+      }
       await putAccount(env, fresh);
       return fresh;
     });
@@ -11379,11 +11392,13 @@ const PAGE_CSS = `
     /* 桌面端：次要行操作收成纯图标，避免表格被撑出横向滚动 */
     .list td.ops button[data-bal] .op-t,
     .list td.ops button[data-info] .op-t,
+    .list td.ops button[data-reauth] .op-t,
     .list td.ops button[data-machine] .op-t,
     .list td.ops button[data-cookie] .op-t,
     .list td.ops button[data-mode] .op-t{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
     .list td.ops button[data-bal],
     .list td.ops button[data-info],
+    .list td.ops button[data-reauth],
     .list td.ops button[data-machine],
     .list td.ops button[data-cookie],
     .list td.ops button[data-mode]{padding:0 7px}
@@ -11392,13 +11407,17 @@ const PAGE_CSS = `
   .list table button.go:hover{background:var(--pri);border-color:var(--pri);color:var(--pri-ink);opacity:.88}
   .list table button.go:disabled{background:var(--muted);border-color:transparent;color:var(--dim);opacity:1;cursor:not-allowed}
   .list table button.go svg,.list table button.re svg,.list table button[data-info] svg,
-  .list table button[data-del] svg,.list table button[data-bal] svg,.list table button[data-machine] svg,
+  .list table button[data-reauth] svg,.list table button[data-del] svg,.list table button[data-bal] svg,.list table button[data-machine] svg,
   .list table button[data-cookie] svg,.list table button[data-mode] svg{
     width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   .list table button.re{color:var(--warn)}
   .list table button.re:hover{background:var(--warn-bg);border-color:transparent;color:var(--warn)}
   .list table button[data-info]{color:var(--dim)}
   .list table button[data-info]:hover{background:var(--surface);color:var(--txt)}
+  .list table button[data-reauth]{color:var(--dim)}
+  .list table button[data-reauth]:hover{background:var(--surface);color:var(--txt)}
+  .list table button[data-reauth].warn{color:var(--warn)}
+  .list table button[data-reauth].warn:hover{background:var(--warn-bg);border-color:transparent;color:var(--warn)}
   .list table button[data-del]{color:var(--bad)}
   .list table button[data-del]:hover{background:var(--bad-bg);border-color:transparent;color:var(--bad)}
   .list table button[data-bal]{color:var(--dim)}
@@ -12189,6 +12208,7 @@ const ICON_TOGGLE = '<svg viewBox="0 0 24 24"><rect x="1" y="5" width="22" heigh
 const ICON_SORT = '<svg class="sort-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path class="si-up" d="M7 10l5-5 5 5"/><path class="si-dn" d="M7 14l5 5 5-5"/></svg>';
 const ICON_MACHINE = '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>';
 const ICON_BAL = '<svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="14" rx="2"/><path d="M2 10h20M16 15h2"/></svg>';
+const ICON_KEY = '<svg viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="5.5"/><path d="M21 2l-9.6 9.6M15.5 7.5l3 3"/></svg>';
 
 function opsHtml(p, a){
   const id = esc(a.id);
@@ -12211,12 +12231,19 @@ function opsHtml(p, a){
       : p === 'mm'
         ? '刷新今日签到状态与连签（MiniMax Code 没有余额接口）'
         : '查询平台最新余额（只读，不会签到）';
+  const expMs = (Number(a && a.tokenExpiresAt) || 0) * 1000;
+  const expiring = expMs > 0 && expMs - Date.now() <= 3 * 86400e3 && expMs - Date.now() >= 12 * 3600e3;
+  const reauthWarn = a.lastState === 'token_dead' || expiring;
+  const reauthBtn = '<button data-reauth="' + p + '|' + id + '"' + (reauthWarn ? ' class="warn"' : '')
+    + ' title="重新登录并更新令牌（备注、积分、累计、状态等其他列保持不变）" aria-label="更新令牌">'
+    + ICON_KEY + '<span class="op-t">更新令牌</span></button>';
   const goLabel = off ? '停用' : signed ? '已签' : '签到';
   return '<button class="go" data-one="' + p + '|' + id + '|0" aria-label="' + goLabel + '"'
     + (signed || off ? ' disabled title="' + (off ? '账号已停用，请先启用' : '今日已签，点「重签」可强制再提交一次') + '"' : ' title="只签这个账号，已签会跳过"')
     + '>' + ICON_CHECK + '<span class="op-t">' + goLabel + '</span></button>'
     + '<button class="re" data-one="' + p + '|' + id + '|1" aria-label="重签"'
     + (off ? ' disabled title="账号已停用，请先启用"' : ' title="忽略今日已签，重新提交一次"') + '>' + ICON_REFRESH + '<span class="op-t">重签</span></button>'
+    + reauthBtn
     + machine
     + '<button data-bal="' + p + '|' + id + '" title="' + balTitle + '" aria-label="' + balText + '">' + ICON_BAL + '<span class="op-t">' + balText + '</span></button>'
     + '<button data-info="' + p + '|' + id + '" title="查看积分/连签/累计等账户信息" aria-label="账户信息">' + ICON_INFO + '<span class="op-t">信息</span></button>'
@@ -12621,6 +12648,13 @@ function bindDel(){
     if(one){
       const parts = one.dataset.one.split('|');
       runAccount(parts[0], parts[1], parts[2] === '1');
+      return;
+    }
+
+    const reauth = t.closest('[data-reauth]');
+    if(reauth){
+      const parts = reauth.dataset.reauth.split('|');
+      reauthAccount(parts[0], parts[1]);
       return;
     }
 
@@ -13927,6 +13961,38 @@ function runPlatform(p, force){
 }
 
 /* 单账号：force=true 时忽略「今日已签」，重新提交一次 */
+/* 更新令牌：按当前账号地区重新发起官方登录，成功后只替换令牌并保留备注/积分/状态等其他列 */
+function reauthAccount(p, id){
+  const list = (state.data[p] && state.data[p].accounts) || [];
+  const a = list.find(function(x){ return x && String(x.id) === String(id); });
+  const label = (a && a.label) || id;
+  if(p === 'trae'){
+    startTraeQr();
+    const urlInp = document.getElementById('traeQrUrl');
+    if(urlInp){
+      urlInp.scrollIntoView({ behavior:'smooth', block:'center' });
+      try { urlInp.focus(); } catch(e){}
+    }
+    toast('已打开 Trae 登录页：请用「' + label + '」扫码并粘贴回调地址更新令牌（备注等保持不变）');
+  } else if(p === 'wb'){
+    const sel = document.getElementById('wbRegion');
+    if(sel && a && a.region) sel.value = a.region;
+    const btn = document.getElementById('wbQr');
+    if(btn) btn.click();
+    toast('已打开 WorkBuddy 登录页：请用「' + label + '」扫码更新令牌（备注等保持不变）');
+  } else if(p === 'qoder'){
+    const btn = document.getElementById(a && a.region === 'intl' ? 'qoderAddIntl' : 'qoderAddCn');
+    if(btn) btn.click();
+    toast('已打开 Qoder 授权页：请用「' + label + '」确认授权更新令牌（备注等保持不变）');
+  } else if(p === 'mm'){
+    const sel = document.getElementById('mmRegion');
+    if(sel && a && a.region) sel.value = a.region;
+    const btn = document.getElementById('mmAdd');
+    if(btn) btn.click();
+    toast('已发起 MiniMax 授权：请用「' + label + '」完成授权更新令牌（备注等保持不变）');
+  }
+}
+
 function runAccount(p, id, force){
   const escId = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(p + '|' + id + '|') : (p + '|' + id + '|').replace(/["\\\\]/g, '\\\\$&');
   const btns = document.querySelectorAll('[data-one^="' + escId + '"]');
