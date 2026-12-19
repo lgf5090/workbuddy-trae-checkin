@@ -12009,9 +12009,11 @@ const FILTER_STATE_WORDS = {
   rate:'限流', cooldown:'限流 冷却', wait:'无可领 暂无可领',
   available:'可领取 待领', inactive:'无活动 无签到', official:'待开放',
   blocked:'设备已领', busy:'处理中', disabled:'已停用',
+  token_dead:'失效 令牌失效 cookie失效 cookie 失效 登录失效',
 };
 const FILTER_REGION_WORDS = { cn:'国内版', intl:'国际版' };
 const FILTER_KIND_WORDS = { doubao:'豆包 个人号', work:'豆包工作' };
+const FILTER_PLAN_WORDS = { vip:'会员', free:'免费' };
 function filterAccounts(p, list){
   const q = String(listSearch[p] || '').trim().toLowerCase();
   if(!q) return list;
@@ -12019,9 +12021,12 @@ function filterAccounts(p, list){
     return [
       a.label, a.id, a.lastState, a.lastMsg, a.region, a.kind,
       FILTER_STATE_WORDS[a.lastState] || '',
+      a.enabled === false ? '停用 已停用' : '启用',
       a.signedToday ? '已签' : '未签',
       FILTER_REGION_WORDS[a.region] || '',
       FILTER_KIND_WORDS[a.kind] || '',
+      a.plan ? (FILTER_PLAN_WORDS[a.plan] || a.plan) : '',
+      a.machine ? (a.machine === 'own' ? '自有' : a.machine === 'shared' ? '共用' : a.machine === 'none' ? '缺失' : '') : '',
     ]
       .filter(function(v){ return v != null; })
       .join(' ').toLowerCase().indexOf(q) >= 0;
@@ -12433,13 +12438,15 @@ function bulkDelete(p){
 
 /* 单账号启停：失败时把开关拨回去 */
 function toggleAccount(p, id, enabled, cb){
+  if(cb) cb.disabled = true;
   api(API_URL.enable[p], { method:'POST', body: JSON.stringify({ id:id, enabled:enabled }) })
     .then(function(){ return load(p); })
     .catch(function(e){
       if(cb) cb.checked = !enabled;
       showErr(p, e);
       toast(API_URL.name[p] + '：操作失败');
-    });
+    })
+    .then(function(){ if(cb) cb.disabled = false; });
 }
 
 /* 平台级全部启停 */
@@ -12542,14 +12549,17 @@ function sortValue(a, key, now){
     return Number.isFinite(t) ? t : -Infinity;
   }
   if(key === 'gain'){
-    if(a.lastCredit == null) return -Infinity;
+    if(a.lastCredit == null || a.lastCredit === '') return -Infinity;
     const n = Number(a.lastCredit);
     if(!Number.isFinite(n)) return -Infinity;
+    // Trae 待核对记录不能按未核对金额混排
+    if(a.creditVerified === false) return -Infinity;
     // 与列表「本次」列展示口径一致：已签到账，或豆包「可领取」的待领额度
     if(a.signedToday && a.lastState === 'checked') return n;
     if(a.lastState === 'available' && a.lastCredit) return n;
     return -Infinity;
   }
+  if(a[key] == null || a[key] === '') return -Infinity;
   const num = Number(a[key]);
   return Number.isFinite(num) ? num : -Infinity;
 }
@@ -13623,6 +13633,7 @@ function runAll(){
 function runAllNow(){
   const btn = $('#runAll');
   const btnLabel = btn.querySelector('.btn-label');
+  const myEpoch = sessionEpoch;
   btn.disabled = true;
   if(btnLabel) btnLabel.textContent = '签到中…';
   PLATFORM_KEYS.forEach(function(k){ showErr(k, ''); });
@@ -13630,14 +13641,20 @@ function runAllNow(){
     .then(function(d){
       // 新协议：后台任务 202 + jobId，轮询直到完成（旧同步响应依然兼容）
       if(!(d && d.accepted && d.jobId)) return d;
-      let tries = 0;
+      let tries = 0, pollErrs = 0;
       const poll = function(){
+        if(myEpoch !== sessionEpoch) return Promise.reject(new Error('已退出登录'));
         tries++;
         return api('/api/jobs/' + encodeURIComponent(d.jobId)).then(function(job){
+          pollErrs = 0;
           if(job && job.status === 'done') return job.result || {};
           if(job && job.status === 'error') throw new Error(job.error || '全部签到失败');
           if(tries > 240) throw new Error('任务仍在后台运行，请稍后刷新查看结果');
           return new Promise(function(res){ setTimeout(res, 2000); }).then(poll);
+        }, function(err){
+          if(myEpoch !== sessionEpoch) throw err;
+          if(++pollErrs >= 4) throw err;
+          return new Promise(function(res){ setTimeout(res, 2000 * pollErrs); }).then(poll);
         });
       };
       return poll();
@@ -13994,17 +14011,25 @@ function startTraeQr(){
         try { w.location.href = d.authUrl; opened = true; } catch(e){ opened = false; }
       }
       if(!opened){
-        $('#traeQrStatus').innerHTML = '新窗口被拦截了：<a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener">点这里打开登录页</a>';
+        const safeUrl = safeHttpUrl(d.authUrl);
+        $('#traeQrStatus').innerHTML = safeUrl
+          ? '新窗口被拦截了：<a href="' + esc(safeUrl) + '" target="_blank" rel="noopener">点这里打开登录页</a>'
+          : '新窗口被拦截，且授权链接协议不合法，请重试。';
       }else{
         $('#traeQrStatus').textContent = '已打开登录页：扫码登录，页面跳到一个打不开的 127.0.0.1 地址后，复制地址栏的整段链接粘到下面。';
         /* 登录完成后弹窗就会被关掉，这时把光标送到输入框 */
+        const myEpoch = sessionEpoch;
         traeWatch = setInterval(function(){
+          if(myEpoch !== sessionEpoch){ clearInterval(traeWatch); traeWatch = null; return; }
           if(document.hidden) return;
           if(!w || w.closed){
             clearInterval(traeWatch);
             traeWatch = null;
             traeWin = null;
-            $('#traeQrUrl').focus();
+            if(state.tab === 'trae' && state.tok){
+              const inp = $('#traeQrUrl');
+              if(inp) inp.focus();
+            }
           }
         }, 1200);
       }
@@ -14880,8 +14905,16 @@ function importLoop(pass, payload, offset, acc, dryRun){
     .then(function(r){
       const t = importTotals(r.platforms);
       Object.keys(t).forEach(function(k){ acc[k] += t[k]; });
+      const done = r.next != null ? r.next : (offset + (Number(r.processed) || 0));
+      if(r.total) backupMessage((dryRun ? '正在核对…' : '导入中…') + '（已处理 ' + Math.min(done, r.total) + ' / ' + r.total + '）');
       if(r.next != null) return importLoop(pass, payload, r.next, acc, dryRun);
       return acc;
+    }, function(e){
+      if(!dryRun && acc.imported > 0){
+        const err = new Error('已成功导入 ' + acc.imported + ' 个，后续批次失败：' + String(e.message || e));
+        throw err;
+      }
+      throw e;
     });
 }
 $('#backupImport').onclick = function(){
@@ -15182,9 +15215,15 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
     nvSave()
       .then(function(){ return api('/api/notify/test', { method:'POST', body:'{}' }); })
       .then(function(d){
-        document.getElementById('nvMsg').textContent = d.errors && d.errors.length
-          ? '部分失败：' + d.errors.join('；')
-          : '已发送到 ' + (d.channels || []).join(' / ');
+        if(d.errors && d.errors.length){
+          document.getElementById('nvMsg').textContent = '部分失败：' + d.errors.join('；');
+        } else if(d.channels && d.channels.length){
+          document.getElementById('nvMsg').textContent = '已发送到 ' + d.channels.join(' / ');
+        } else if(d.skipped && d.skipped.length){
+          document.getElementById('nvMsg').textContent = '已跳过：' + d.skipped.join(' / ');
+        } else {
+          document.getElementById('nvMsg').textContent = '没有已启用的通知渠道';
+        }
       })
       .catch(function(e){
         document.getElementById('nvMsg').textContent = '发送失败：' + String(e.message || e);
@@ -15239,6 +15278,12 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
 
   const qdMachineBtn = document.getElementById('qoderMachine');
   if(qdMachineBtn) qdMachineBtn.onclick = function(){ openMachineModal(null); };
+  const qdMachineMask = document.getElementById('qdMachineModal');
+  if(qdMachineMask){
+    let qdDownOnMask = false;
+    qdMachineMask.addEventListener('mousedown', function(ev){ qdDownOnMask = ev.target === this; });
+    qdMachineMask.addEventListener('click', function(ev){ if(qdDownOnMask && ev.target === this) this.hidden = true; qdDownOnMask = false; });
+  }
   const qdMachineClose = document.getElementById('qdMachineClose');
   if(qdMachineClose) qdMachineClose.onclick = function(){
     document.getElementById('qdMachineModal').hidden = true;
@@ -15265,6 +15310,9 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
     api('/qoder/api/machine', { method:'POST', body: JSON.stringify(body) })
       .then(function(){ return load('qoder'); })
       .then(function(){
+        ['Token','Type','Code','Id'].forEach(function(k){
+          document.getElementById('qdMachine' + k).value = '';
+        });
         qdMachineState();
         document.getElementById('qdMachineMsg').textContent = '已保存';
         toast('设备身份已保存');
@@ -15281,11 +15329,17 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
     if(qdMachineAccount) body.accountId = qdMachineAccount;
     const a = qdMachineAccountOf();
     uiConfirm(a ? '清除「' + a.label + '」自己的设备身份，回落到本地区默认身份？' : '清除控制台保存的设备身份，回落到环境变量？', function(){
+      qdMachineClear.disabled = true;
+      if(qdMachineSave) qdMachineSave.disabled = true;
       api('/qoder/api/machine/clear', { method:'POST', body: JSON.stringify(body) })
         .then(function(){ return load('qoder'); })
         .then(function(){ qdMachineState(); toast('已清除'); })
         .catch(function(e){
           document.getElementById('qdMachineMsg').textContent = '清除失败：' + String(e.message || e);
+        })
+        .then(function(){
+          qdMachineClear.disabled = false;
+          if(qdMachineSave) qdMachineSave.disabled = false;
         });
     });
   };
@@ -15440,7 +15494,7 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
-      try { document.execCommand('copy'); done(); } catch(e){ toast('复制失败'); }
+      copyText(id).then(done, function(){ toast('复制失败'); });
       document.body.removeChild(ta);
     };
     if(navigator.clipboard && navigator.clipboard.writeText){
