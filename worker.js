@@ -13343,7 +13343,7 @@ function statChart(rows, compact, metric){
   const unit = m === 'fail' ? ' 次失败' : '';
   const sign = m === 'fail' ? '' : '+';
 
-  let s = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + (m === 'fail' ? '每日失败趋势' : '每日积分趋势') + '">';
+  let s = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + (m === 'fail' ? '每日失败趋势' : '每日积分趋势') + '" aria-describedby="statChartSummary">';
   for(let g = 0; g <= 3; g++){
     const y = pt + ih - ih * g / 3;
     s += '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + y + '" y2="' + y + '" stroke="var(--line)" stroke-width="1"/>';
@@ -13419,12 +13419,15 @@ function statRank(accs){
   const shown = statRankExpanded ? sorted : sorted.slice(0, 8);
   const max = sorted.reduce(function(m, a){ return Math.max(m, a.points); }, 0) || 1;
   const arrow = function(k){ return statSortKey === k ? (statSortDir === 'asc' ? ' ▲' : ' ▼') : ''; };
+  const sortAttr = function(k){
+    return ' aria-sort="' + (statSortKey === k ? (statSortDir === 'asc' ? 'ascending' : 'descending') : 'none') + '"';
+  };
   let html = '<table class="rank"><thead><tr>'
     + '<th>账号</th><th>平台</th>'
-    + '<th class="sortable" data-sort="points">积分' + arrow('points') + '</th>'
+    + '<th class="sortable" data-sort="points"' + sortAttr('points') + '>积分' + arrow('points') + '</th>'
     + '<th class="bar-cell">占比</th>'
-    + '<th class="sortable" data-sort="ok">成功' + arrow('ok') + '</th>'
-    + '<th class="sortable" data-sort="fail">失败' + arrow('fail') + '</th>'
+    + '<th class="sortable" data-sort="ok"' + sortAttr('ok') + '>成功' + arrow('ok') + '</th>'
+    + '<th class="sortable" data-sort="fail"' + sortAttr('fail') + '>失败' + arrow('fail') + '</th>'
     + '</tr></thead><tbody>'
     + shown.map(function(a){
         const pct = a.points > 0 ? Math.max(2, Math.round(a.points / max * 100)) : 0;
@@ -13486,7 +13489,7 @@ function setStatSort(key){
 function bindStatsUI(){
   function keyActivate(el, fn){
     el.tabIndex = 0;
-    if (el.tagName !== 'TH') el.setAttribute('role', 'button');
+    if (el.tagName !== 'TH' && el.tagName !== 'BUTTON') el.setAttribute('role', 'button');
     el.onkeydown = function(e){
       if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); fn(); }
     };
@@ -13581,15 +13584,18 @@ function renderStats(d){
   html += '<div class="card chart-card">'
     + '<div class="card-head"><div><h3>积分趋势</h3>'
       + '<p class="card-desc">按天汇总 · 点击图例可筛选平台</p></div>'
-      + '<div class="seg">'
-        + '<button type="button" data-metric="points"' + (statMetric === 'points' ? ' class="on"' : '') + '>按积分看</button>'
-        + '<button type="button" data-metric="fail"' + (statMetric === 'fail' ? ' class="on"' : '') + '>按失败看</button>'
+      + '<div class="seg" role="group" aria-label="图表指标">'
+        + '<button type="button" data-metric="points"' + (statMetric === 'points' ? ' class="on" aria-pressed="true"' : ' aria-pressed="false"') + '>按积分看</button>'
+        + '<button type="button" data-metric="fail"' + (statMetric === 'fail' ? ' class="on" aria-pressed="true"' : ' aria-pressed="false"') + '>按失败看</button>'
       + '</div></div>'
     + '<div class="chart-wrap">' + statChart(filteredRows, window.innerWidth < 700, statMetric) + '</div>'
+    + '<p class="sr-only" id="statChartSummary">' + '近 ' + filteredRows.length + ' 天 · ' + filteredName
+      + ' · 积分合计 ' + fmtNum(fAll) + ' · 成功 ' + fmtNum(fOk) + ' 次 · 失败 ' + fmtNum(fFail) + ' 次'
+      + (fSuccessRate == null ? '' : ' · 成功率 ' + fSuccessRate + '%') + '；逐日数据见下方「查看数据表」。</p>'
     + '<div class="legend">'
     + ps.map(function(p){
         const off = statHidden[p.key];
-        return '<span data-platform="' + p.key + '"' + (off ? ' class="off"' : '') + ' title="点击' + (off ? '显示' : '隐藏') + '这个平台">'
+        return '<span data-platform="' + p.key + '"' + (off ? ' class="off"' : '') + ' aria-pressed="' + (off ? 'false' : 'true') + '" title="点击' + (off ? '显示' : '隐藏') + '这个平台">'
           + '<i class="lg-' + p.key + '"></i>' + p.name
           + ' <b>' + fmtNum(p.points) + '</b>'
           + (p.rate == null ? '' : ' · 成功率 ' + p.rate + '%')

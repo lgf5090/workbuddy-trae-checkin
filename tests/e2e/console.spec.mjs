@@ -721,6 +721,24 @@ test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }, 
   await expect(page.locator('#cntStats')).toHaveText('21/21');
   // 今日 10 分：y 轴上限应为 15 而不是多加一档变成 20
   await expect(page.locator('#statBody .chart-wrap svg')).toContainText('15');
+
+  // 统计页 ARIA 状态：指标切换 aria-pressed、图例 aria-pressed、排行表头 aria-sort、图表文字摘要
+  await expect(page.locator('#statBody [data-metric="points"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#statBody [data-metric="fail"]')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('#statBody .legend span[data-platform="trae"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#statBody .rank th[data-sort="points"]')).toHaveAttribute('aria-sort', 'descending');
+  await expect(page.locator('#statBody .rank th[data-sort="ok"]')).toHaveAttribute('aria-sort', 'none');
+  await expect(page.locator('#statBody .chart-wrap svg')).toHaveAttribute('aria-describedby', 'statChartSummary');
+  await expect(page.locator('#statChartSummary')).toContainText('积分合计 10');
+  // 切换指标后 aria-pressed 与 aria-sort 同步更新
+  await page.click('#statBody [data-metric="fail"]');
+  await expect(page.locator('#statBody [data-metric="fail"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#statBody [data-metric="points"]')).toHaveAttribute('aria-pressed', 'false');
+  // 隐藏 trae 图例后 aria-pressed 变为 false（再点一次恢复，保持后续断言/状态干净）
+  await page.click('#statBody .legend span[data-platform="trae"]');
+  await expect(page.locator('#statBody .legend span[data-platform="trae"]')).toHaveAttribute('aria-pressed', 'false');
+  await page.click('#statBody .legend span[data-platform="trae"]');
+  await expect(page.locator('#statBody .legend span[data-platform="trae"]')).toHaveAttribute('aria-pressed', 'true');
   expect(errors).toEqual([]);
 });
 
