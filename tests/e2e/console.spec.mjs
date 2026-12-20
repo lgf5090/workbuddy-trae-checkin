@@ -696,6 +696,14 @@ test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }, 
   await expect(page.locator('#statBody .rank th[data-sort="ok"]')).toHaveAttribute('aria-sort', 'none');
   await expect(page.locator('#statBody .chart-wrap svg')).toHaveAttribute('aria-describedby', 'statChartSummary');
   await expect(page.locator('#statChartSummary')).toContainText('积分合计 10');
+  // 排行表首列移动端会换行/截断：title 提供完整账号名
+  await expect(page.locator('#statBody .rank tbody tr').first().locator('td').first()).toHaveAttribute('title', 'E2E-1');
+  // 失败榜首列同样带 title，且账号名做 HTML 转义
+  const failHtml = await page.evaluate(() => globalThis.statFailList([
+    { platform: 'trae', id: 'x', label: '失败<账号>', points: 0, okDays: 0, failDays: 2, last: '2026-12-19' },
+  ]));
+  expect(failHtml).toContain('title="失败&lt;账号&gt;"');
+  expect(failHtml).not.toContain('失败<账号>');
   // 切换指标后 aria-pressed 与 aria-sort 同步更新
   await page.click('#statBody [data-metric="fail"]');
   await expect(page.locator('#statBody [data-metric="fail"]')).toHaveAttribute('aria-pressed', 'true');

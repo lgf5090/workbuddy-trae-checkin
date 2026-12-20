@@ -960,7 +960,7 @@ const PAGE_CSS = `
     .rank .bar-cell{display:none}
     .rank th:nth-child(2),.rank td:nth-child(2){display:none}
     .rank-card,.fail-panel{overflow-x:auto}
-    .rank td:first-child{white-space:nowrap;max-width:112px;overflow:hidden;text-overflow:ellipsis}
+    .rank td:first-child{white-space:normal;overflow-wrap:anywhere;max-width:112px;line-height:1.35}
     .rank th,.rank td{padding:7px 6px}
     .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
     .kpi .v{font-size:var(--fs-lg)}
@@ -2707,7 +2707,7 @@ function statRank(accs){
         const pct = a.points > 0 ? Math.max(2, Math.round(a.points / max * 100)) : 0;
         const pKey = PLATFORM_KEYS.indexOf(a.platform) >= 0 ? a.platform : 'trae';
         return '<tr>'
-          + '<td><span class="p">' + esc(a.label) + '</span></td>'
+          + '<td title="' + esc(a.label) + '"><span class="p">' + esc(a.label) + '</span></td>'
           + '<td><span class="tag t-idle">' + esc(API_URL.name[a.platform] || a.platform) + '</span></td>'
           + '<td class="p">' + fmtNum(a.points) + '</td>'
           + '<td class="bar-cell"><div class="bar"><svg class="bar-svg" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect x="0" y="0" width="' + pct + '" height="6" rx="3" class="bar-fill-' + pKey + '"/></svg></div></td>'
@@ -2731,7 +2731,7 @@ function statFailList(accs){
   return '<table class="rank"><thead><tr><th>账号</th><th>平台</th><th>失败次数</th><th>成功次数</th><th>最近一次记录</th></tr></thead><tbody>'
     + shown.map(function(a){
         return '<tr>'
-          + '<td><span class="p">' + esc(a.label) + '</span></td>'
+          + '<td title="' + esc(a.label) + '"><span class="p">' + esc(a.label) + '</span></td>'
           + '<td><span class="tag t-idle">' + (API_URL.name[a.platform] || a.platform) + '</span></td>'
           + '<td class="fr">' + a.failDays + '</td>'
           + '<td>' + a.okDays + '</td>'
