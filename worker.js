@@ -10425,10 +10425,25 @@ async function writeStatAllDay(env, platform, day, rows) {
     await env.KV.put(key, JSON.stringify(all), { expirationTtl: STAT_TTL });
   };
   let locked = { busy: true };
-  for (let attempt = 0; attempt < 4; attempt++) {
-    if (attempt) await new Promise((r) => setTimeout(r, 80 * (1 << attempt) + Math.random() * 80));
-    locked = await withKvLock(env.KV, key, apply, 15000);
-    if (!locked.busy) break;
+  let failed = null;
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 80 * (1 << attempt) + Math.random() * 80));
+      locked = await withKvLock(env.KV, key, apply, 15000);
+      if (!locked.busy) break;
+    }
+  } catch (e) {
+    failed = e;
+  }
+  if (failed || locked.busy) {
+    // 不能静默：stat:all 会停留在旧快照，buildStats 只有在发现聚合缺某个平台时才会回退读分平台日键；
+    // 写失败/抢锁失败本身必须可观测，否则这类「某天少一个平台」的漏数据永远查不到原因。
+    logEvent(env, 'warn', failed ? 'stats.all_write_failed' : 'stats.all_lock_busy', {
+      platform,
+      day,
+      error: failed ? String((failed && failed.message) || failed) : '',
+    });
+    recordMetric(env, 'stats_error', [platform, failed ? 'all_write' : 'all_busy'], [1]);
   }
 }
 
@@ -10562,6 +10577,7 @@ async function buildStats(env, days) {
   };
 
   const missingDays = [];
+  const missingPlatformDays = [];
   await runPool(list, 16, async (day) => {
     let agg = null;
     try {
@@ -10572,6 +10588,10 @@ async function buildStats(env, days) {
       for (const p of STAT_PLATFORMS) {
         if (agg[p.key] && typeof agg[p.key] === 'object') {
           mergeDayBucket(p.key, day, agg[p.key]);
+        } else {
+          // 聚合键里缺这个平台（例如该平台写 stat:all 时抢锁失败，聚合键停在旧快照）：
+          // 回退读该平台当天的分平台日键，避免当天的数据被静默漏掉
+          missingPlatformDays.push({ platform: p.key, day });
         }
       }
       return;
@@ -10579,11 +10599,12 @@ async function buildStats(env, days) {
     missingDays.push(day);
   });
 
-  if (missingDays.length) {
+  if (missingDays.length || missingPlatformDays.length) {
     const dayTasks = [];
     for (const p of STAT_PLATFORMS) {
       for (const d of missingDays) dayTasks.push({ platform: p.key, day: d });
     }
+    for (const t of missingPlatformDays) dayTasks.push(t);
     await runPool(dayTasks, 16, async ({ platform, day }) => {
       const bucket = await readStatDay(env, platform, day);
       mergeDayBucket(platform, day, bucket);
@@ -17738,6 +17759,7 @@ export const __test = {
   tally,
   summarizeResult,
   buildStats,
+  writeStatAllDay,
   md5Hex,
   _sealRecord,
   _openRecord,
