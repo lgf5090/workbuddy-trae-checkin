@@ -75,10 +75,14 @@
 const _enc = new TextEncoder();
 const _dec = new TextDecoder();
 
+const B64_CHUNK = 8192;
 function b64encode(buf) {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  // 按 8KB 分块 String.fromCharCode.apply：远低于引擎参数上限，避免逐字节 += 拼出 cons string 再被 btoa 整段展平
   let s = '';
-  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < bytes.length; i += B64_CHUNK) {
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + B64_CHUNK));
+  }
   return btoa(s);
 }
 
@@ -17764,6 +17768,8 @@ export default {
 
 /* 仅给 node:test 用的内部函数出口；Cloudflare 运行时不会用到，不含任何密钥 */
 export const __test = {
+  b64encode,
+  b64decode,
   jwtExp,
   safeEqual,
   isPublicHttpsUrl,

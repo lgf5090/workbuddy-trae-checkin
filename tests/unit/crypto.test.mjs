@@ -28,3 +28,16 @@ test('hashHex 稳定且能区分内容', () => {
   assert.equal(__test.hashHex('abc'), __test.hashHex('abc'));
   assert.notEqual(__test.hashHex('abc'), __test.hashHex('abd'));
 });
+
+test('b64encode 分块实现与标准 Base64 一致并可逆（含 8KB 边界与非 3 倍数长度）', () => {
+  const bytes = new Uint8Array(8192 * 2 + 7);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + 7) & 255;
+  assert.equal(__test.b64encode(bytes), Buffer.from(bytes).toString('base64'));
+  assert.deepEqual(Array.from(__test.b64decode(__test.b64encode(bytes))), Array.from(bytes));
+  assert.equal(__test.b64encode(new Uint8Array(0)), '');
+  assert.equal(__test.b64encode(new TextEncoder().encode('hello')), Buffer.from('hello').toString('base64'));
+  // 512KB 二维码上限路径：不抛 RangeError（apply 参数过多）且结果正确
+  const big = new Uint8Array(512 * 1024);
+  for (let i = 0; i < big.length; i++) big[i] = i & 255;
+  assert.equal(__test.b64encode(big), Buffer.from(big).toString('base64'));
+});
