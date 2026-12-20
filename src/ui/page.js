@@ -1428,7 +1428,11 @@ function logout(msg, notifyServer){
     else t.removeAttribute('aria-current');
   });
   const appEl = document.getElementById('app');
-  if(appEl) appEl.classList.remove('nav-open');
+  if(appEl && appEl.classList.contains('nav-open') && window.closeSidebarNav){
+    window.closeSidebarNav();
+  } else if(appEl){
+    appEl.classList.remove('nav-open');
+  }
   const gs = document.getElementById('globalSearch');
   if(gs) gs.value = '';
   ['trae','wb','qoder','doubao','mm','stats'].forEach(function(k){
@@ -1446,7 +1450,7 @@ function logout(msg, notifyServer){
   state.tok = '';
   state.tab = 'trae';
   state.data = { trae:null, wb:null, qoder:null, doubao:null, mm:null, stats:null };
-  // 换账号登录时不能沿用上一个账号的乐观签到状态/迁移标记
+  // 换账号登录时不能沿用上一个账号的乐观签到状态/迁移标记/待合入快照
   recentSign.clear();
   traeBackfilled.clear();
   if(typeof pendingAdded !== 'undefined') Object.keys(pendingAdded).forEach(function(k){ if(pendingAdded[k] && pendingAdded[k].clear) pendingAdded[k].clear(); });
@@ -1464,6 +1468,7 @@ function logout(msg, notifyServer){
   for(const k in listSearch) listSearch[k] = '';
   for(const k in listPage) listPage[k] = 1;
   for(const k in pendingRender) pendingRender[k] = false;
+  nvReady = false;
   document.querySelectorAll('[data-search]').forEach(function(i){ i.value = ''; });
   $('#pwd').value = '';
   $('#list-trae').innerHTML = '<div class="empty">加载中…</div>';
