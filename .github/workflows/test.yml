@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -22,8 +29,8 @@ jobs:
       - run: npm ci
       - run: find src -name '*.js' -print0 | xargs -0 -n1 node --check
       - run: npm run lint
-      - run: npm test
       - run: npm run test:coverage
+      - run: npm run test:integration
       - run: npm run check:bundle
 
   e2e:

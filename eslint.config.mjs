@@ -1,6 +1,6 @@
 export default [
   {
-    files: ['src/**/*.js', 'tests/**/*.mjs'],
+    files: ['src/**/*.js', 'tests/**/*.mjs', 'scripts/**/*.mjs'],
     languageOptions: {
       ecmaVersion: 2023,
       sourceType: 'module',
@@ -30,6 +30,12 @@ export default [
       'no-undef': 'error',
       'no-redeclare': 'error',
       'no-const-assign': 'error',
+      'no-dupe-keys': 'error',
+      'no-dupe-args': 'error',
+      'no-func-assign': 'error',
+      'no-unreachable': 'error',
+      'no-unsafe-negation': 'error',
+      'valid-typeof': 'error',
       'no-unused-vars': ['error', { args: 'none', caughtErrors: 'none' }],
       'no-var': 'error',
       'prefer-const': 'error',
