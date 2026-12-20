@@ -207,7 +207,7 @@ async function refreshTokens(env, acct, region) {
   const refreshToken = str(acct.refreshToken);
   if (!refreshToken) {
     const err = new Error('账号缺少 refreshToken，请删除后重新授权');
-    err.fatal = false;
+    err.fatal = true;
     throw err;
   }
   const r = await postForm(region.account + '/oauth2/token', {
