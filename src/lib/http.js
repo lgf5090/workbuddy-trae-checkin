@@ -112,12 +112,36 @@ async function readBytesBounded(res, maxBytes, tooBigMsg = '响应体过大') {
 
 /** 有界读取响应文本，防止异常上游返回超大响应耗尽 Worker 内存 */
 async function readResponseTextBounded(res, limit = 512 * 1024) {
-  if (!res.body && typeof res.arrayBuffer !== 'function' && typeof res.text === 'function') {
+  const cl = Number(res.headers && res.headers.get('content-length') || 0);
+  if (cl > limit) {
+    try { res.body?.cancel?.(); } catch {}
+    throw new Error('响应体过大');
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
     const text = await res.text();
     if (_enc.encode(text).length > limit) throw new Error('响应体过大');
     return text;
   }
-  const buf = await readBytesBounded(res, limit, '响应体过大');
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        try { await reader.cancel(); } catch {}
+        throw new Error('响应体过大');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
   return _dec.decode(buf);
 }
 
