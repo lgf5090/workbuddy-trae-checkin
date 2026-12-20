@@ -8323,7 +8323,7 @@ function htmlResponse(body, status = 200) {
     'Cache-Control': 'no-cache',
     'ETag': '"' + pageEtag() + '"',
     'Content-Security-Policy':
-      "default-src 'self' blob:; script-src 'self'; " +
+      "default-src 'self'; script-src 'self'; " +
       "style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
       "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     // same-origin-allow-popups：保留跨窗口隔离能力，同时允许扫码登录弹窗跨域导航后仍能被打开方引用/关闭
@@ -17146,13 +17146,14 @@ export default {
           headers: {
             'Content-Type': 'image/svg+xml; charset=utf-8',
             'Cache-Control': 'public, max-age=604800',
+            'X-Content-Type-Options': 'nosniff',
           },
         });
       }
       if (path === '/favicon.ico') return Response.redirect(url.origin + '/favicon.svg', 302);
       if (path === '/apple-touch-icon.png') {
         return new Response(appleIcon(), {
-          headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=604800' },
+          headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=604800', 'X-Content-Type-Options': 'nosniff' },
         });
       }
 
