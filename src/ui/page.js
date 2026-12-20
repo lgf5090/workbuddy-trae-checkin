@@ -473,7 +473,7 @@ const PAGE_CSS = `
     -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-top:1px solid var(--line)}
   .bottom-item{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
     height:100%;padding:0 2px;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--dim);
-    font-size:var(--fs-xs);font-weight:500;overflow:hidden}
+    font-size:11px;font-weight:500;overflow:hidden;white-space:nowrap}
   .bottom-item>span:not(.bi-ico){max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .bottom-item svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;
     stroke-linecap:round;stroke-linejoin:round}
@@ -657,6 +657,8 @@ const PAGE_CSS = `
     border-radius:50%;transition:.15s;box-shadow:0 1px 2px rgba(9,9,11,.25)}
   .sw input:checked + i{background:var(--pri)}
   .sw input:checked + i::after{transform:translateX(14px);background:var(--pri-ink)}
+  .sw input:disabled + i{opacity:.5;cursor:not-allowed}
+  .sw input:disabled{cursor:not-allowed}
   .sw input:focus-visible + i{outline:2px solid var(--txt);outline-offset:2px}
   @media (pointer:coarse){
     .sw{width:42px;height:24px}
@@ -680,14 +682,14 @@ const PAGE_CSS = `
   @media (min-width:1101px){
     /* 桌面端：次要行操作收成纯图标，避免表格被撑出横向滚动 */
     .list td.ops button[data-bal] .op-t,
-    .list td.ops button[data-reauth] .op-t,
     .list td.ops button[data-info] .op-t,
+    .list td.ops button[data-reauth] .op-t,
     .list td.ops button[data-machine] .op-t,
     .list td.ops button[data-cookie] .op-t,
     .list td.ops button[data-mode] .op-t{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
     .list td.ops button[data-bal],
-    .list td.ops button[data-reauth],
     .list td.ops button[data-info],
+    .list td.ops button[data-reauth],
     .list td.ops button[data-machine],
     .list td.ops button[data-cookie],
     .list td.ops button[data-mode]{padding:0 7px}
@@ -756,20 +758,6 @@ const PAGE_CSS = `
   .db-inp{width:100%;font-size:var(--fs-sm)}
   .db-cookie{width:100%;min-height:96px;resize:vertical;font-size:var(--fs-xs);line-height:1.6;font-family:var(--mono)}
   .db-inp:focus,.db-cookie:focus{border-color:var(--txt);box-shadow:0 0 0 3px var(--ring)}
-
-  /* 设备通行证 */
-  .pass-input{width:100%;box-sizing:border-box;margin-top:4px;padding:9px 11px;border:1px solid var(--input);
-    border-radius:8px;background:var(--surface-2);color:var(--txt);font-family:var(--mono);font-size:var(--fs-xs);
-    line-height:1.55;resize:vertical;outline:none;transition:border-color .15s,box-shadow .15s}
-  .pass-input:focus{border-color:var(--txt);box-shadow:0 0 0 3px var(--ring)}
-  .pass-ok{display:flex;align-items:center;gap:8px;margin-top:4px;padding:9px 11px;border-radius:8px;
-    background:var(--ok-bg);color:var(--ok);font-size:var(--fs-xs);font-family:var(--mono);word-break:break-all}
-  .pass-bad{background:var(--warn-bg);color:var(--warn)}
-  .pass-help{margin-top:10px;padding:11px 12px;border-radius:8px;background:var(--surface-2);border:1px solid var(--line)}
-  .pass-help pre{margin:6px 0 0;font-family:var(--mono);font-size:var(--fs-xs);line-height:1.6;color:var(--txt);
-    white-space:pre-wrap;word-break:break-all}
-  .pass-steps{margin:10px 0 0;padding-left:18px;font-size:var(--fs-xs);color:var(--dim);line-height:1.7}
-  .pass-steps li{margin:2px 0}
 
   /* 工具类 */
   .hint-mt{margin:5px 0 0}
