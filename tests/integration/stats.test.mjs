@@ -34,7 +34,7 @@ test('/api/stats 聚合真实 KV 数据并排除已删除账号排行', async (t
   assert.deepEqual(ids, ['a1', 'a2']);
 });
 
-test('/api/stats 需要会话，days 会被限制在 180 以内', async (t) => {
+test('/api/stats 需要会话，days 会被限制在 30 以内', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());
 
@@ -50,7 +50,7 @@ test('/api/stats 需要会话，days 会被限制在 180 以内', async (t) => {
   const res = await h.fetch('/api/stats?days=999', { headers: cookieHeader(cookie) });
   assert.equal(res.status, 200);
   const data = await res.json();
-  assert.equal(data.range.days, 180);
+  assert.equal(data.range.days, 30);
 });
 
 test('/api/stats 会合并抢锁失败时留下的按天 delta', async (t) => {
@@ -69,6 +69,7 @@ test('/api/stats 会合并抢锁失败时留下的按天 delta', async (t) => {
     day: today,
     rows: [['a1', 'error', 0, null, 'A'], ['a2', 'checked', 5, null, 'B']],
   }));
+  await h.kv.put('trae:statd:dirty', '1');
 
   const { cookie } = await h.login();
   const data = await (await h.fetch('/api/stats?days=1', { headers: cookieHeader(cookie) })).json();

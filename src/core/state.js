@@ -2,7 +2,7 @@
  * 签到状态口径与并发合并规则
  */
 
-const STAT_TTL = 300 * 86400;
+const STAT_TTL = 30 * 86400;
 const FAIL_STATES = new Set(['error', 'token_dead']);
 const OK_STATES = new Set(['checked', 'already']);
 /* 统计里算「这天签到了」的状态：和外壳 STAT_OK 保持一致 */

@@ -478,7 +478,7 @@ const kit = makePlatformKit({
     if (acct.lastOkDate !== bjDay(now)) return null;
     if (Number(acct.cooldownUntil || 0) > now) return null;
     const staleCredit = acct.lastCredit != null && !['balance', 'claim'].includes(String(acct.creditSource || ''));
-    const staleBalance = !acct.balanceAt || now - Number(acct.balanceAt) > 6 * 3600e3;
+    const staleBalance = !acct.balanceAt || now - Number(acct.balanceAt) > 24 * 3600e3;
     if (staleCredit || staleBalance) return null;
     return {
       id: acct.id,
@@ -1198,10 +1198,14 @@ async function saveScannedAccountInner(env, { label, refreshToken, accessToken, 
       old.publicKeyPem = String(device.publicKeyPem || '');
       old.clientId = String(clientId || old.clientId || '');
       old.platformCode = String(platform || old.platformCode || '');
-      old.lastState = 'new';
+      old.tokenRefreshedAt = Date.now();
       old.failStreak = 0;
       old.cooldownUntil = 0;
-      old.lastMsg = '重新扫码登录，已更新令牌';
+      // 今天已签成功时只换令牌，保留状态/文案/备注/积分等全部列不变
+      if (!(old.lastOkDate === bjDay() && (old.lastState === 'checked' || old.lastState === 'already'))) {
+        old.lastState = 'new';
+        old.lastMsg = '重新扫码登录，已更新令牌';
+      }
       if (!(await putAccount(env, old))) return null;
       return old;
     });

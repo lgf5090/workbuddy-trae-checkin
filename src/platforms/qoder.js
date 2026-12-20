@@ -543,10 +543,13 @@ async function persistAccountInner(env, { accessToken, refreshToken, userId, ema
         if (machineId) old.machineId = String(machineId || '');
         if (uid) old.userId = uid;
         old.tokenRefreshedAt = Date.now();
-        old.lastState = 'new';
         old.failStreak = 0;
         old.cooldownUntil = 0;
-        old.lastMsg = '重新授权，已更新令牌';
+        // 今天已签成功时只换令牌，保留状态/文案/备注/积分等全部列不变
+        if (!(old.lastOkDate === bjDay() && (old.lastState === 'checked' || old.lastState === 'already'))) {
+          old.lastState = 'new';
+          old.lastMsg = '重新授权，已更新令牌';
+        }
         if (!(await putAccount(env, old))) return null;
         return old;
       });

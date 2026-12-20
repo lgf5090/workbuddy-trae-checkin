@@ -759,10 +759,13 @@ async function persistAccountInner(env, { accessToken, refreshToken, expiresAtMs
       if (uid) fresh.subject = uid;
       fresh.region = reg.key;
       fresh.tokenRefreshedAt = Date.now();
-      fresh.lastState = 'new';
-      fresh.lastMsg = '重新授权，已更新令牌';
       fresh.failStreak = 0;
       fresh.cooldownUntil = 0;
+      // 今天已签成功时只换令牌，保留状态/文案/备注/积分等全部列不变
+      if (!(fresh.lastOkDate === bjDay() && (fresh.lastState === 'checked' || fresh.lastState === 'already'))) {
+        fresh.lastState = 'new';
+        fresh.lastMsg = '重新授权，已更新令牌';
+      }
       await putAccount(env, fresh);
       return fresh;
     });

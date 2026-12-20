@@ -62,6 +62,11 @@ const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
  */
 async function readStatDeltas(env, platform, days) {
   const prefix = platform + ':statd:';
+  // 无冲突脏标记时跳过 list（正常路径 99.9% 无 delta，省下 5 次 list/次）
+  try {
+    const dirty = await env.KV.get(prefix + 'dirty');
+    if (!dirty) return [];
+  } catch { /* 读失败兜底走 list */ }
   const keys = [];
   try {
     let cursor;
@@ -93,7 +98,7 @@ async function readStatDeltas(env, platform, days) {
 
 async function buildStats(env, days) {
   if (!env.KV) throw new Error('未绑定 KV：统计需要 KV 命名空间');
-  const n = Math.min(Math.max(Math.floor(Number(days)) || 30, 1), 180);
+  const n = Math.min(Math.max(Math.floor(Number(days)) || 30, 1), 30);
   const cacheKey = String(n);
   const statsCache = statsCacheOf(env);
   const hit = statsCache && statsCache.get(cacheKey);

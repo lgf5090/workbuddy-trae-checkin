@@ -345,10 +345,13 @@ async function persistAccountInner(env, { refreshToken, label, accessToken, regi
       if (cleanDomain) old.domain = cleanDomain;
       old.region = reg.key;
       old.tokenRefreshedAt = Date.now();
-      old.lastState = 'new';
       old.failStreak = 0;
       old.cooldownUntil = 0;
-      old.lastMsg = '重新扫码登录，已更新令牌';
+      // 今天已签成功时只换令牌，保留状态/文案/备注/积分等全部列不变
+      if (!(old.lastOkDate === bjDay() && (old.lastState === 'checked' || old.lastState === 'already'))) {
+        old.lastState = 'new';
+        old.lastMsg = '重新扫码登录，已更新令牌';
+      }
       if (!old.label) old.label = name;
       if (!(await putAccount(env, old))) return null;
       return old;
