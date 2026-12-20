@@ -4673,12 +4673,17 @@ $('#backupImport').onclick = function(){
       uiConfirm('将新增 ' + preview.created + ' 个、覆盖 ' + preview.overwritten + ' 个、跳过 ' + preview.skipped + ' 个、失败 ' + preview.failed + ' 个账号。\\n覆盖会把备份里的旧令牌写回当前部署（旧令牌可能已被轮换失效），确定继续？', function(){
         btn.disabled = true;
         backupMessage('导入中…');
-        importLoop(pass, payload, 0, { imported:0, created:0, overwritten:0, skipped:0, failed:0 }, false)
-          .then(function(acc){
-            backupMessage('已导入 ' + acc.imported + ' 个账号（跳过 ' + acc.skipped + '，失败 ' + acc.failed + '）');
+        const acc = { imported:0, created:0, overwritten:0, skipped:0, failed:0 };
+        importLoop(pass, payload, 0, acc, false)
+          .then(function(done){
+            backupMessage('已导入 ' + done.imported + ' 个账号（跳过 ' + done.skipped + '，失败 ' + done.failed + '）');
             return loadAll();
           })
-          .catch(function(e){ backupMessage('导入失败：' + String(e.message || e)); })
+          .catch(function(e){
+            const partial = acc.imported ? '（前序批次已写入 ' + acc.imported + ' 个）' : '';
+            backupMessage('导入失败' + partial + '：' + String(e.message || e));
+            if(acc.imported) loadAll();
+          })
           .then(function(){ btn.disabled = false; });
       });
     })
