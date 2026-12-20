@@ -95,3 +95,37 @@ test('索引指向已被删除的账号时返回 null，不把孤儿映射当命
   await env.KV.delete('acct:a1');
   assert.equal(await kit.findByIndex(env, 'uid', 'u-1'), null);
 });
+
+test('索引写入失败不阻断 putAccount，但会记 warn 日志与 account_error 指标', async () => {
+  const env = makeEnv();
+  const points = [];
+  env.METRICS = { writeDataPoint(p) { points.push(p); } };
+  const kit = makeKit(env, (a) => [{ kind: 'uid', value: a.uid }]);
+  const put = env.KV.put.bind(env.KV);
+  env.KV.put = async (k, v, o) => {
+    if (String(k).startsWith('idx:')) throw new Error('kv write quota exceeded');
+    return put(k, v, o);
+  };
+
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => { warns.push(args.join(' ')); };
+  try {
+    const ok = await kit.putAccount(env, { id: 'a1', label: '甲', uid: 'u-1' });
+    assert.equal(ok, true, '索引是旁路，账号本身仍应写入成功');
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.equal((await kit.getAccount(env, 'a1')).label, '甲');
+  const line = warns.map((w) => JSON.parse(w)).find((l) => l.event === 'account.index_put_failed');
+  assert.ok(line, '应输出 account.index_put_failed 警告日志');
+  assert.equal(line.level, 'warn');
+  assert.equal(line.platform, 'dedup');
+  assert.equal(line.kind, 'uid');
+  assert.equal(line.account, 'a1');
+  assert.match(line.error, /kv write quota exceeded/);
+  const metric = points.find((p) => p.indexes && p.indexes[0] === 'account_error');
+  assert.ok(metric, '应记录 account_error 指标');
+  assert.deepEqual(metric.blobs.slice(0, 3), ['account_error', 'dedup', 'index_put']);
+  assert.deepEqual(metric.doubles, [1]);
+});
