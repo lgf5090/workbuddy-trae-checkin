@@ -844,7 +844,16 @@ function makePlatformKit(spec) {
       // 每次都写索引会让 KV 日写入配额成倍放大（免费版 1000 次/天）。
       if ((await kv(env).get(key)) === String(id)) return;
       await kv(env).put(key, String(id));
-    } catch { /* 索引是旁路，失败不影响账号本身 */ }
+    } catch (e) {
+      // 索引是旁路，失败不影响账号本身；但要留痕并计数，否则去重索引静默缺失很难排查
+      logEvent(env, 'warn', 'account.index_put_failed', {
+        platform,
+        kind,
+        account: id,
+        error: String((e && e.message) || e),
+      });
+      recordMetric(env, 'account_error', [platform, 'index_put'], [1]);
+    }
   }
   async function indexDelete(env, kind, value) {
     if (!value) return;
