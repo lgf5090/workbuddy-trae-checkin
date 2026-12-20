@@ -40,10 +40,12 @@ test('静态资源：首页、CSS/JS、图标、ETag/304', async (t) => {
   const svg = await h.fetch('/favicon.svg');
   assert.equal(svg.status, 200);
   assert.match(svg.headers.get('content-type') || '', /image\/svg/);
+  assert.equal(svg.headers.get('x-content-type-options'), 'nosniff');
 
   const png = await h.fetch('/apple-touch-icon.png');
   assert.equal(png.status, 200);
   assert.match(png.headers.get('content-type') || '', /image\/png/);
+  assert.equal(png.headers.get('x-content-type-options'), 'nosniff');
 });
 
 test('公开入口：/health 与 /qq/openid-helper.mjs 不需要登录', async (t) => {

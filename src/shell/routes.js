@@ -73,6 +73,7 @@ export default {
         return new Response(FAVICON_SVG, {
           headers: {
             'Content-Type': 'image/svg+xml; charset=utf-8',
+            'X-Content-Type-Options': 'nosniff',
             'Cache-Control': 'public, max-age=604800',
           },
         });
@@ -80,7 +81,7 @@ export default {
       if (path === '/favicon.ico') return Response.redirect(url.origin + '/favicon.svg', 302);
       if (path === '/apple-touch-icon.png') {
         return new Response(appleIcon(), {
-          headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=604800' },
+          headers: { 'Content-Type': 'image/png', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=604800' },
         });
       }
 

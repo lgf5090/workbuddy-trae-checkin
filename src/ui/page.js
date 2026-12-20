@@ -54,7 +54,7 @@ function htmlResponse(body, status = 200) {
     'Cache-Control': 'no-cache',
     'ETag': '"' + pageEtag() + '"',
     'Content-Security-Policy':
-      "default-src 'self' blob:; script-src 'self'; " +
+      "default-src 'self'; script-src 'self'; " +
       "style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
       "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     // same-origin-allow-popups：保留跨窗口隔离能力，同时允许扫码登录弹窗跨域导航后仍能被打开方引用/关闭
