@@ -1940,13 +1940,6 @@ function bindDel(){
       return;
     }
 
-    const reauth = t.closest('[data-reauth]');
-    if(reauth){
-      const parts = reauth.dataset.reauth.split('|');
-      reauthAccount(parts[0], parts[1]);
-      return;
-    }
-
     const more = t.closest('[data-more]');
     if(more){
       ev.stopPropagation();
@@ -1958,6 +1951,13 @@ function bindDel(){
     if(one){
       const parts = one.dataset.one.split('|');
       runAccount(parts[0], parts[1], parts[2] === '1');
+      return;
+    }
+
+    const reauth = t.closest('[data-reauth]');
+    if(reauth){
+      const parts = reauth.dataset.reauth.split('|');
+      reauthAccount(parts[0], parts[1]);
       return;
     }
 
@@ -2574,7 +2574,7 @@ function loadStats(days, force){
   box.innerHTML = '<div class="empty">统计中…</div>';
   return api('/api/stats?days=' + statDays)
     .then(function(d){
-      if(seq !== statsSeq) return; // 快速切换 7/30/90 天时丢弃过期响应
+      if(seq !== statsSeq) return; // 快速切换 7/15/30 天时丢弃过期响应
       statsKey = key; statsAt = Date.now(); renderStats(d);
     })
     .catch(function(e){
@@ -3134,14 +3134,6 @@ function addPendingAccount(p, acct){
   }
   return true;
 }
-/* 删除账号后清理本地乐观缓存与待覆盖状态，防止 5 分钟内被 mergePendingAccounts 复活 */
-function forgetAccountLocal(p, id){
-  const sid = String(id || '');
-  if(!sid) return;
-  if(pendingAdded[p]) pendingAdded[p].delete(sid);
-  if(pendingRenames[p]) pendingRenames[p].delete(sid);
-  recentSign.delete(p + '|' + sid);
-}
 function mergePendingAccounts(p, d){
   const map = pendingAdded[p];
   if(!map || !d || !Array.isArray(d.accounts)) return;
@@ -3166,6 +3158,15 @@ function scheduleAddedReload(p){
 
 /* 每个平台独立的加载序号：慢请求回来时如果已有更新的请求，就丢弃旧响应，
    避免「先发后到」把新列表覆盖成旧数据。 */
+/* 删除账号后清理本地乐观缓存与待覆盖状态，防止 5 分钟内被 mergePendingAccounts 复活 */
+function forgetAccountLocal(p, id){
+  const sid = String(id || '');
+  if(!sid) return;
+  if(pendingAdded[p]) pendingAdded[p].delete(sid);
+  if(pendingRenames[p]) pendingRenames[p].delete(sid);
+  recentSign.delete(p + '|' + sid);
+}
+
 const loadSeq = { trae:0, wb:0, qoder:0, doubao:0, mm:0 };
 function load(p){
   if(!state.tok) return Promise.resolve();
@@ -3269,6 +3270,7 @@ function runPlatform(p, force){
     });
 }
 
+/* 单账号：force=true 时忽略「今日已签」，重新提交一次 */
 /* 更新令牌：按当前账号地区重新发起官方登录，成功后只替换令牌并保留备注/积分/状态等其他列 */
 function reauthAccount(p, id){
   const list = (state.data[p] && state.data[p].accounts) || [];
@@ -3301,7 +3303,6 @@ function reauthAccount(p, id){
   }
 }
 
-/* 单账号：force=true 时忽略「今日已签」，重新提交一次 */
 function runAccount(p, id, force){
   const escId = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(p + '|' + id + '|') : (p + '|' + id + '|').replace(/["\\\\]/g, '\\\\$&');
   const btns = document.querySelectorAll('[data-one^="' + escId + '"]');
