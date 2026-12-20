@@ -7,6 +7,7 @@ import { makePlatformKit, writeStatAllDay } from './core/platform-kit.js';
 import { normalizeSelfOrigin, readSelfOriginValue } from './core/self-origin.js';
 import { mergeFailStreak, mergeStatState } from './core/state.js';
 import { _openRecord, _openRecordWithKeys, _sealRecord, hashHex, masterKeyCandidates, md5Hex, oldMasterKeys } from './lib/crypto.js';
+import { b64decode, b64encode } from './lib/encoding.js';
 import { readRawBounded } from './lib/http.js';
 import { logEvent, recordMetric, redactNotifyError, sanitizeInspect } from './lib/log.js';
 import { jwtExp, runBatchSize, runBatchTimeoutMs, runBudgetMs, runPool, withKvLock } from './lib/runtime.js';
@@ -24,6 +25,8 @@ export default handler;
 
 /* 仅给 node:test 用的内部函数出口；Cloudflare 运行时不会用到，不含任何密钥 */
 export const __test = {
+  b64encode,
+  b64decode,
   jwtExp,
   safeEqual,
   isPublicHttpsUrl,
