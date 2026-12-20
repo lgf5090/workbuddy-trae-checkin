@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import fs from 'node:fs';
 
 const TODAY = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
 
@@ -108,6 +109,7 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     lastEnable: null,
     lastRename: null,
     lastRemove: null,
+    lastBulkRemove: null,
     lastRunOne: null,
     lastWbImport: null,
     wbAccounts: [],
@@ -473,6 +475,13 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
       state.accounts = state.accounts.filter((x) => x.id !== body.id);
       return json({ ok: true, removed: body.id });
     }
+    if (path === '/trae/api/accounts/bulk-remove') {
+      state.lastBulkRemove = body;
+      const ids = body && Array.isArray(body.ids) ? body.ids : [];
+      const rm = ids.filter((id) => state.accounts.some((x) => x.id === id));
+      state.accounts = state.accounts.filter((x) => !rm.includes(x.id));
+      return json({ ok: true, removed: rm, failed: [] });
+    }
     if (path === '/trae/api/run-one') {
       state.lastRunOne = body;
       return json({ id: body.id, label: 'E2E-0', state: 'checked', points: 100, failStreak: 0 });
@@ -602,6 +611,40 @@ test('行内开关、右键菜单改名与删除在重渲染后仍然可用', as
   expect(errors).toEqual([]);
 });
 
+test('批量操作：取消选择清空勾选，删除选中经确认后批量删除并刷新列表', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+
+  // 勾选两个账号 → 批量栏出现
+  await page.locator('input[data-sel="trae|a0"]').check();
+  await page.locator('input[data-sel="trae|a1"]').check();
+  await expect(page.locator('#bulkBar-trae')).toBeVisible();
+  await expect(page.locator('#bulkCnt-trae')).toContainText('已选 2');
+
+  // 取消选择（事件委托里的 /^bulkCancel-(\w+)$/ 曾被模板字符串吃成 (w+)，点击毫无反应）
+  await page.click('#bulkCancel-trae');
+  await expect(page.locator('#bulkBar-trae')).toBeHidden();
+  await expect(page.locator('input[data-sel="trae|a0"]')).not.toBeChecked();
+  await expect(page.locator('#bulkCnt-trae')).toContainText('已选 0');
+
+  // 重新勾选并删除：确认弹窗 → POST bulk-remove → 列表刷新且不再包含被删账号
+  await page.locator('input[data-sel="trae|a0"]').check();
+  await page.locator('input[data-sel="trae|a1"]').check();
+  await page.click('#bulkDel-trae');
+  await expect(page.locator('#uiModal')).toBeVisible();
+  await page.click('#uiModalOk');
+  await expect.poll(() => state.lastBulkRemove).toEqual({ ids: ['a0', 'a1'] });
+  await expect(page.locator('#toast')).toContainText('Trae：已删除 2 个账号');
+  await expect(page.locator('tr[data-id="a0"]')).toHaveCount(0);
+  await expect(page.locator('tr[data-id="a1"]')).toHaveCount(0);
+  await expect(page.locator('#bulkBar-trae')).toBeHidden();
+  expect(errors).toEqual([]);
+});
+
 test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
@@ -634,6 +677,36 @@ test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) 
   await expect(page.locator('#cntStats')).toHaveText('21/21');
   // 今日 10 分：y 轴上限应为 15 而不是多加一档变成 20
   await expect(page.locator('#statBody .chart-wrap svg')).toContainText('15');
+  expect(errors).toEqual([]);
+});
+
+test('统计页导出 CSV：无运行时异常、带 UTF-8 BOM 且包含明细行', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.click('.tab[data-tab="stats"]');
+  await expect(page.locator('#statBody')).toContainText('区间合计');
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.click('#statExport'),
+  ]);
+  expect(download.suggestedFilename()).toMatch(/^checkin-\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2}\.csv$/);
+  const file = await download.path();
+  const buf = fs.readFileSync(file);
+  expect([buf[0], buf[1], buf[2]]).toEqual([0xef, 0xbb, 0xbf]);
+  const text = buf.toString('utf8').replace(/^\uFEFF/, '');
+  const lines = text.split('\r\n');
+  expect(lines[0]).toContain('日期');
+  expect(lines[0]).toContain('合计');
+  expect(lines[0]).toContain('成功');
+  expect(lines.length).toBe(31); // 表头 + 30 天
+  // 今日行：日期与数字按原样加引号，不能被「公式注入过滤」误加单引号前缀（[+-@] 范围事故的回归）
+  expect(lines.some((l) => l.startsWith(`"${TODAY}","10"`))).toBe(true);
+  expect(lines.some((l) => l.includes(`"'${TODAY}"`))).toBe(false);
+  expect(lines.every((l) => !l.includes(`"'0"`))).toBe(true);
   expect(errors).toEqual([]);
 });
 
