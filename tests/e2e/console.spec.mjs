@@ -502,6 +502,27 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
   return state;
 }
 
+function isMobileProject(testInfo) {
+  return testInfo.project.name.startsWith('mobile');
+}
+
+/** 切换平台页签：桌面点侧栏 tab；移动端（≤900px 侧栏已平移到视口外）点底部导航 */
+async function switchTab(page, testInfo, key) {
+  if (isMobileProject(testInfo)) await page.click(`.bottom-item[data-tab="${key}"]`);
+  else await page.click(`.tab[data-tab="${key}"]`);
+}
+
+/** 打开签到通知设置：桌面在侧栏，移动端在「更多操作」底部弹层里 */
+async function openNotify(page, testInfo) {
+  if (isMobileProject(testInfo)) {
+    await page.click('#mobileMore');
+    await expect(page.locator('#mobileMenu')).toBeVisible();
+    await page.click('#mobileMenu [data-open="notify"]');
+  } else {
+    await page.click('#notifyOpen');
+  }
+}
+
 test('登录后加载列表：搜索与分页可用，事件委托不丢', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
@@ -533,7 +554,7 @@ test('登录后加载列表：搜索与分页可用，事件委托不丢', async
   expect(errors).toEqual([]);
 });
 
-test('搜索支持中文状态、地区与类型文案', async ({ page }) => {
+test('搜索支持中文状态、地区与类型文案', async ({ page }, testInfo) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   const state = await installMocks(page);
@@ -568,7 +589,7 @@ test('搜索支持中文状态、地区与类型文案', async ({ page }) => {
   await expect(page.locator('#list-trae')).toContainText('失败号');
   await page.fill('[data-search="trae"]', '');
 
-  await page.click('.tab[data-tab="wb"]');
+  await switchTab(page, testInfo, 'wb');
   await expect(page.locator('#list-wb tbody tr')).toHaveCount(2);
   await page.fill('[data-search="wb"]', '国内版');
   await expect(page.locator('#list-wb tbody tr')).toHaveCount(1);
@@ -634,7 +655,7 @@ test('右键复制账号名：剪贴板 API 不可用时走降级路径，不抛
   expect(await page.evaluate(() => globalThis.document.querySelectorAll('body > textarea').length)).toBe(0);
 });
 
-test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) => {
+test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }, testInfo) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   const state = await installMocks(page);
@@ -654,13 +675,13 @@ test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) 
   await expect(page.locator('[data-run="trae"]')).toContainText('立即签到');
 
   // 通知弹窗打开/关闭
-  await page.click('#notifyOpen');
+  await openNotify(page, testInfo);
   await expect(page.locator('#nvModal')).toBeVisible();
   await page.click('#nvClose');
   await expect(page.locator('#nvModal')).toBeHidden();
 
   // 统计页
-  await page.click('.tab[data-tab="stats"]');
+  await switchTab(page, testInfo, 'stats');
   await expect(page.locator('#panel-stats')).toBeVisible();
   await expect(page.locator('#statBody')).toContainText('区间合计');
   await expect(page.locator('#cntStats')).toHaveText('21/21');
@@ -737,6 +758,8 @@ test('排序作用于全量数据：降序时第 2 页的最新账号排到第 1
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   const state = await installMocks(page);
+  // 表头点击排序是桌面端行为：≤1100px 表头隐藏，移动端排序由「移动端可以用下拉框排序」用例单独覆盖
+  await page.setViewportSize({ width: 1440, height: 900 });
   // 让 lastRun 随 i 递增：a20 最新，而它在默认顺序里位于第 2 页
   state.accounts.forEach((a, i) => {
     a.lastRun = `${TODAY}T0${Math.floor(i / 10)}:${String(i % 10).padStart(2, '0')}:00 +08:00`;
@@ -761,6 +784,8 @@ test('「本次」列按到账积分排序且升序/降序生效', async ({ page
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   const state = await installMocks(page);
+  // 同「排序作用于全量数据」：桌面表头点击路径；移动端由下拉框用例覆盖
+  await page.setViewportSize({ width: 1440, height: 900 });
   state.accounts = [
     { ...traeAccount(0), label: '无到账', signedToday: false, lastState: 'new', lastMsg: '', lastCredit: null },
     { ...traeAccount(1), label: '一百', signedToday: true, lastState: 'checked', lastCredit: 100 },
@@ -817,7 +842,7 @@ test('全部签到走后台任务 202 + 轮询进度，完成后恢复按钮并�
   expect(errors).toEqual([]);
 });
 
-test('可访问性：关闭按钮、输入框与对话框都有可读名称，登录区是真正的表单', async ({ page }) => {
+test('可访问性：关闭按钮、输入框与对话框都有可读名称，登录区是真正的表单', async ({ page }, testInfo) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
   await installMocks(page);
@@ -833,7 +858,7 @@ test('可访问性：关闭按钮、输入框与对话框都有可读名称，�
   await expect(page.locator('#wbQrStatus')).toHaveAttribute('role', 'status');
 
   // 通知弹窗里的关闭按钮与输入框
-  await page.click('#notifyOpen');
+  await openNotify(page, testInfo);
   await expect(page.locator('#nvModal .nv-x')).toHaveAttribute('aria-label', '关闭');
   const labelled = await page.evaluate(() => {
     const rows = Array.from(globalThis.document.querySelectorAll('#nvModal .nv-row'));
