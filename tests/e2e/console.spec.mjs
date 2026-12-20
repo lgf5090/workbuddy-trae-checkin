@@ -655,6 +655,40 @@ test('右键复制账号名：剪贴板 API 不可用时走降级路径，不抛
   expect(await page.evaluate(() => globalThis.document.querySelectorAll('body > textarea').length)).toBe(0);
 });
 
+test('批量操作：取消选择清空勾选，删除选中经确认后批量删除并刷新列表', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const state = await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+
+  // 勾选两个账号 → 批量栏出现
+  await page.locator('input[data-sel="trae|a0"]').check();
+  await page.locator('input[data-sel="trae|a1"]').check();
+  await expect(page.locator('#bulkBar-trae')).toBeVisible();
+  await expect(page.locator('#bulkCnt-trae')).toContainText('已选 2');
+
+  // 取消选择（事件委托里的 /^bulkCancel-(\w+)$/ 曾被模板字符串吃成 (w+)，点击毫无反应）
+  await page.click('#bulkCancel-trae');
+  await expect(page.locator('#bulkBar-trae')).toBeHidden();
+  await expect(page.locator('input[data-sel="trae|a0"]')).not.toBeChecked();
+  await expect(page.locator('#bulkCnt-trae')).toContainText('已选 0');
+
+  // 重新勾选并删除：确认弹窗 → POST bulk-remove → 列表刷新且不再包含被删账号
+  await page.locator('input[data-sel="trae|a0"]').check();
+  await page.locator('input[data-sel="trae|a1"]').check();
+  await page.click('#bulkDel-trae');
+  await expect(page.locator('#uiModal')).toBeVisible();
+  await page.click('#uiModalOk');
+  await expect.poll(() => state.lastBulkRemove).toEqual({ ids: ['a0', 'a1'] });
+  await expect(page.locator('#toast')).toContainText('Trae：已删除 2 个账号');
+  await expect(page.locator('tr[data-id="a0"]')).toHaveCount(0);
+  await expect(page.locator('tr[data-id="a1"]')).toHaveCount(0);
+  await expect(page.locator('#bulkBar-trae')).toBeHidden();
+  expect(errors).toEqual([]);
+});
+
 test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }, testInfo) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
@@ -743,40 +777,6 @@ test('统计页导出 CSV：无运行时异常、带 UTF-8 BOM 且包含明细�
   expect(lines.some((l) => l.startsWith(`"${TODAY}","10"`))).toBe(true);
   expect(lines.some((l) => l.includes(`"'${TODAY}"`))).toBe(false);
   expect(lines.every((l) => !l.includes(`"'0"`))).toBe(true);
-  expect(errors).toEqual([]);
-});
-
-test('批量操作：取消选择清空勾选，删除选中经确认后批量删除并刷新列表', async ({ page }) => {
-  const errors = [];
-  page.on('pageerror', (e) => errors.push(String(e)));
-  const state = await installMocks(page);
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto('/');
-  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
-
-  // 勾选两个账号 → 批量栏出现
-  await page.locator('input[data-sel="trae|a0"]').check();
-  await page.locator('input[data-sel="trae|a1"]').check();
-  await expect(page.locator('#bulkBar-trae')).toBeVisible();
-  await expect(page.locator('#bulkCnt-trae')).toContainText('已选 2');
-
-  // 取消选择（事件委托里的 /^bulkCancel-(\w+)$/ 曾被模板字符串吃成 (w+)，点击毫无反应）
-  await page.click('#bulkCancel-trae');
-  await expect(page.locator('#bulkBar-trae')).toBeHidden();
-  await expect(page.locator('input[data-sel="trae|a0"]')).not.toBeChecked();
-  await expect(page.locator('#bulkCnt-trae')).toContainText('已选 0');
-
-  // 重新勾选并删除：确认弹窗 → POST bulk-remove → 列表刷新且不再包含被删账号
-  await page.locator('input[data-sel="trae|a0"]').check();
-  await page.locator('input[data-sel="trae|a1"]').check();
-  await page.click('#bulkDel-trae');
-  await expect(page.locator('#uiModal')).toBeVisible();
-  await page.click('#uiModalOk');
-  await expect.poll(() => state.lastBulkRemove).toEqual({ ids: ['a0', 'a1'] });
-  await expect(page.locator('#toast')).toContainText('Trae：已删除 2 个账号');
-  await expect(page.locator('tr[data-id="a0"]')).toHaveCount(0);
-  await expect(page.locator('tr[data-id="a1"]')).toHaveCount(0);
-  await expect(page.locator('#bulkBar-trae')).toBeHidden();
   expect(errors).toEqual([]);
 });
 
