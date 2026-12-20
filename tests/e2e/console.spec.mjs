@@ -611,6 +611,29 @@ test('行内开关、右键菜单改名与删除在重渲染后仍然可用', as
   expect(errors).toEqual([]);
 });
 
+test('右键复制账号名：剪贴板 API 不可用时走降级路径，不抛异常也不残留 textarea', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await page.addInitScript(() => {
+    try {
+      Object.defineProperty(globalThis.navigator, 'clipboard', { value: undefined, configurable: true });
+    } catch { /* 环境不允许覆盖时忽略：后面的断言依然有效 */ }
+  });
+  await installMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+
+  await page.click('[data-more="trae|a0"]');
+  await expect(page.locator('#ctxMenu')).toBeVisible();
+  await page.click('#ctxCopy');
+  // 修复前此处会抛 ReferenceError: id is not defined，toast 不出现且 textarea 残留在 body 下
+  await expect(page.locator('#toast')).toContainText(/已复制：E2E-0|复制失败/);
+  await expect(page.locator('#toast')).not.toHaveText('');
+  expect(errors).toEqual([]);
+  expect(await page.evaluate(() => globalThis.document.querySelectorAll('body > textarea').length)).toBe(0);
+});
+
 test('签到按钮、通知弹窗与统计页可正常使用', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));

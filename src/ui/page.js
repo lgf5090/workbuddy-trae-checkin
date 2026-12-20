@@ -5212,22 +5212,8 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   document.getElementById('ctxCopy').onclick = function(){
     if(!ctxTarget) return;
     const txt = ctxTarget.label || ctxTarget.id || '';
-    const done = function(){ toast('已复制：' + txt); };
-    const fail = function(){
-      const ta = document.createElement('textarea');
-      ta.value = txt;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      copyText(id).then(done, function(){ toast('复制失败'); });
-      document.body.removeChild(ta);
-    };
-    if(navigator.clipboard && navigator.clipboard.writeText){
-      navigator.clipboard.writeText(txt).then(done, fail);
-    } else {
-      fail();
-    }
+    // copyText 内部已处理「剪贴板 API 不可用 / 被拒 → execCommand 降级」两层，这里不要再手写降级分支
+    copyText(txt).then(function(){ toast('已复制：' + txt); }, function(){ toast('复制失败'); });
   };
   document.getElementById('ctxDelete').onclick = function(){
     if(!ctxTarget || !ctxTarget.delParts) return;
