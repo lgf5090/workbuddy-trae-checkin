@@ -8,7 +8,7 @@ import { _openRecordWithKeys, _sealRecord, oldMasterKeys } from '../lib/crypto.j
 import { _enc, b64urlEncode, bjDay, randomHex } from '../lib/encoding.js';
 import { json, readBody, readResponseTextBounded } from '../lib/http.js';
 import { friendlyError, logEvent, recordMetric } from '../lib/log.js';
-import { fetchWithTimeout, runBatchSize, runBatchTimeoutMs, runBudgetMs, runParentSubreqBudget, runPool, selfFetchImpl, withKvLock } from '../lib/runtime.js';
+import { fetchWithTimeout, runBatchSize, runBatchTimeoutMs, runBudgetMs, runLockTtlMs, runParentSubreqBudget, runPool, selfFetchImpl, withKvLock } from '../lib/runtime.js';
 
 
 /** 去重回退扫描上限：索引没命中时最多扫 100 条老记录，防止账号多时 CPU 爆表（PERF-04） */
@@ -798,7 +798,7 @@ function makePlatformKit(spec) {
       const parentBudget = sharedBudget ? (Number(sharedBudget.total) || runParentSubreqBudget(env)) : runParentSubreqBudget(env);
       let dispatched = 0;
 
-      const runLockTtl = Math.min(Math.max(runBudgetMs(env), 60000), 600000);
+      const runLockTtl = runLockTtlMs(env);
       const locked = await withKvLock(kv(env), 'run:' + platform, async () => {
         const grouped = await runPool(chunks, 2, async (chunk) => {
           if (Date.now() >= deadline) {

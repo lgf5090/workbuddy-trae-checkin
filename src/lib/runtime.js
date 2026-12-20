@@ -38,6 +38,13 @@ function runBudgetMs(env) {
   return Number.isFinite(n) && n >= 5000 ? Math.min(n, 840000) : 240000;
 }
 
+/** 平台运行锁的 TTL：必须覆盖「整轮运行预算 + 30s 余量」。
+ *  之前封顶 600s，但 RUN_BUDGET_MS 允许到 840s：预算调大后锁会在整轮结束前过期，
+ *  另一个 run 就能进来并发处理同一批账号（子分片 skipAcctLock=true，没有账号锁兜底）。 */
+function runLockTtlMs(env) {
+  return Math.max(runBudgetMs(env) + 30000, 60000);
+}
+
 /**
  * 批量签到每个分片包含几个账号：
  *   Trae 单账号最多 12 次 HTTP/KV 操作，默认 4 个；
@@ -167,4 +174,4 @@ async function withKvLock(kv, name, fn, ttlMs = 45000) {
   }
 }
 
-export { RUN_BATCH_SIZE, RUN_BATCH_SIZE_DEFAULT, RUN_PARENT_SUBREQ_BUDGET, fetchWithTimeout, jwtExp, runBatchSize, runBatchTimeoutMs, runBudgetMs, runParentSubreqBudget, runPool, selfFetchImpl, withKvLock };
+export { RUN_BATCH_SIZE, RUN_BATCH_SIZE_DEFAULT, RUN_PARENT_SUBREQ_BUDGET, fetchWithTimeout, jwtExp, runBatchSize, runBatchTimeoutMs, runBudgetMs, runLockTtlMs, runParentSubreqBudget, runPool, selfFetchImpl, withKvLock };

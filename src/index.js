@@ -10,7 +10,7 @@ import { _openRecord, _openRecordWithKeys, _sealRecord, hashHex, masterKeyCandid
 import { b64decode, b64encode } from './lib/encoding.js';
 import { readRawBounded } from './lib/http.js';
 import { logEvent, recordMetric, redactNotifyError, sanitizeInspect } from './lib/log.js';
-import { jwtExp, runBatchSize, runBatchTimeoutMs, runBudgetMs, runPool, withKvLock } from './lib/runtime.js';
+import { jwtExp, runBatchSize, runBatchTimeoutMs, runBudgetMs, runLockTtlMs, runPool, withKvLock } from './lib/runtime.js';
 import { Qoder } from './platforms/qoder.js';
 import { normalizeQrImage } from './platforms/doubao.js';
 import { Trae } from './platforms/trae.js';
@@ -46,6 +46,7 @@ export const __test = {
   logEvent,
   recordMetric,
   runBudgetMs,
+  runLockTtlMs,
   runBatchSize,
   runBatchTimeoutMs,
   mergeFailStreak,
