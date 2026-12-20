@@ -1315,7 +1315,10 @@ function api(path, opts){
     throw e;
   });
   return req.then(function(res){
-    return res.json().catch(function(){
+    return res.json().catch(function(err){
+      if(err && err.name === 'AbortError'){
+        throw new Error('请求超时，请稍后重试');
+      }
       // HTTP 200 但不是 JSON（网关错误页/空响应）不能当成成功对象继续渲染
       if(res.status === 401){
         const msg = '登录已失效，请重新登录';
