@@ -2008,9 +2008,10 @@ function bindDel(){
   document.addEventListener('click', function(ev){
     const t = ev.target;
     if(!t || !t.id) return;
-    const m = t.id.match(/^bulkDel-(\w+)$/);
+    // 注意：这是模板字符串，\w 必须写成 \\w，否则生成的页面 JS 会变成字面量 (w+)
+    const m = t.id.match(/^bulkDel-(\\w+)$/);
     if(m){ bulkDelete(m[1]); return; }
-    const c = t.id.match(/^bulkCancel-(\w+)$/);
+    const c = t.id.match(/^bulkCancel-(\\w+)$/);
     if(c){
       const p = c[1];
       if(selectedSet[p]) selectedSet[p].clear();
@@ -3672,10 +3673,11 @@ $('#statExport').onclick = function(){
     '合计', '成功', '失败',
     ...keys.map(function(k){ return names[k] + '失败'; }),
   ].join(',')];
-  // 防止 CSV 公式注入：以 = + - @ \t \r 开头的单元格前加单引号
+  // 防止 CSV 公式注入：以 = + - @ TAB CR 开头的单元格前加单引号（注释里别写反斜杠加 t/r：模板字符串会把它变成真实控制字符，截断注释后剩下的文字会被当成语句执行）
   const csvCell = function(v){
     let s = String(v == null ? '' : v);
-    if(/^[=+\-@\\t\\r]/.test(s)) s = "'" + s;
+    // 模板字符串会吃掉单反斜杠：\\- 才能生成正则里的转义连字符，否则 [+-@] 会变成 + 到 @ 的字符范围（数字全中招）
+    if(/^[=+\\-@\\t\\r]/.test(s)) s = "'" + s;
     return '"' + s.replace(/"/g, '""') + '"';
   };
   d.days.forEach(function(r){
