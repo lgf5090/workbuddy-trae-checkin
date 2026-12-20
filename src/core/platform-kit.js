@@ -33,6 +33,59 @@ const DEDUP_FALLBACK_LIMIT = 100;
  *   fields     (a, now, today) => 平台专属对外字段
  *   listHooks  { extra(env, ctx), patch(account, ctx, extra) } 列表附加信息（可选）
  */
+/** 写入跨平台每日聚合统计键 stat:all:YYYY-MM-DD（5 平台合为一键，读取次数降为 1/5） */
+async function writeStatAllDay(env, platform, day, rows) {
+  if (!env || !env.KV || !platform || !rows || !rows.length) return;
+  const key = 'stat:all:' + day;
+  const apply = async () => {
+    let all = {};
+    const raw = await env.KV.get(key);
+    if (raw) {
+      try { all = JSON.parse(raw) || {}; } catch { all = {}; }
+    }
+    const box = all[platform] && typeof all[platform] === 'object' ? all[platform] : {};
+    for (const r of rows) {
+      const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
+      const bal = r.credits == null ? NaN : Number(r.credits);
+      const label = String(r.label || '').slice(0, 40);
+      const prev = box[r.id];
+      const prevPt = prev ? Number(prev[1]) || 0 : 0;
+      const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
+      const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
+      box[r.id] = [
+        mergeStatState(prev ? prev[0] : '', r.state),
+        Math.max(prevPt, pt),
+        balNow == null ? prevBal : balNow,
+        label || (prev ? prev[3] || '' : ''),
+      ];
+    }
+    box.__at = Date.now();
+    all[platform] = box;
+    await env.KV.put(key, JSON.stringify(all), { expirationTtl: STAT_TTL });
+  };
+  let locked = { busy: true };
+  let failed = null;
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 80 * (1 << attempt) + Math.random() * 80));
+      locked = await withKvLock(env.KV, key, apply, 15000);
+      if (!locked.busy) break;
+    }
+  } catch (e) {
+    failed = e;
+  }
+  if (failed || locked.busy) {
+    // 不能静默：stat:all 会停留在旧快照，buildStats 只有在发现聚合缺某个平台时才会回退读分平台日键；
+    // 写失败/抢锁失败本身必须可观测，否则这类「某天少一个平台」的漏数据永远查不到原因。
+    logEvent(env, 'warn', failed ? 'stats.all_write_failed' : 'stats.all_lock_busy', {
+      platform,
+      day,
+      error: failed ? String((failed && failed.message) || failed) : '',
+    });
+    recordMetric(env, 'stats_error', [platform, failed ? 'all_write' : 'all_busy'], [1]);
+  }
+}
+
 function makePlatformKit(spec) {
   const { kv, masterKey, info, selfPrefix, signin, fields, listHooks } = spec;
   const indexOf = spec.indexOf || null;
@@ -554,44 +607,6 @@ function makePlatformKit(spec) {
       await writeStatAllDay(env, platform, day, rows).catch(() => null);
     } catch {
       /* 统计是旁路，坏了不影响签到 */
-    }
-  }
-
-  /** 写入跨平台每日聚合统计键 stat:all:YYYY-MM-DD（5 平台合为一键，读取次数降为 1/5） */
-  async function writeStatAllDay(env, plat, day, rows) {
-    if (!env || !env.KV || !plat || !rows || !rows.length) return;
-    const key = 'stat:all:' + day;
-    const apply = async () => {
-      let all = {};
-      const raw = await env.KV.get(key);
-      if (raw) {
-        try { all = JSON.parse(raw) || {}; } catch { all = {}; }
-      }
-      const box = all[plat] && typeof all[plat] === 'object' ? all[plat] : {};
-      for (const r of rows) {
-        const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
-        const bal = r.credits == null ? NaN : Number(r.credits);
-        const label = String(r.label || '').slice(0, 40);
-        const prev = box[r.id];
-        const prevPt = prev ? Number(prev[1]) || 0 : 0;
-        const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
-        const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
-        box[r.id] = [
-          mergeStatState(prev ? prev[0] : '', r.state),
-          Math.max(prevPt, pt),
-          balNow == null ? prevBal : balNow,
-          label || (prev ? prev[3] || '' : ''),
-        ];
-      }
-      box.__at = Date.now();
-      all[plat] = box;
-      await env.KV.put(key, JSON.stringify(all), { expirationTtl: STAT_TTL });
-    };
-    let locked = { busy: true };
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (attempt) await new Promise((r) => setTimeout(r, 80 * (1 << attempt) + Math.random() * 80));
-      locked = await withKvLock(env.KV, key, apply, 15000);
-      if (!locked.busy) break;
     }
   }
 
@@ -1193,4 +1208,4 @@ function makeModuleFetch({ routes }) {
   };
 }
 
-export { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit };
+export { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit, writeStatAllDay };

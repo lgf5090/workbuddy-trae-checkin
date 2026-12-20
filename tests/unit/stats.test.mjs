@@ -58,3 +58,48 @@ test('buildStats：rate 不计失败，已删除账号不进排行', async () =>
   const ids = d.accounts.map((x) => x.id).sort();
   assert.deepEqual(ids, ['a1', 'a2']);
 });
+
+test('buildStats：stat:all 聚合缺某平台时回退读该平台当日日键，不静默漏数据', async () => {
+  const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  const kv = makeKV({
+    // 聚合键停在旧快照：只有 trae（模拟 wb 写 stat:all 时抢锁失败）
+    [`stat:all:${today}`]: JSON.stringify({
+      trae: { a1: ['checked', 30, null, 'A'], __at: Date.now() - 1000 },
+    }),
+    // wb 的分平台日键已更新
+    [`wb:stat:${today}`]: JSON.stringify({ b1: ['checked', 20, null, 'B'], __at: Date.now() }),
+    'trae:acct:a1': 'x',
+    'wb:acct:b1': 'x',
+  });
+  const d = await __test.buildStats({ KV: kv }, 1);
+  const wb = d.platforms.find((p) => p.key === 'wb');
+  assert.equal(wb.points, 20, '聚合缺 wb 时必须回退读取 wb 的分平台日键');
+  assert.equal(wb.ok, 1);
+  assert.equal(d.summary.today, 50);
+  assert.deepEqual(d.accounts.map((x) => x.id).sort(), ['a1', 'b1']);
+});
+
+test('writeStatAllDay：抢锁失败不静默，记录告警日志且不覆盖旧聚合', async () => {
+  const day = '2026-12-20';
+  const lockKey = 'lock:stat:all:' + day;
+  const kv = makeKV({
+    [lockKey]: JSON.stringify({ token: 'other-holder', exp: Date.now() + 60000 }),
+    ['stat:all:' + day]: JSON.stringify({ trae: { a1: ['checked', 10, null, 'A'], __at: 1 } }),
+  });
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warns.push(args.join(' '));
+  try {
+    await __test.writeStatAllDay({ KV: kv }, 'wb', day, [
+      { id: 'b1', state: 'checked', points: 20, label: 'B' },
+    ]);
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.ok(
+    warns.some((l) => l.includes('stats.all_lock_busy') && l.includes('"platform":"wb"')),
+    '抢锁失败应输出 stats.all_lock_busy 告警，实际日志：' + warns.join(' | '),
+  );
+  const raw = await kv.get('stat:all:' + day);
+  assert.equal(raw.includes('wb'), false, '抢锁失败时不能覆盖已有聚合键');
+});

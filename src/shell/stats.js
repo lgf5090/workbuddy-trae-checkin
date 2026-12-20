@@ -153,6 +153,7 @@ async function buildStats(env, days) {
   };
 
   const missingDays = [];
+  const missingPlatformDays = [];
   await runPool(list, 16, async (day) => {
     let agg = null;
     try {
@@ -163,6 +164,10 @@ async function buildStats(env, days) {
       for (const p of STAT_PLATFORMS) {
         if (agg[p.key] && typeof agg[p.key] === 'object') {
           mergeDayBucket(p.key, day, agg[p.key]);
+        } else {
+          // 聚合键里缺这个平台（例如该平台写 stat:all 时抢锁失败，聚合键停在旧快照）：
+          // 回退读该平台当天的分平台日键，避免当天的数据被静默漏掉
+          missingPlatformDays.push({ platform: p.key, day });
         }
       }
       return;
@@ -170,11 +175,12 @@ async function buildStats(env, days) {
     missingDays.push(day);
   });
 
-  if (missingDays.length) {
+  if (missingDays.length || missingPlatformDays.length) {
     const dayTasks = [];
     for (const p of STAT_PLATFORMS) {
       for (const d of missingDays) dayTasks.push({ platform: p.key, day: d });
     }
+    for (const t of missingPlatformDays) dayTasks.push(t);
     await runPool(dayTasks, 16, async ({ platform, day }) => {
       const bucket = await readStatDay(env, platform, day);
       mergeDayBucket(platform, day, bucket);

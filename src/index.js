@@ -3,7 +3,7 @@
  */
 import { rateLimitIp, revokeSessions, safeEqual, signSession, verifySession } from './core/auth.js';
 import { clipNotifyText, isEmailAddress, isPublicHttpsUrl, nvOpen, nvOpenDetailed, nvSeal, summarizeResult, tally } from './core/notify.js';
-import { makePlatformKit } from './core/platform-kit.js';
+import { makePlatformKit, writeStatAllDay } from './core/platform-kit.js';
 import { normalizeSelfOrigin, readSelfOriginValue } from './core/self-origin.js';
 import { mergeFailStreak, mergeStatState } from './core/state.js';
 import { _openRecord, _openRecordWithKeys, _sealRecord, hashHex, masterKeyCandidates, md5Hex, oldMasterKeys } from './lib/crypto.js';
@@ -68,6 +68,7 @@ export const __test = {
   withKvLock,
   cronPlatforms,
   makePlatformKit,
+  writeStatAllDay,
   normalizeQrImage,
   // 性能缓存测试钩子（只暴露无密钥的内部函数）
   traeImportPrivateKey: Trae.__test.importPrivateKey,
