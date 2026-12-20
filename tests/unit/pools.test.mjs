@@ -59,6 +59,14 @@ test('runBudgetMs 读取环境变量并限制在安全区间', () => {
   assert.equal(__test.runBudgetMs({ RUN_BUDGET_MS: 'abc' }), 240000);
 });
 
+test('runLockTtlMs 覆盖整轮运行预算 + 30s 余量，不再被 600s 封顶截断', () => {
+  assert.equal(__test.runLockTtlMs({}), 270000);
+  assert.equal(__test.runLockTtlMs({ RUN_BUDGET_MS: '30000' }), 60000);
+  assert.equal(__test.runLockTtlMs({ RUN_BUDGET_MS: '840000' }), 870000);
+  const maxBudget = __test.runBudgetMs({ RUN_BUDGET_MS: '9999999' });
+  assert.ok(__test.runLockTtlMs({ RUN_BUDGET_MS: '9999999' }) > maxBudget, '锁 TTL 必须大于整轮预算，否则锁会提前过期');
+});
+
 test('runBatchSize 可配置并限制在安全区间', () => {
   assert.equal(__test.runBatchSize({}), 6);
   assert.equal(__test.runBatchSize({ RUN_BATCH_SIZE: '4' }), 4);

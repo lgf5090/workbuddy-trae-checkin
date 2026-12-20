@@ -292,6 +292,13 @@ function runBudgetMs(env) {
   return Number.isFinite(n) && n >= 5000 ? Math.min(n, 840000) : 240000;
 }
 
+/** 平台运行锁的 TTL：必须覆盖「整轮运行预算 + 30s 余量」。
+ *  之前封顶 600s，但 RUN_BUDGET_MS 允许到 840s：预算调大后锁会在整轮结束前过期，
+ *  另一个 run 就能进来并发处理同一批账号（子分片 skipAcctLock=true，没有账号锁兜底）。 */
+function runLockTtlMs(env) {
+  return Math.max(runBudgetMs(env) + 30000, 60000);
+}
+
 /**
  * 一次自请求最多处理几个账号。
  * 子调用各自拥有独立的 50 子请求配额，所以分片大小要看「每账号请求数 × 账号数」：
@@ -1512,7 +1519,7 @@ function makePlatformKit(spec) {
       const parentBudget = sharedBudget ? (Number(sharedBudget.total) || runParentSubreqBudget(env)) : runParentSubreqBudget(env);
       let dispatched = 0;
 
-      const runLockTtl = Math.min(Math.max(runBudgetMs(env), 60000), 600000);
+      const runLockTtl = runLockTtlMs(env);
       const locked = await withKvLock(kv(env), 'run:' + platform, async () => {
         const grouped = await runPool(chunks, 2, async (chunk) => {
           if (Date.now() >= deadline) {
@@ -17777,6 +17784,7 @@ export const __test = {
   logEvent,
   recordMetric,
   runBudgetMs,
+  runLockTtlMs,
   runBatchSize,
   runBatchTimeoutMs,
   mergeFailStreak,
