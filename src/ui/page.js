@@ -5358,15 +5358,13 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   /* 全局搜索：代理到当前平台的表格搜索框 */
   const gs = document.getElementById('globalSearch');
   if(gs){
-    let timer = 0;
     gs.addEventListener('input', function(){
       const p = state.tab;
       if(p === 'stats' || !Object.prototype.hasOwnProperty.call(listSearch, p)) return;
       const inp = document.querySelector('[data-search="' + p + '"]');
       if(!inp) return;
       inp.value = gs.value;
-      clearTimeout(timer);
-      timer = setTimeout(function(){ inp.dispatchEvent(new Event('input', { bubbles: true })); }, 120);
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
     });
   }
 })();
