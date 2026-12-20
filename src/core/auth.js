@@ -327,10 +327,16 @@ function expandIpv6(s) {
   if (halves.length > 2) return null;
   const left = halves[0] ? halves[0].split(':') : [];
   const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-  if (halves.length === 1) return left.length === 8 ? left : null;
+  if (halves.length === 1) {
+    if (left.length !== 8) return null;
+    if (left.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+    return left.map((g) => parseInt(g, 16).toString(16));
+  }
   const missing = 8 - left.length - right.length;
   if (missing < 1) return null;
-  return [...left, ...Array(missing).fill('0'), ...right];
+  const all = [...left, ...Array(missing).fill('0'), ...right];
+  if (all.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+  return all.map((g) => parseInt(g, 16).toString(16));
 }
 
 /** 限流按 IP 聚合：IPv6 收拢到 /64（规范化去前导零，IPv4 映射地址还原为 IPv4），避免轮换后缀或前导零绕过 */
