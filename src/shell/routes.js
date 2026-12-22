@@ -5,7 +5,7 @@ import { effectiveVersions } from '../config/upstream.js';
 import { PLATFORM_KEYS } from '../config/platforms.js';
 import { SESSION_TTL, checkAdmin, checkLoginRate, clearLoginRate, cookieValue, edgeLoginLimit, guardAdmin, invalidateSessionDev, rateLimitIp, recordLoginFailure, requireCron, revokeSessions, safeEqual, sessionCookie, sessionFloor, signSession, trustedCtx } from '../core/auth.js';
 import { QQ_OPENID_HELPER, isEmailAddress, isPublicHttpsUrl, loadNotifyConfigStrict, notifyChannels, notifyConfigForUi, notifyManualFailure, notifyRun, openidHelperSha256, saveNotifyConfig, sendLoginAlertThrottled } from '../core/notify.js';
-import { SELF_ORIGIN_KEY, checkCrossSite, readSelfOriginValue, rememberSelfOrigin } from '../core/self-origin.js';
+import { SELF_ORIGIN_KEY, checkCrossSite, rememberSelfOrigin } from '../core/self-origin.js';
 import { masterKeyCandidates, oldMasterKeys } from '../lib/crypto.js';
 import { _dec, b64urlDecode } from '../lib/encoding.js';
 import { MAX_BODY_BYTES, json, readBody } from '../lib/http.js';
@@ -14,7 +14,7 @@ import { runBudgetMs } from '../lib/runtime.js';
 import { IMPORT_BATCH, backupIterations, backupPassphraseLenOk, backupPassphraseOk, decryptBackup, encryptBackup, exportAllAccounts, importAllAccounts } from './backup.js';
 import { cronPlatforms, runCronJob } from './cron.js';
 import { PLATFORM_RUNTIME, setAllAccountsEnabled } from './env.js';
-import { advanceRunAllJob, resolveSelfOrigin, runCronJobChain, startRunAllJob } from './jobs.js';
+import { advanceRunAllJob, chainOriginFor, resolveSelfOrigin, runCronJobChain, startRunAllJob } from './jobs.js';
 import { migrateMasterKey } from './rekey.js';
 import { buildStats } from './stats.js';
 import { BUILD, FAVICON_SVG, appleIcon, assetResponse, htmlResponse, pageAssets, pageEtag } from '../ui/page.js';
@@ -347,14 +347,8 @@ export default {
           warnings.push('未配置 CRON_PLATFORMS：Qoder 专属 Cron 仍按硬编码 "20 2 * * *" 判断，改了 Cron 表达式会导致所有平台全跑');
         }
         const hasSelfBinding = !!(env.SELF && typeof env.SELF.fetch === 'function');
-        if (!String(env.WORKER_URL || '').trim() && !hasSelfBinding) {
-          let learned = '';
-          try {
-            learned = env.KV ? readSelfOriginValue(await env.KV.get(SELF_ORIGIN_KEY)) : '';
-          } catch { /* 读不到按未学习处理 */ }
-          if (!learned) {
-            warnings.push('未配置 WORKER_URL 且未绑定 SELF：管理员首次登录前 Cron 无法发起分片自请求，只能本地处理每平台首批账号');
-          }
+        if (!hasSelfBinding) {
+          warnings.push('未绑定 SELF Service Binding：如果也没在 Dashboard 的 Compatibility flags 里开启 global_fetch_strictly_public，批量签到的分片自请求会被平台拒绝（1042），只能本地处理每平台首批账号。两种设置二选一：加 SELF Service Binding（Variable name=SELF, Service=本 Worker），或添加兼容开关 global_fetch_strictly_public');
         }
         let lastCron = null;
         try {
@@ -371,6 +365,9 @@ export default {
           },
           metrics: {
             enabled: !!(env.METRICS && typeof env.METRICS.writeDataPoint === 'function'),
+          },
+          selfRequest: {
+            binding: hasSelfBinding,
           },
           warnings,
           overrides: {
@@ -731,7 +728,7 @@ export default {
           logEvent(env, 'info', 'cron.skipped', { cron });
           return;
         }
-        const origin = await resolveSelfOrigin(env);
+        const origin = chainOriginFor(env, await resolveSelfOrigin(env));
         if (!origin) logEvent(env, 'warn', 'cron.no_self_origin', { cron });
         const jobId = await startRunAllJob(env, { force: false, source: 'cron', keys, cron });
         if (!jobId) {

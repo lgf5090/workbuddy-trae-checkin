@@ -77,6 +77,13 @@ async function resolveSelfOrigin(env) {
   return origin || '';
 }
 
+/** 自请求链使用的 origin：绑定了 SELF Service Binding 时，用占位域名也能直达本 Worker */
+function chainOriginFor(env, origin) {
+  const o = String(origin || '').trim();
+  if (o) return o;
+  return env && env.SELF && typeof env.SELF.fetch === 'function' ? 'http://internal' : '';
+}
+
 /** 只保留合法的平台 key；null/空数组表示全部平台 */
 function normalizeJobKeys(keys) {
   if (!Array.isArray(keys)) return null;
@@ -293,6 +300,7 @@ export {
   RUN_JOB_ACTIVE_KEY,
   RUN_JOB_TTL_SEC,
   advanceRunAllJob,
+  chainOriginFor,
   mergeJobRow,
   normalizeJobKeys,
   resolveSelfOrigin,
