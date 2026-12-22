@@ -45,13 +45,15 @@ function defaultOutbound(request) {
   });
 }
 
-export async function createHarness({ bindings = {}, outbound = defaultOutbound, origin = 'https://worker.test', ratelimits } = {}) {
+export async function createHarness({ bindings = {}, outbound = defaultOutbound, origin = 'https://worker.test', ratelimits, selfHandler } = {}) {
   const selfHost = new URL(origin).hostname;
   const outboundService = async (request) => {
     const url = new URL(request.url);
     if (url.hostname === selfHost) {
       // 让 Worker 对自身 origin 的 fetch 回到同一个 Miniflare 实例，
-      // 这样可以真实验证 /api/run 的自请求路径，而不是只测本地降级。
+      // 这样可以真实验证 /api/run 的自请求路径，而不是只测本地降级；
+      // 传了 selfHandler 时可模拟自请求通道不可用（如 1042）。
+      if (selfHandler) return selfHandler(request);
       return mf.dispatchFetch(request.url, request);
     }
     return outbound(request);
