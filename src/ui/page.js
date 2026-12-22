@@ -3358,7 +3358,9 @@ function runAllNow(){
           pollErrs = 0;
           if(job && job.status === 'done') return job.result || {};
           if(job && job.status === 'error') throw new Error(job.error || '全部签到失败');
-          if(tries > 240) throw new Error('任务仍在后台运行，请稍后刷新查看结果');
+          // 服务端每次轮询会推进约 20 秒的一小步，按钮上显示已完成/总账号数
+          if(job && job.progress && job.progress.total && btnLabel) btnLabel.textContent = '签到中… ' + job.progress.done + '/' + job.progress.total;
+          if(tries > 300) throw new Error('任务仍在后台运行，请稍后刷新查看结果');
           return new Promise(function(res){ setTimeout(res, 2000); }).then(poll);
         }, function(err){
           if(myEpoch !== sessionEpoch) throw err;
@@ -3394,6 +3396,7 @@ function runAllNow(){
         + (avail ? '，可领取 ' + avail + ' 个（未开启自动领取）' : '')
         + (pending ? '，待处理 ' + pending + ' 个' : '')
         + (badCount ? '，失败 ' + badCount + ' 个（请查看对应平台标签）' : '')
+        + (d.warning ? '；' + d.warning : '')
         + notifyErr);
       PLATFORM_KEYS.forEach(function(k){
         const r = d[k] || {};
