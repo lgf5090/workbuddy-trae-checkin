@@ -3,7 +3,7 @@
  */
 import { MODULE_AUTH, signSelfToken } from './auth.js';
 import { FAIL_STATES, STAT_OK_STATES, STAT_TTL, mergeFailStreak, mergeStatState } from './state.js';
-import { invalidateStatsCache } from './stats-cache.js';
+import { ROOT_KV, invalidateStatsCache } from './stats-cache.js';
 import { _openRecordWithKeys, _sealRecord, oldMasterKeys } from '../lib/crypto.js';
 import { _enc, b64urlEncode, bjDay, randomHex } from '../lib/encoding.js';
 import { json, readBody, readResponseTextBounded } from '../lib/http.js';
@@ -332,7 +332,7 @@ function makePlatformKit(spec) {
   /* 连签缓存按 KV 命名空间隔离（WeakMap），避免测试/多绑定环境之间串缓存 */
   const _streakCaches = new WeakMap();
   function streakCacheOf(env) {
-    const key = env && env.KV;
+    const key = env && (env.KV || env[ROOT_KV]);
     if (!key) return null;
     let c = _streakCaches.get(key);
     if (!c) {
