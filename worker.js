@@ -1370,8 +1370,11 @@ function makePlatformKit(spec) {
    */
   async function selfRunBatch(origin, env, ids, force, deadline = 0, batchLocked = false) {
     const path = selfPrefix + '/api/run-batch';
-    const remMs = deadline && Number.isFinite(deadline) ? Math.max(5000, deadline - Date.now()) : runBatchTimeoutMs(env);
-    const timeoutMs = Math.min(runBatchTimeoutMs(env), remMs);
+    // deadline 是子调用自己的截止时间（handleRun 会传比父截止时间更早的值）。
+    // 父调用在子截止时间之后再等 3 秒：给子调用留出收尾/落盘的时间，
+    // 避免父调用提前 abort 后误判失败，而子请求仍在后台继续写（重复处理 / 令牌轮换竞态）。
+    const remMs = deadline && Number.isFinite(deadline) ? Math.max(2000, deadline - Date.now()) : runBatchTimeoutMs(env);
+    const timeoutMs = Math.min(runBatchTimeoutMs(env), remMs + 3000);
     const bodyText = JSON.stringify({ ids, force, stats: false, ...(batchLocked ? { batchLocked: true } : {}), ...(deadline ? { deadline } : {}) });
     const token = await signSelfToken(env, 'POST', path, bodyText, 60000, origin);
     if (!token) throw new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
@@ -1424,11 +1427,14 @@ function makePlatformKit(spec) {
   async function runIdsLocally(env, ids, force, deadline = 0, opts = {}) {
     const results = [];
     const skipAcctLock = opts && opts.skipAcctLock === true;
+    // 至少留 2.5 秒才值得启动一个账号：否则上游请求刚发出就到点，账号会被误记成
+    // error（写 lastRun / failStreak），而不是像 busy 一样干净地留到下一轮。
+    const MIN_START_MS = 2500;
     for (const id of ids) {
       let label = id;
       // 兜底路径同样要守预算：分片超时后父调用会本地重跑同一批账号，
       // 没有 deadline 的话这条路径可以无限超出 runBudgetMs / runBatchTimeoutMs。
-      if (deadline && Date.now() >= deadline) {
+      if (deadline && Date.now() >= deadline - MIN_START_MS) {
         results.push({ id, label, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
         continue;
       }
@@ -1440,7 +1446,9 @@ function makePlatformKit(spec) {
           continue;
         }
         label = acct.label || id;
-        const r = await runSigninLocked(env, acct, { force, skipAcctLock });
+        // 把本轮截止时间透传给平台签到逻辑：单账号内的每个上游请求都受它约束，
+        // 时间不够时及时中止并返回，而不是让一个慢账号拖到被运行时强杀。
+        const r = await runSigninLocked(env, acct, { force, skipAcctLock, deadline });
         results.push(r);
       } catch (e) {
         if (acct) {
@@ -1521,10 +1529,22 @@ function makePlatformKit(spec) {
 
     let executed = [];
     let selfSkipped = false;
+    let lockedBusy = false;
     if (pendingList.length) {
       const chunks = [];
       const batch = runBatchSize(env, platform);
-      for (let i = 0; i < pendingList.length; i += batch) chunks.push(pendingList.slice(i, i + batch));
+      // 排序：今天还没跑过的账号优先；今天已经失败过的账号排到最后，并且每个单独成片。
+      // 之前固定按 KV 列表顺序切片，只要排在前面的一个账号持续超时/挂起，它所在分片
+      // 后面的账号每一轮都跟着被截成 busy，永远轮不到（批量时大量账号“今日未签”的根因之一）。
+      const failedToday = (m) => {
+        const md = m && m.metadata;
+        return !!(md && typeof md === 'object' && md.ranToday === true
+          && ['error', 'token_dead', 'rate', 'cooldown'].includes(String(md.lastState || '')));
+      };
+      const freshPending = pendingList.filter((m) => !failedToday(m));
+      const retryPending = pendingList.filter((m) => failedToday(m));
+      for (let i = 0; i < freshPending.length; i += batch) chunks.push(freshPending.slice(i, i + batch));
+      for (const m of retryPending) chunks.push([m]);
       let fallbackUsed = false;
       const sharedBudget = env && env.RUN_PARENT_BUDGET && typeof env.RUN_PARENT_BUDGET === 'object'
         ? env.RUN_PARENT_BUDGET
@@ -1532,7 +1552,10 @@ function makePlatformKit(spec) {
       const parentBudget = sharedBudget ? (Number(sharedBudget.total) || runParentSubreqBudget(env)) : runParentSubreqBudget(env);
       let dispatched = 0;
 
-      const runLockTtl = runLockTtlMs(env);
+      // 平台锁 TTL 跟本轮实际截止时间走：分步任务每步 ~20s，只锁 ~40s。
+      // 之前固定用「RUN_BUDGET_MS + 30s = 270s」，一旦 invocation 被运行时强杀
+      // 没走到 finally 释放，接下来 4 分多钟内手动单账号签到/下一轮任务全被锁成 busy。
+      const runLockTtl = Math.max(20000, Math.min(runLockTtlMs(env), Math.max(0, deadline - Date.now()) + 20000));
       const locked = await withKvLock(kv(env), 'run:' + platform, async () => {
         const grouped = await runPool(chunks, 2, async (chunk) => {
           if (Date.now() >= deadline) {
@@ -1558,7 +1581,10 @@ function makePlatformKit(spec) {
           if (sharedBudget) sharedBudget.remaining--;
           dispatched++;
           try {
-            const got = await selfRunBatch(origin, env, ids, force, deadline, true);
+            // 子请求比父截止时间提前 1.2s 收尾，父调用在 selfRunBatch 里再多等 3s：
+            // 子请求能正常返回结果并落盘，不会出现「父已放弃、子还在后台写」的双跑竞态。
+            const childDeadline = Math.max(Date.now() + 1200, deadline - 1200);
+            const got = await selfRunBatch(origin, env, ids, force, childDeadline, true);
             const byId = new Map(got.map((r) => [String(r && r.id), r]));
             return chunk.map((meta) => byId.get(meta.id) || {
               id: meta.id,
@@ -1567,6 +1593,8 @@ function makePlatformKit(spec) {
               msg: '自请求没有返回这个账号的结果',
             });
           } catch (e) {
+            // 子请求失败（超时/不可达）后有没有剩余时间，交给 runIdsLocally 自己判断：
+            // 时间不够它会返回 busy 留到下一轮，不会再误记成 error。
             if (fallbackUsed) {
               selfSkipped = true;
               logEvent(env, 'warn', 'self_request.skipped', {
@@ -1589,19 +1617,22 @@ function makePlatformKit(spec) {
               error: friendlyError(e),
             });
             recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-            return await runIdsLocally(env, ids, force, deadline, { skipAcctLock: true });
+            return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { skipAcctLock: true });
           }
         });
         return grouped.flat();
       }, runLockTtl);
-      executed = locked.busy
-        ? pendingList.map((meta) => ({
-            id: meta.id,
-            label: (meta.metadata && meta.metadata.label) || meta.id,
-            state: 'busy',
-            msg: '本平台正在批量签到中，请稍后重试',
-          }))
-        : (locked.value || []);
+      if (locked.busy) {
+        lockedBusy = true;
+        executed = pendingList.map((meta) => ({
+          id: meta.id,
+          label: (meta.metadata && meta.metadata.label) || meta.id,
+          state: 'busy',
+          msg: '本平台正在批量签到中，请稍后重试',
+        }));
+      } else {
+        executed = locked.value || [];
+      }
     }
 
     const results = [...preSkipped, ...executed];
@@ -1617,6 +1648,9 @@ function makePlatformKit(spec) {
       pending: results.filter((r) => r.state === 'pending' || r.state === 'confirming').length,
       skipped: results.filter((r) => r.state === 'skipped').length,
       busy: results.filter((r) => r.state === 'busy').length,
+      // locked=true 表示本平台被另一轮运行占着，整批 busy 只是“等一会儿再试”，
+      // 分步任务据此避免把它当成停滞或最终结果。
+      ...(lockedBusy ? { locked: true } : {}),
       ...(selfSkipped ? { warning: '分片自请求不可用，仅本地处理了首批账号，剩余账号留到下一轮（建议配置 WORKER_URL 或 SELF 绑定）' } : {}),
       results,
     });
@@ -3539,12 +3573,25 @@ const {
 /* 与 WorkBuddy 服务端交互                                              */
 /* ------------------------------------------------------------------ */
 
-async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000, retries = 1, uid = '' } = {}) {
+async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000, retries = 1, uid = '', deadline = 0 } = {}) {
   let lastErr = null;
-  // 网络抖动/对端 5xx 多是临时性的，重试一次再判定失败，减少「偶发一次就被记成签到失败」
+  const dl = Number.isFinite(deadline) && deadline > 0 ? deadline : 0;
+  // 网络抖动/对端 5xx 多是临时性的，重试一次再判定失败，减少「偶发一次就被记成签到失败」；
+  // 但重试和单次超时都不能越过本轮截止时间 deadline（批量分片/分步任务传入）。
   for (let attempt = 0; attempt <= retries; attempt++) {
+    let callTimeout = timeout;
+    if (dl) {
+      const rem = dl - Date.now();
+      if (rem < 300) {
+        const err = new Error('本轮时间预算不足，已中止等待上游响应');
+        err.budgetTimeout = true;
+        throw err;
+      }
+      callTimeout = Math.min(timeout, rem);
+    }
+    const canRetry = attempt < retries && (!dl || dl - Date.now() > 2000);
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeout);
+    const timer = setTimeout(() => ctrl.abort(), callTimeout);
     try {
       const baseHeaders = {
         'Accept': 'application/json, text/plain, */*',
@@ -3572,16 +3619,23 @@ async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}
       try {
         json = JSON.parse(text);
       } catch {
-        if (attempt >= retries) throw new Error(`响应不是 JSON (HTTP ${res.status}): ${text.slice(0, 120)}`);
+        if (!canRetry) throw new Error(`响应不是 JSON (HTTP ${res.status}): ${text.slice(0, 120)}`);
         lastErr = new Error(`响应不是 JSON (HTTP ${res.status})`);
         await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
         continue;
       }
-      if (res.status < 500 || attempt >= retries) return { status: res.status, json };
+      if (res.status < 500 || !canRetry) return { status: res.status, json };
       lastErr = new Error('HTTP ' + res.status);
     } catch (e) {
+      // 这次 abort 是被本轮截止时间截断的（不是上游真的超时/故障）：
+      // 统一换算成 budgetTimeout，让上层按 busy 留到下一步，而不是记成签到失败。
+      if (dl && e && e.name === 'AbortError' && (callTimeout < timeout || Date.now() >= dl - 200)) {
+        const be = new Error('本轮时间预算不足，已中止等待上游响应');
+        be.budgetTimeout = true;
+        throw be;
+      }
       lastErr = e;
-      if (attempt >= retries) throw e;
+      if (!canRetry) throw e;
     } finally {
       clearTimeout(timer);
     }
@@ -3594,10 +3648,12 @@ async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}
  * 用 refresh_token 换新的双令牌。
  * 注意：refreshToken 会轮换，先前签发的随即失效，调用方必须立刻保存新的。
  */
-async function refreshTokens(refreshToken, region = REGIONS.cn, uid = '') {
+async function refreshTokens(refreshToken, region = REGIONS.cn, uid = '', deadline = 0) {
   const { status, json } = await wbFetch(region, '/v2/plugin/auth/token/refresh', {
     uid,
     retries: 0,
+    timeout: 12000,
+    ...(deadline ? { deadline } : {}),
     headers: {
       'X-Refresh-Token': refreshToken,
       'X-Auth-Refresh-Source': 'plugin',
@@ -3810,9 +3866,11 @@ function wbTotalCredits(data) {
   return numOrNull(data.total_credits);
 }
 
-async function checkinStatus(at, region = REGIONS.cn, uid = '') {
+async function checkinStatus(at, region = REGIONS.cn, uid = '', deadline = 0) {
   const { status, json } = await wbFetch(region, '/v2/billing/meter/checkin-activity-status', {
     uid,
+    timeout: 15000,
+    ...(deadline ? { deadline } : {}),
     headers: wbCheckinHeaders(at),
   });
   if (json?.code !== 0 || !json?.data) {
@@ -3835,10 +3893,12 @@ function liveBalance(data) {
   return null;
 }
 
-async function doCheckin(at, region = REGIONS.cn, uid = '') {
+async function doCheckin(at, region = REGIONS.cn, uid = '', deadline = 0) {
   const { status, json } = await wbFetch(region, '/v2/billing/meter/daily-checkin', {
     uid,
     retries: 0,
+    timeout: 15000,
+    ...(deadline ? { deadline } : {}),
     headers: wbCheckinHeaders(at),
   });
   if (status === 429) {
@@ -3908,58 +3968,62 @@ function wbTimestampMs(v) {
  *   get-user-resource-free/paid-packages 逐包计算最近到期日
  * 全部失败时返回 null 字段，不把累计当余额。
  */
-async function fetchWbCreditBalance(accessToken, region, uid = '') {
-  let totalLeft = null;
-  let packageCodes = [];
-  const packages = [];
-
-  try {
-    const r = await wbFetch(region, '/billing/meter/get-user-resource-summary', {
-      uid,
-      headers: wbCheckinHeaders(accessToken),
-      body: '{}',
-    });
-    if (r.status === 200 && r.json && r.json.data && typeof r.json.data === 'object') {
-      const pkgs = Array.isArray(r.json.data.Packages) ? r.json.data.Packages : [];
-      if (pkgs.length) {
-        totalLeft = pkgs.reduce((sum, p) => sum + wbLeft(p && p.CycleRemainCapacity), 0);
-        packageCodes = pkgs.map((p) => p && p.PackageCode).filter(Boolean).map(String);
-      }
-    }
-  } catch {
-    /* 汇总失败时用逐包结果兜底 */
-  }
-
+async function fetchWbCreditBalance(accessToken, region, uid = '', opts = {}) {
+  const dl = Number.isFinite(opts.deadline) && opts.deadline > 0 ? opts.deadline : 0;
+  // 余额只是页面展示用的增强信息：3 个接口并行查、单次最多等 8 秒、不重试。
+  // 之前这里是 3 个串行请求 × 20 秒超时 × 最多 1 次重试（最坏 120 秒），
+  // 国际版账号光查余额就能吃掉整轮 25s 预算，签到结果还没落盘就被强杀。
+  const timeout = Math.max(2000, Math.min(8000, Number(opts.timeout) || 8000));
+  const baseOpts = {
+    uid,
+    timeout,
+    retries: 0,
+    ...(dl ? { deadline: dl } : {}),
+  };
   const basePayload = {
     PageNumber: 1,
     PageSize: 100,
     Status: [0, 3],
     IsDisplayTotalInfo: true,
-    ...(packageCodes.length ? { PackageCodes: packageCodes } : {}),
   };
-  const endpoints = [
-    ['/billing/meter/get-user-resource-free-packages', basePayload],
-    ['/billing/meter/get-user-resource-paid-packages', { ...basePayload, NeedRenewInfo: true }],
-  ];
+  const [sumRes, freeRes, paidRes] = await Promise.allSettled([
+    wbFetch(region, '/billing/meter/get-user-resource-summary', {
+      ...baseOpts,
+      headers: wbCheckinHeaders(accessToken),
+      body: '{}',
+    }),
+    wbFetch(region, '/billing/meter/get-user-resource-free-packages', {
+      ...baseOpts,
+      headers: wbCheckinHeaders(accessToken),
+      body: JSON.stringify(basePayload),
+    }),
+    wbFetch(region, '/billing/meter/get-user-resource-paid-packages', {
+      ...baseOpts,
+      headers: wbCheckinHeaders(accessToken),
+      body: JSON.stringify({ ...basePayload, NeedRenewInfo: true }),
+    }),
+  ]);
+
+  let totalLeft = null;
+  const packages = [];
   const seen = new Set();
-  for (const [path, payload] of endpoints) {
-    try {
-      const r = await wbFetch(region, path, {
-        uid,
-        headers: wbCheckinHeaders(accessToken),
-        body: JSON.stringify(payload),
-      });
-      if (r.status !== 200 || !r.json || !r.json.data) continue;
-      const accounts = Array.isArray(r.json.data.Accounts) ? r.json.data.Accounts : [];
-      for (const acc of accounts) {
-        if (!acc || typeof acc !== 'object') continue;
-        const rid = String(acc.ResourceId || '');
-        if (rid && seen.has(rid)) continue;
-        if (rid) seen.add(rid);
-        packages.push(acc);
-      }
-    } catch {
-      /* 单个包接口失败不影响其它包 */
+
+  if (sumRes.status === 'fulfilled' && sumRes.value && sumRes.value.status === 200
+    && sumRes.value.json && sumRes.value.json.data && typeof sumRes.value.json.data === 'object') {
+    const pkgs = Array.isArray(sumRes.value.json.data.Packages) ? sumRes.value.json.data.Packages : [];
+    if (pkgs.length) totalLeft = pkgs.reduce((sum, p) => sum + wbLeft(p && p.CycleRemainCapacity), 0);
+  }
+  for (const settled of [freeRes, paidRes]) {
+    if (settled.status !== 'fulfilled') continue;
+    const r = settled.value;
+    if (!r || r.status !== 200 || !r.json || !r.json.data) continue;
+    const accounts = Array.isArray(r.json.data.Accounts) ? r.json.data.Accounts : [];
+    for (const acc of accounts) {
+      if (!acc || typeof acc !== 'object') continue;
+      const rid = String(acc.ResourceId || '');
+      if (rid && seen.has(rid)) continue;
+      if (rid) seen.add(rid);
+      packages.push(acc);
     }
   }
 
@@ -3992,11 +4056,11 @@ async function fetchWbCreditBalance(accessToken, region, uid = '') {
 }
 
 /** 把余额查询结果写回账号记录；只更新成功拿到的字段 */
-async function applyWbBalance(acct, accessToken, region, uid = '') {
+async function applyWbBalance(acct, accessToken, region, uid = '', deadline = 0) {
   if (region.key !== 'intl') return null;
   let bal = null;
   try {
-    bal = await fetchWbCreditBalance(accessToken, region, uid);
+    bal = await fetchWbCreditBalance(accessToken, region, uid, { deadline });
   } catch {
     return null;
   }
@@ -4019,8 +4083,9 @@ async function applyWbBalance(acct, accessToken, region, uid = '') {
 /* 单个账号的完整签到流程                                               */
 /* ------------------------------------------------------------------ */
 
-async function signinOne(env, acct, { force = false, retried = false } = {}) {
+async function signinOne(env, acct, { force = false, retried = false, deadline = 0 } = {}) {
   const now = Date.now();
+  const dl = Number.isFinite(deadline) && deadline > 0 ? deadline : 0;
   const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10); // 按北京时间算日期
   let region = regionForAccount(acct);
   const uid = accountUid(acct);
@@ -4050,7 +4115,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 
   if (!usable) {
     try {
-      const tokens = await refreshTokens(usedRt, region, uid);
+      const tokens = await refreshTokens(usedRt, region, uid, dl);
       accessToken = tokens.accessToken;
       acct.refreshToken = tokens.refreshToken;
       acct.accessToken = accessToken;
@@ -4062,12 +4127,17 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       // 先落盘新令牌。哪怕后面签到失败，令牌链也不能断。
       await putAccount(env, acct);
     } catch (e) {
+      // 本轮分步任务的时间预算用完了：既不是账号问题也不是上游错误，
+      // 不写任何状态（保持原样），留到下一步继续，避免被误记成 error 并触发失败通知。
+      if (e && e.budgetTimeout) {
+        return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
+      }
       // 并发的另一次调用可能已经轮换过 refreshToken，导致这次用的旧令牌失效：
       // 重读一次，确认令牌确实变了就换新的再试一次。
       if (!retried) {
         const latest = await getAccount(env, acct.id);
         if (latest && latest.refreshToken && latest.refreshToken !== usedRt) {
-          return signinOne(env, latest, { force, retried: true });
+          return signinOne(env, latest, { force, retried: true, deadline: dl });
         }
       }
       acct.lastState = e.fatal ? 'token_dead' : 'error';
@@ -4082,7 +4152,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   // 国际版 v5.12.5 返回 today_checked_in / cumulative_days，国内版返回 checked_in_today / streak_days。
   if (!force) {
     try {
-      const st0 = await checkinStatus(accessToken, region, uid);
+      const st0 = await checkinStatus(accessToken, region, uid, dl);
       if (st0.ok && st0.data.active === false) {
         acct.lastState = 'inactive';
         acct.lastMsg = '当前账号签到活动未开启';
@@ -4097,8 +4167,14 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
         acct.lastRun = now;
         acct.streak = wbStreakDays(st0.data) ?? numOrNull(acct.streak);
         acct.total = wbTotalCredits(st0.data) ?? numOrNull(acct.total);
-        await applyWbBalance(acct, accessToken, region, uid);
+        // 先把「今日已签」这个核心结论落盘，再查余额：余额查询慢/失败不能把已签结果拖没。
         await putAccount(env, acct);
+        if (region.key === 'intl') {
+          const beforeBal = [acct.credits ?? null, acct.creditsExpiring ?? null, acct.creditsExpireDate ?? null].join('|');
+          const bal = await applyWbBalance(acct, accessToken, region, uid, dl);
+          const afterBal = [acct.credits ?? null, acct.creditsExpiring ?? null, acct.creditsExpireDate ?? null].join('|');
+          if (bal && afterBal !== beforeBal) await putAccount(env, acct);
+        }
         return {
           id: acct.id,
           label: acct.label,
@@ -4109,15 +4185,21 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
           points: 0,
         };
       }
-    } catch {
+    } catch (e) {
+      if (e && e.budgetTimeout) {
+        return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
+      }
       /* 状态查不到就照常提交，别把签到卡在这里 */
     }
   }
 
   let result;
   try {
-    result = await doCheckin(accessToken, region, uid);
+    result = await doCheckin(accessToken, region, uid, dl);
   } catch (e) {
+    if (e && e.budgetTimeout) {
+      return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
+    }
     acct.lastState = 'error';
     acct.lastMsg = `签到请求异常: ${e.message}`;
     acct.lastRun = now;
@@ -4129,14 +4211,17 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   // 否则账号会每天重复失败，永远无法自愈。refreshToken 一次性，必须先落盘再用。
   if (result.state === 'error' && (result.status === 401 || result.status === 403) && !retried) {
     try {
-      const tokens = await refreshTokens(acct.refreshToken, region, uid);
+      const tokens = await refreshTokens(acct.refreshToken, region, uid, dl);
       acct.accessToken = tokens.accessToken;
       acct.refreshToken = tokens.refreshToken;
       acct.tokenRefreshedAt = Date.now();
       if (tokens.domain) acct.domain = tokens.domain;
       await putAccount(env, acct);
-      return signinOne(env, acct, { force, retried: true });
+      return signinOne(env, acct, { force, retried: true, deadline: dl });
     } catch (e) {
+      if (e && e.budgetTimeout) {
+        return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
+      }
       acct.lastState = e.fatal ? 'token_dead' : 'error';
       acct.lastMsg = friendlyError(e);
       acct.lastRun = now;
@@ -4148,7 +4233,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   let streak = null;
   let total = null;
   try {
-    const st = await checkinStatus(accessToken, region, uid);
+    const st = await checkinStatus(accessToken, region, uid, dl);
     if (st.ok) {
       streak = wbStreakDays(st.data);
       total = wbTotalCredits(st.data);
@@ -4207,12 +4292,15 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     acct.lastOkDate = today;
   }
 
-  // 国际版签到后顺手查询总余额与最早过期日，页面「余额」列直接可见
-  if (region.key === 'intl' && result.state !== 'error' && result.state !== 'rate') {
-    await applyWbBalance(acct, accessToken, region, uid);
-  }
-
+  // 先落盘签到结果，再查国际版余额：余额只是页面展示的增强信息，
+  // 之前把它放在 putAccount 之前，上游一慢就可能吞掉整轮时间，连已签结果都写不进去。
   await putAccount(env, acct);
+  if (region.key === 'intl' && result.state !== 'error' && result.state !== 'rate' && result.state !== 'inactive') {
+    const beforeBal = [acct.credits ?? null, acct.creditsExpiring ?? null, acct.creditsExpireDate ?? null].join('|');
+    const bal = await applyWbBalance(acct, accessToken, region, uid, dl);
+    const afterBal = [acct.credits ?? null, acct.creditsExpiring ?? null, acct.creditsExpireDate ?? null].join('|');
+    if (bal && afterBal !== beforeBal) await putAccount(env, acct);
+  }
   return {
     id: acct.id,
     label: acct.label,
@@ -9364,6 +9452,13 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
   const startedAt = Date.now();
   const out = {};
   const all = platformModules(env);
+  // 分步任务每步轮换平台优先级：总是先跑固定顺序的前两个平台时，
+  // 排在后面的平台在 20s 步长内可能永远轮不到（一直 deferred），所以按步号左移起点。
+  if (opts.rotate) {
+    const n = all.length;
+    const k = ((Number(opts.rotate) % n) + n) % n;
+    if (k) all.push(...all.splice(0, k));
+  }
   const picked = keys ? all.filter(([k]) => keys.includes(k)) : all;
   // 整轮共享一个截止时间与父子请求预算：避免 5 个平台各自计满预算触发 Too many subrequests。
   const rawDeadline = Number(opts.deadline);
@@ -9373,7 +9468,9 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
   // 五平台并行（并发 2）：串行时最坏总时长会超过 Cron 的 15 分钟墙钟。
   const done = await runPool(picked, 2, async ([key, mod, e]) => {
     if (Date.now() >= deadline) {
-      return [key, { error: '本次运行时间预算已到，留到下一轮' }];
+      // deferred：这轮预算到点时这个平台还没来得及跑，不是平台本身出错；
+      // 分步任务据此把该平台留到下一步继续，而不是提前定稿。
+      return [key, { error: '本次运行时间预算已到，留到下一轮', deferred: true }];
     }
     try {
       return [key, await runPlatform(mod, e, origin, force, deadline, opts.ctx, sharedBudget)];
@@ -9418,7 +9515,13 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
     [keys ? keys.join(',') : 'all', hasError ? 'error' : 'ok'],
     [elapsed, totals.accounts, totals.checked, totals.failed]
   );
-  // 通知放在最后：失败只记一笔，不能影响签到结果
+  // 通知放在最后：失败只记一笔，不能影响签到结果。分步任务最后一步统一发通知（notify:false 跳过中间步骤）
+  if (opts.notify !== false) await finalizeRunNotifications(env, result);
+  return result;
+}
+
+/** 结果通知的统一出口：runAll 单次运行与分步任务定稿时共用，保证通知只发一次 */
+async function finalizeRunNotifications(env, result) {
   try {
     // 同一账号当天只推一次失败：08:40 补跑又失败时不再重复推送。
     // 标记要等至少一个渠道真正发出去之后才写，避免渠道抖动把当天的提醒永久吃掉。
@@ -9443,6 +9546,284 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
     recordMetric(env, 'notify', ['failed'], [result.notifyError.length]);
   }
   return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* 全部签到分步任务                                                     */
+/*                                                                     */
+/* HTTP 触发的 waitUntil 在 Cloudflare 上只有约 30s 墙钟：以前 /api/run-all  */
+/* 把整轮 5 平台截断在 25s，排在后面的账号全被标成 busy（不写 lastRun），   */
+/* 手点「全部签到」永远只签完最前面几个账号。现在把一轮全部签到拆成多个     */
+/* ~20s 的小步，任务状态存 KV，由控制台轮询或 /cron 自请求链继续推进，      */
+/* 直到所有启用账号都拿到最终结果后才定稿并发通知。                        */
+/* ------------------------------------------------------------------ */
+
+const JOB_STEP_BUDGET_MS = 20000;
+const RUN_JOB_ACTIVE_KEY = 'system:job:active';
+const RUN_JOB_TTL_SEC = 6 * 3600;
+
+/** 每一步的预算：默认 20s（给 waitUntil 的 ~30s 墙钟留出收尾 + 自请求续跑的余量）；可用环境变量微调 */
+function runJobStepBudgetMs(env) {
+  const v = Number(env && env.JOB_STEP_BUDGET_MS);
+  if (Number.isFinite(v) && v >= 5000) return Math.min(Math.floor(v), 25000);
+  return JOB_STEP_BUDGET_MS;
+}
+const JOB_ROW_RANK = {
+  checked: 6, already: 5, skipped: 4,
+  available: 3, wait: 3, pending: 3, confirming: 3, blocked: 3,
+  inactive: 2, rate: 2, cooldown: 2,
+  error: 1, token_dead: 1,
+  busy: 0,
+};
+
+/** 合并同一账号在不同步骤里的结果：成功/已处理优先，busy 只是占位，不能盖掉真实结果 */
+function mergeJobRow(prev, next) {
+  if (!prev) return next;
+  if (!next) return prev;
+  if (next.state === 'busy') return prev;
+  if (prev.state === 'busy') return next;
+  const rp = JOB_ROW_RANK[String(prev.state || '')] ?? 0;
+  const rn = JOB_ROW_RANK[String(next.state || '')] ?? 0;
+  return rp > rn ? prev : next;
+}
+
+function summarizeJobPlatform(rows, at) {
+  const results = rows;
+  return {
+    at,
+    accounts: results.length,
+    count: results.length,
+    checked: results.filter((r) => r.state === 'checked').length,
+    already: results.filter((r) => r.state === 'already' || r.state === 'skipped').length,
+    failed: results.filter((r) => FAIL_STATES.has(String(r.state || ''))).length,
+    cooling: results.filter((r) => ['rate', 'cooldown'].includes(r.state)).length,
+    pending: results.filter((r) => r.state === 'pending' || r.state === 'confirming').length,
+    skipped: results.filter((r) => r.state === 'skipped').length,
+    busy: results.filter((r) => r.state === 'busy').length,
+    results,
+  };
+}
+
+async function resolveSelfOrigin(env) {
+  let origin = normalizeSelfOrigin(env && env.WORKER_URL);
+  if (!origin && env && env.KV) {
+    try {
+      origin = readSelfOriginValue(await env.KV.get(SELF_ORIGIN_KEY));
+    } catch { /* 读不到按未学习处理 */ }
+  }
+  return origin || '';
+}
+
+/** 只保留合法的平台 key；null/空数组表示全部平台 */
+function normalizeJobKeys(keys) {
+  if (!Array.isArray(keys)) return null;
+  const picked = PLATFORM_KEYS.filter((k) => keys.includes(k));
+  return picked.length ? picked : null;
+}
+
+/** 创建（或复用正在运行的）分步签到任务，返回 jobId */
+async function startRunAllJob(env, { force = false, source = 'ui', keys = null, cron = '' } = {}) {
+  if (!env || !env.KV) return '';
+  const startedAt = Date.now();
+  const jobKeys = normalizeJobKeys(keys);
+  try {
+    const active = String((await env.KV.get(RUN_JOB_ACTIVE_KEY)) || '');
+    if (active) {
+      const raw = await env.KV.get('system:job:' + active);
+      if (raw) {
+        const j = JSON.parse(raw);
+        const sameKeys = JSON.stringify(normalizeJobKeys(j && j.keys)) === JSON.stringify(jobKeys);
+        const sameForce = !!j.force === !!force;
+        if (j && j.status === 'running' && Date.now() - Number(j.updatedAt || j.at || 0) < 15 * 60 * 1000
+          && sameKeys && sameForce) {
+          return active;
+        }
+      }
+    }
+  } catch { /* 读不到就新建 */ }
+  const jobId = randomHex(8);
+  const job = {
+    id: jobId,
+    status: 'running',
+    at: startedAt,
+    startedAt,
+    updatedAt: startedAt,
+    force: !!force,
+    source,
+    ...(cron ? { cron: String(cron).slice(0, 64) } : {}),
+    ...(jobKeys ? { keys: jobKeys } : {}),
+    rounds: 0,
+    stalls: 0,
+    platforms: {},
+    platformErrors: {},
+    progress: { done: 0, total: 0 },
+  };
+  await env.KV.put('system:job:' + jobId, JSON.stringify(job), { expirationTtl: RUN_JOB_TTL_SEC });
+  await env.KV.put(RUN_JOB_ACTIVE_KEY, jobId, { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
+  return jobId;
+}
+
+async function clearActiveJob(env, jobId) {
+  try {
+    if (!env.KV) return;
+    if (String((await env.KV.get(RUN_JOB_ACTIVE_KEY)) || '') === String(jobId)) {
+      await env.KV.delete(RUN_JOB_ACTIVE_KEY);
+    }
+  } catch { /* 清不掉等 TTL 过期 */ }
+}
+
+/**
+ * 推进分步签到任务一小步（最多约 budgetMs 毫秒）。
+ * - 每一步复用 runAll（平台内部分片自请求、按 metadata 提前跳过已签账号），天然幂等可续跑；
+ * - 每个账号结果按优先级合并进任务状态；所有启用账号都有非 busy 结果才算完成，最后统一发一次通知；
+ * - 同一 job 用 KV 租约锁保证同一时刻只有一步在跑（轮询与自请求链同时到达也不会重复执行）。
+ */
+async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0 } = {}) {
+  if (!env || !env.KV || !jobId) return null;
+  const jobKey = 'system:job:' + jobId;
+  const stepBudget = Math.max(5000, Math.min(Number(budgetMs) || runJobStepBudgetMs(env), 25000));
+  const leaseTtl = stepBudget + 15000;
+  const locked = await withKvLock(env.KV, 'job:' + jobId, async () => {
+    const raw = await env.KV.get(jobKey);
+    if (!raw) return null;
+    let job;
+    try { job = JSON.parse(raw); } catch { return null; }
+    if (!job || job.status !== 'running') return job;
+    if (!job.platforms || typeof job.platforms !== 'object') job.platforms = {};
+    if (!job.platformErrors || typeof job.platformErrors !== 'object') job.platformErrors = {};
+    const jobKeys = normalizeJobKeys(job.keys) || PLATFORM_KEYS;
+    const keysArg = jobKeys.length === PLATFORM_KEYS.length ? null : jobKeys;
+    const startedAt = Date.now();
+    const deadline = startedAt + stepBudget;
+    let stepRes;
+    try {
+      stepRes = await runAll(env, origin, !!job.force, keysArg, {
+        deadline,
+        ctx,
+        notify: false,
+        rotate: Number(job.rounds || 0),
+      });
+    } catch (e) {
+      job.stalls = Number(job.stalls || 0) + 1;
+      job.error = friendlyError(e) || String(e);
+      job.updatedAt = Date.now();
+      if (job.stalls >= 3) {
+        job.status = 'error';
+        await clearActiveJob(env, jobId);
+      }
+      await env.KV.put(jobKey, JSON.stringify(job), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
+      return job;
+    }
+
+    job.rounds = Number(job.rounds || 0) + 1;
+    const beforeDone = new Set();
+    for (const rows of Object.values(job.platforms)) {
+      for (const r of rows || []) if (r && r.state !== 'busy') beforeDone.add(String(r.id));
+    }
+    let lockedBusy = false;
+    for (const key of jobKeys) {
+      const pr = stepRes[key];
+      if (!pr) continue;
+      if (pr.locked === true) { lockedBusy = true; continue; }
+      if (pr.error) {
+        if (pr.deferred === true) continue; // 这轮预算没轮到该平台，留到下一步继续
+        job.platformErrors[key] = String(pr.error).slice(0, 200);
+        continue;
+      }
+      delete job.platformErrors[key];
+      const map = new Map((job.platforms[key] || []).map((r) => [String(r.id), r]));
+      for (const r of pr.results || []) {
+        const id = String((r && r.id) || '');
+        if (!id) continue;
+        map.set(id, mergeJobRow(map.get(id), r));
+      }
+      job.platforms[key] = Array.from(map.values());
+    }
+
+    let done = 0, total = 0, busy = 0, progressed = false;
+    for (const key of jobKeys) {
+      for (const r of job.platforms[key] || []) {
+        total++;
+        if (r.state === 'busy') busy++;
+        else {
+          done++;
+          if (!beforeDone.has(String(r.id))) progressed = true;
+        }
+      }
+    }
+    job.progress = { done, total };
+    job.updatedAt = Date.now();
+    if (progressed) job.stalls = 0;
+    else if (!lockedBusy) job.stalls = Number(job.stalls || 0) + 1;
+    delete job.error;
+
+    const allHaveData = jobKeys.every((key) => Array.isArray(job.platforms[key]) || job.platformErrors[key]);
+    const finished = (allHaveData && busy === 0) || Number(job.stalls || 0) >= 3 || job.rounds >= 30;
+    if (finished) {
+      const at = new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00');
+      const result = { at };
+      for (const key of jobKeys) {
+        if (job.platformErrors[key]) result[key] = { error: job.platformErrors[key] };
+        else if (Array.isArray(job.platforms[key])) result[key] = summarizeJobPlatform(job.platforms[key], at);
+      }
+      if (busy > 0) {
+        job.warning = '有 ' + busy + ' 个账号本次未能处理完（上游响应慢或暂时不可用），已保留已有结果，稍后会自动重试';
+        result.warning = job.warning;
+      }
+      job.status = 'done';
+      job.result = result;
+      job.updatedAt = Date.now();
+      // 先把「已完成」状态落盘、释放 active 指针，再做通知这类慢操作：
+      // 通知渠道超时不会把已完成的任务拖回 running（否则下一轮轮询会重复跑、重复通知）。
+      await env.KV.put(jobKey, JSON.stringify(job), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
+      await clearActiveJob(env, jobId);
+      if (job.source === 'cron') {
+        const counts = {};
+        for (const key of jobKeys) {
+          const v = result[key];
+          counts[key] = v && !v.error ? v.count : undefined;
+        }
+        await env.KV.put('system:cron:last', JSON.stringify({
+          at: job.startedAt || job.at || Date.now(),
+          cron: job.cron || 'external',
+          ok: true,
+          ...(job.warning ? { warning: job.warning } : {}),
+          result: counts,
+        }), { expirationTtl: 7 * 86400 }).catch(() => null);
+      }
+      try { await finalizeRunNotifications(env, result); } catch { /* 通知失败不影响任务结果 */ }
+      if (result.notifyError && result.notifyError.length) {
+        job.updatedAt = Date.now();
+        await env.KV.put(jobKey, JSON.stringify(job), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
+      }
+      return job;
+    }
+    await env.KV.put(jobKey, JSON.stringify(job), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
+    return job;
+  }, leaseTtl);
+  return locked.busy ? null : locked.value;
+}
+
+/** 外部 /cron 的分步续跑：一步跑完后通过自请求唤起下一个 invocation 继续，直到任务完成 */
+async function runCronJobChain(env, origin, jobId, ctx) {
+  const job = await advanceRunAllJob(env, origin, jobId, ctx);
+  if (!job || job.status !== 'running') return;
+  // 没有可用 origin（没配 WORKER_URL 且还没学习到站点域名）时无法自请求续跑：
+  // 本次先推进一步，下一次 /cron 调用会复用同一个 active 任务继续。
+  if (!origin) return;
+  const path = '/api/jobs/' + encodeURIComponent(jobId) + '/advance';
+  try {
+    const token = await signSelfToken(env, 'POST', path, '', 60000, origin);
+    if (!token) return;
+    const res = await fetchWithTimeout(origin + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
+      body: '',
+    }, 8000, selfFetchImpl(env));
+    await res.text().catch(() => null);
+  } catch (e) {
+    logEvent(env, 'warn', 'cron.chain_failed', { jobId, error: friendlyError(e) });
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -14108,7 +14489,9 @@ function runAllNow(){
           pollErrs = 0;
           if(job && job.status === 'done') return job.result || {};
           if(job && job.status === 'error') throw new Error(job.error || '全部签到失败');
-          if(tries > 240) throw new Error('任务仍在后台运行，请稍后刷新查看结果');
+          // 服务端每次轮询会推进约 20 秒的一小步，按钮上显示已完成/总账号数
+          if(job && job.progress && job.progress.total && btnLabel) btnLabel.textContent = '签到中… ' + job.progress.done + '/' + job.progress.total;
+          if(tries > 300) throw new Error('任务仍在后台运行，请稍后刷新查看结果');
           return new Promise(function(res){ setTimeout(res, 2000); }).then(poll);
         }, function(err){
           if(myEpoch !== sessionEpoch) throw err;
@@ -14144,6 +14527,7 @@ function runAllNow(){
         + (avail ? '，可领取 ' + avail + ' 个（未开启自动领取）' : '')
         + (pending ? '，待处理 ' + pending + ' 个' : '')
         + (badCount ? '，失败 ' + badCount + ' 个（请查看对应平台标签）' : '')
+        + (d.warning ? '；' + d.warning : '')
         + notifyErr);
       PLATFORM_KEYS.forEach(function(k){
         const r = d[k] || {};
@@ -17055,15 +17439,26 @@ function readSelfOriginValue(raw) {
   }
 }
 
-/** 登录成功后学习自身 origin，供 Cron 自请求使用；WORKER_URL 优先，且只写一次。 */
+/** 登录成功后学习自身 origin，供 Cron 自请求使用；WORKER_URL 优先，最多每天续期一次 TTL。 */
 function rememberSelfOrigin(env, ctx, origin) {
   if (!env.KV || String(env.WORKER_URL || '').trim()) return;
   const clean = normalizeSelfOrigin(origin);
   if (!clean) return;
   ctx.waitUntil((async () => {
     try {
-      const cur = readSelfOriginValue(await env.KV.get(SELF_ORIGIN_KEY));
-      if (cur === clean) return;
+      const raw = await env.KV.get(SELF_ORIGIN_KEY);
+      let cur = '';
+      let ageMs = Infinity;
+      try {
+        const d = JSON.parse(raw || 'null');
+        if (d && typeof d === 'object') {
+          ageMs = Date.now() - Number(d.at || 0);
+          if (normalizeSelfOrigin(d.origin) === clean) cur = clean;
+        }
+      } catch { /* 旧格式按需要重写 */ }
+      // 以前「内容相同就不写」会让 KV 键在首次登录 7 天后自然过期：只要一周没打开
+      // 控制台，Cron 就失去 origin 只能本地处理首批账号。改成超过 1 天就续写一次。
+      if (cur === clean && ageMs >= 0 && ageMs < 86400 * 1000) return;
       await env.KV.put(SELF_ORIGIN_KEY, JSON.stringify({ origin: clean, at: Date.now() }), {
         expirationTtl: SELF_ORIGIN_TTL_SEC,
       });
@@ -17205,9 +17600,26 @@ export default {
           return c.res;
         }
         // 外部调度器（cron-job.org / GitHub Actions / curl）通常 30~60 秒就超时：
-        // 同步跑完再返回，账号多时客户端会先断开。改成后台执行 + 立即 202，
-        // 结果写进 system:cron:last，由 /api/version 与统计页查看。
-        ctx.waitUntil(runCronJob(env, 'external', ctx, { deadline: Date.now() + Math.min(runBudgetMs(env), 25000) }));
+        // 同步跑完再返回，账号多时客户端会先断开。改成后台分步任务 + 立即 202：
+        // 每步约 20s（waitUntil 只有 ~30s 墙钟），没跑完会用自请求继续驱动下一步，
+        // 直到所有账号都拿到结果才写 system:cron:last 并发通知。
+        rememberSelfOrigin(env, ctx, url.origin);
+        ctx.waitUntil((async () => {
+          try {
+            // 没配 WORKER_URL 且还没学到 origin 时，用本次 /cron 请求自己的域名兜底：
+            // 调用方已经过了 CRON_SECRET 鉴权，这个 origin 就是部署本身，能立刻自请求续跑。
+            const origin = (await resolveSelfOrigin(env)) || url.origin;
+            const jobId = await startRunAllJob(env, { force: false, source: 'cron', cron: 'external' });
+            if (!jobId) {
+              // 没绑定 KV：退回旧的一次性运行（单步）
+              await runCronJob(env, 'external', ctx, { deadline: Date.now() + Math.min(runBudgetMs(env), 25000) });
+              return;
+            }
+            await runCronJobChain(env, origin, jobId, ctx);
+          } catch (e) {
+            logError(env, 'cron.external_failed', e, {});
+          }
+        })());
         return json({ accepted: true }, 202);
       }
 
@@ -17544,35 +17956,34 @@ export default {
       if (path === '/api/run-all' && method === 'POST') {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
+        if (!env.KV) return json({ error: '未绑定 KV' }, 500);
         const force = url.searchParams.get('force') === '1';
-        // 改为后台任务 + 立即 202：HTTP waitUntil 在 CF 上受约 30s 墙钟限制，
-        // 预算收拢到 25s 内，确保能在被平台强杀前落盘最终状态（完整长跑请走 Cron Trigger）
-        const jobId = randomHex(8);
-        const startedAt = Date.now();
-        const deadline = startedAt + Math.min(runBudgetMs(env), 25000);
-        if (env.KV) {
-          await env.KV.put('system:job:' + jobId, JSON.stringify({
-            id: jobId, status: 'running', at: startedAt, force,
-          }), { expirationTtl: 3600 }).catch(() => null);
-        }
-        ctx.waitUntil((async () => {
-          try {
-            const result = await runAll(env, url.origin, force, null, { deadline, ctx });
-            if (env.KV) {
-              await env.KV.put('system:job:' + jobId, JSON.stringify({
-                id: jobId, status: 'done', at: Date.now(), startedAt, result,
-              }), { expirationTtl: 3600 }).catch(() => null);
-            }
-          } catch (e) {
-            logError(env, 'runall.job_failed', e, { jobId });
-            if (env.KV) {
-              await env.KV.put('system:job:' + jobId, JSON.stringify({
-                id: jobId, status: 'error', at: Date.now(), startedAt,
-                error: friendlyError(e) || '全部签到失败',
-              }), { expirationTtl: 3600 }).catch(() => null);
-            }
-          }
-        })());
+        // 后台分步任务 + 立即 202：HTTP waitUntil 在 CF 上只有约 30s 墙钟，
+        // 单次不可能跑完几十个账号。这里只创建/复用任务并推进第一步（约 20s），
+        // 后续由前端轮询 /api/jobs/:id 时继续推进，直到所有账号都有最终结果。
+        const jobId = await startRunAllJob(env, { force, source: 'ui' });
+        ctx.waitUntil(
+          advanceRunAllJob(env, url.origin, jobId, ctx).catch((e) => {
+            logError(env, 'runall.step_failed', e, { jobId });
+          })
+        );
+        return json({ accepted: true, jobId }, 202);
+      }
+
+      // 分步任务的续跑入口（内部自请求链用；外部 /cron 跑完一步后唤起下一次调用）
+      // 每一步在 waitUntil 里跑完后，如果任务还没定稿，会再签一枚内部令牌自请求本入口，
+      // 形成「一步一个 invocation」的链条：Cron 触发/外部 /cron 不需要前端轮询也能一直跑到完成。
+      if (path.startsWith('/api/jobs/') && path.endsWith('/advance') && method === 'POST') {
+        const jobId = String(path.slice('/api/jobs/'.length, -'/advance'.length) || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!jobId) return json({ error: '缺少 jobId' }, 400);
+        const a = await guardAdmin(request, env, { allowInternal: true });
+        if (!a.ok) return a.res;
+        if (!env.KV) return json({ error: '未绑定 KV' }, 500);
+        ctx.waitUntil(
+          runCronJobChain(env, url.origin, jobId, ctx).catch((e) => {
+            logError(env, 'runall.advance_failed', e, { jobId });
+          })
+        );
         return json({ accepted: true, jobId }, 202);
       }
 
@@ -17584,11 +17995,22 @@ export default {
         if (!env.KV) return json({ error: '未绑定 KV' }, 500);
         const raw = await env.KV.get('system:job:' + jobId).catch(() => null);
         if (!raw) return json({ error: '任务不存在或已过期' }, 404);
+        let job;
         try {
-          return json(JSON.parse(raw));
+          job = JSON.parse(raw);
         } catch {
           return json({ error: '任务记录损坏' }, 500);
         }
+        // 每次轮询都顺手推进下一小步：任务内部有 KV 租约锁，同一时刻只会有一个步骤在跑，
+        // 正在跑的步骤返回前不会重复执行；跑完/出错的任务直接返回快照。
+        if (job && job.status === 'running') {
+          ctx.waitUntil(
+            advanceRunAllJob(env, url.origin, jobId, ctx).catch((e) => {
+              logError(env, 'runall.advance_failed', e, { jobId });
+            })
+          );
+        }
+        return json(job);
       }
 
       // 本机脚本：用 WebSocket 抓 user_openid（不需要域名/备案）。
@@ -17770,9 +18192,44 @@ export default {
     }
   },
 
-  /** Cloudflare Cron Trigger：按 cron 选择平台，统一走 runAll（含通知） */
+  /** Cloudflare Cron Trigger：按 cron 选择平台，和 /api/run-all、/cron 共用同一套分步任务（每步 ~20s + 自请求续跑） */
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runCronJob(env, String(event?.cron || ''), ctx));
+    const cron = String(event?.cron || '');
+    ctx.waitUntil((async () => {
+      try {
+        if (!env || !env.KV) {
+          await runCronJob(env, cron, ctx);
+          return;
+        }
+        // CRON_PLATFORMS 映射：null=全部平台；空数组=这条 Cron 什么都不跑（例如给外部调度预留）
+        const keys = cronPlatforms(env, cron);
+        if (Array.isArray(keys) && keys.length === 0) {
+          logEvent(env, 'info', 'cron.skipped', { cron });
+          return;
+        }
+        const origin = await resolveSelfOrigin(env);
+        if (!origin) logEvent(env, 'warn', 'cron.no_self_origin', { cron });
+        const jobId = await startRunAllJob(env, { force: false, source: 'cron', keys, cron });
+        if (!jobId) {
+          await runCronJob(env, cron, ctx);
+          return;
+        }
+        await runCronJobChain(env, origin, jobId, ctx);
+      } catch (e) {
+        logError(env, 'cron.scheduled_failed', e, { cron });
+        try {
+          if (env && env.KV) {
+            await env.KV.put('system:cron:last', JSON.stringify({
+              at: Date.now(),
+              cron,
+              ok: false,
+              error: String((e && e.message) || e).slice(0, 300),
+            }), { expirationTtl: 7 * 86400 });
+          }
+        } catch { /* 状态写失败不影响 cron 本身 */ }
+        recordMetric(env, 'cron', [cron, 'error'], [0]);
+      }
+    })());
   },
 };
 
@@ -17803,6 +18260,9 @@ export const __test = {
   runLockTtlMs,
   runBatchSize,
   runBatchTimeoutMs,
+  runJobStepBudgetMs,
+  normalizeJobKeys,
+  mergeJobRow,
   mergeFailStreak,
   mergeStatState,
   redactNotifyError,

@@ -66,7 +66,8 @@
 | Variable        | `WORKER_URL`  | （强烈推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求优先用它。未配置且未绑定 `SELF` 时，管理员首次登录前 Cron 只能本地处理每平台首批账号（`/api/version` 与定时状态会告警） |
 | Service Binding | `SELF`        | （可选）指向自身的 Service Binding；配了之后分片自请求不再走公网 origin，延迟更低、不消耗外部请求配额。在 wrangler.jsonc 里加 `"services": [{"binding": "SELF", "service": "workbuddy-trae-checkin"}]` |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
-| Variable        | `RUN_BUDGET_MS` | （可选）单次批量/Cron 的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮，避免整轮被墙钟限制截断 |
+| Variable        | `RUN_BUDGET_MS` | （可选）单次批量运行的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮；分步任务每步的预算由 `JOB_STEP_BUDGET_MS` 控制 |
+| Variable        | `JOB_STEP_BUDGET_MS` | （可选）分步任务每一步的时间预算，默认 20000（20 秒），可设 5000~25000；Cloudflare 在 HTTP 响应后的 `waitUntil` 只有约 30 秒，单步不宜过大，账号很多时会自动多走几步 |
 | Variable        | `RUN_BATCH_SIZE` | （可选）每个分片自请求处理几个账号，默认 6（Trae 默认 4，因为它每账号要打 5~8 个上游请求）；账号重试多、上游慢时可调小，避免单次调用子请求触顶 |
 | Variable        | `CRON_PLATFORMS` | （可选）Cron → 平台映射，JSON 形如 `{"20 2 * * *":["qoder"]}`；只有列出的 Cron 才限定平台，没列到的跑全部平台。不配置时回退到「`20 2 * * *` 只跑 Qoder」的历史规则，改了 Cron 表达式却没配它会导致所有平台全跑。`/api/version` 会回显当前映射 |
 | Variable        | `MINIMAX_DESKTOP_VERSION` | （可选）MiniMax Code 客户端版本号，参与签到请求的查询串与签到签名；默认 `3.1.19`，客户端升级导致接口不认时改这里 |
@@ -411,6 +412,17 @@ ORDER BY n DESC
 
 ## 四、定时任务
 
+> **分步任务（批量不再漏签）**：Cloudflare 在 HTTP 响应结束后只给 `waitUntil` 约 30 秒墙钟。以前「全部签到」和 `/cron` 把 5 个平台硬截断在 25 秒，排在后面的账号会被标成「忙碌」且不写签到结果，页面看着就是大量账号“今日未签”，手动单点却正常。
+>
+> 现在三种入口（`/api/run-all`、外部 `/cron`、Cloudflare Cron Trigger）统一走**分步任务**：
+> - 任务状态存 KV（`system:job:<id>`），每一步最多约 20 秒（`JOB_STEP_BUDGET_MS` 可调），到点就把没跑完的账号干净地标成「留到下一轮」，不会误记失败；
+> - 控制台点「全部签到」后，前端每 2 秒轮询 `/api/jobs/<id>` 的同时驱动下一步；
+> - `/cron` 与 Cloudflare Cron 不依赖前端：每一步跑完若任务未完成，会签一枚内部令牌自请求 `/api/jobs/<id>/advance` 续跑下一步，直到所有启用账号都有最终结果，才写 `system:cron:last` 并只发一次通知；
+> - 每一步会按步号轮换优先平台（避免固定顺序下后面的平台总被截断）；当天已经失败过的账号排在最后单独成片，不会再堵住其它账号；
+> - WorkBuddy 国际版改为先落盘「已签」再并行查余额（余额查询最多 8 秒、不重试、受本轮截止时间约束），查余额卡住不会再把签到结果拖没。
+>
+> 自请求续跑需要能访问到自身地址：**强烈建议配置 `WORKER_URL` 或绑定 `SELF`**（登录控制台后也会自动记住站点 origin 并每天续期；没配 `WORKER_URL` 时也能用，但换域名或清空 KV 后需要重新登录一次）。
+
 ### 方式一：Cloudflare 自带的 Cron（推荐）
 
 Cloudflare 的 Cron **只认 UTC**：
@@ -450,7 +462,9 @@ curl -X POST https://你的域名/cron \
 
 `?key=` 查询参数不再支持（会被拒绝）。如果调度器只能填 URL，请改用能自定义请求头的方案，或让脚本代为调用。
 
-`/cron` 是**异步**的：鉴权通过后立即返回 `202 {"accepted":true}`，签到在后台继续跑（外部调度器普遍 30~60 秒超时，同步等待会先断开）。结果写进 `system:cron:last`，可以在控制台的统计页或 `GET /api/version` 的 `lastCron` 里查看。
+`/cron` 是**异步**的：鉴权通过后立即返回 `202 {"accepted":true}`，签到在后台按分步任务继续跑（外部调度器普遍 30~60 秒超时，同步等待会先断开）。每步约 20 秒，没跑完会用自请求继续下一步，直到所有账号都有结果。结果写进 `system:cron:last`，可以在控制台的统计页或 `GET /api/version` 的 `lastCron` 里查看。
+
+> 没有配置 `WORKER_URL`、也没绑定 `SELF`、且管理员从未登录过控制台时学不到站点 origin，无法自请求续跑：这一次调用只跑完第一步（已签账号正常落盘），剩下的账号留到下一次 `/cron` 调用继续（15 分钟内的重复触发会复用同一个未完成任务）。所以外部调度器场景请务必配置 `WORKER_URL` 或 `SELF`，或先登录一次控制台。
 
 #### 3. 接到各个调度器上
 
@@ -478,6 +492,8 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "powershell -NoProfile -Ex
 
 #### 4. 返回什么
 
+`/cron` 立即返回 `202 {"accepted":true}`；任务定稿后签到汇总写进 `system:cron:last`（通知也会用这份汇总），结构与下面一致：
+
 ```json
 {
   "at": "2026-10-24 16:42:00 +08:00",
@@ -492,7 +508,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "powershell -NoProfile -Ex
 #### 5. 几个注意点
 
 - **不会重复加分**：签到接口是幂等的，多调几次只是多跑几遍流程，已经领过的会显示「今日已签」。
-- **同一次调用会并行跑五个平台（并发 2）**，整体耗时取决于账号数量，通常几秒。如果调度器有超时限制（比如 5 秒），调大一点。
+- **同一次调用会并行跑五个平台（并发 2）**，每一步约 20 秒，账号多时自动分多步跑完；外部调度器拿到 202 就可以断开，不需要等签到结束。
 - **口令错了返回 401** `{"error":"口令不对"}`；没配任何口令返回 500。
 - **`/cron` 走的是 `force=false`**：账号在冷却期内、或今天已签，会直接跳过，不会硬刷接口。想强制重试用控制台的「强制重签」按钮（它带 `force=1`），或调 `POST /trae/api/run?force=1`（`/wb/`、`/qoder/` 同理）。
 
@@ -647,7 +663,9 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 | `/api/session` | GET | 会话 |
 | `/api/logout` | POST | 会话（全局吊销） |
 | `/api/stats?days=7\|30\|90` | GET | 会话 |
-| `/api/run-all` | POST | 会话 |
+| `/api/run-all` | POST | 会话（返回 202 + `jobId`，前端轮询 `/api/jobs/<id>` 续跑分步任务） |
+| `/api/jobs/<id>` | GET | 会话（读取任务状态；任务运行中时顺手推进下一步） |
+| `/api/jobs/<id>/advance` | POST | 内部 HMAC 令牌（Cron 自请求链续跑用；会话也可调用） |
 | `/api/notify` | GET/POST | 会话 |
 | `/api/notify/test` | POST | 会话 |
 | `/api/version` | GET | 会话 |
