@@ -128,12 +128,25 @@ const {
 /* 与 WorkBuddy 服务端交互                                              */
 /* ------------------------------------------------------------------ */
 
-async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000, retries = 1, uid = '' } = {}) {
+async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000, retries = 1, uid = '', deadline = 0 } = {}) {
   let lastErr = null;
-  // 网络抖动/对端 5xx 多是临时性的，重试一次再判定失败，减少「偶发一次就被记成签到失败」
+  const dl = Number.isFinite(deadline) && deadline > 0 ? deadline : 0;
+  // 网络抖动/对端 5xx 多是临时性的，重试一次再判定失败，减少「偶发一次就被记成签到失败」；
+  // 但重试和单次超时都不能越过本轮截止时间 deadline（批量分片/分步任务传入）。
   for (let attempt = 0; attempt <= retries; attempt++) {
+    let callTimeout = timeout;
+    if (dl) {
+      const rem = dl - Date.now();
+      if (rem < 300) {
+        const err = new Error('本轮时间预算不足，已中止等待上游响应');
+        err.budgetTimeout = true;
+        throw err;
+      }
+      callTimeout = Math.min(timeout, rem);
+    }
+    const canRetry = attempt < retries && (!dl || dl - Date.now() > 2000);
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeout);
+    const timer = setTimeout(() => ctrl.abort(), callTimeout);
     try {
       const baseHeaders = {
         'Accept': 'application/json, text/plain, */*',
@@ -161,16 +174,23 @@ async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}
       try {
         json = JSON.parse(text);
       } catch {
-        if (attempt >= retries) throw new Error(`响应不是 JSON (HTTP ${res.status}): ${text.slice(0, 120)}`);
+        if (!canRetry) throw new Error(`响应不是 JSON (HTTP ${res.status}): ${text.slice(0, 120)}`);
         lastErr = new Error(`响应不是 JSON (HTTP ${res.status})`);
         await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
         continue;
       }
-      if (res.status < 500 || attempt >= retries) return { status: res.status, json };
+      if (res.status < 500 || !canRetry) return { status: res.status, json };
       lastErr = new Error('HTTP ' + res.status);
     } catch (e) {
+      // 这次 abort 是被本轮截止时间截断的（不是上游真的超时/故障）：
+      // 统一换算成 budgetTimeout，让上层按 busy 留到下一步，而不是记成签到失败。
+      if (dl && e && e.name === 'AbortError' && (callTimeout < timeout || Date.now() >= dl - 200)) {
+        const be = new Error('本轮时间预算不足，已中止等待上游响应');
+        be.budgetTimeout = true;
+        throw be;
+      }
       lastErr = e;
-      if (attempt >= retries) throw e;
+      if (!canRetry) throw e;
     } finally {
       clearTimeout(timer);
     }
@@ -183,10 +203,12 @@ async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}
  * 用 refresh_token 换新的双令牌。
  * 注意：refreshToken 会轮换，先前签发的随即失效，调用方必须立刻保存新的。
  */
-async function refreshTokens(refreshToken, region = REGIONS.cn, uid = '') {
+async function refreshTokens(refreshToken, region = REGIONS.cn, uid = '', deadline = 0) {
   const { status, json } = await wbFetch(region, '/v2/plugin/auth/token/refresh', {
     uid,
     retries: 0,
+    timeout: 12000,
+    ...(deadline ? { deadline } : {}),
     headers: {
       'X-Refresh-Token': refreshToken,
       'X-Auth-Refresh-Source': 'plugin',
@@ -399,9 +421,11 @@ function wbTotalCredits(data) {
   return numOrNull(data.total_credits);
 }
 
-async function checkinStatus(at, region = REGIONS.cn, uid = '') {
+async function checkinStatus(at, region = REGIONS.cn, uid = '', deadline = 0) {
   const { status, json } = await wbFetch(region, '/v2/billing/meter/checkin-activity-status', {
     uid,
+    timeout: 15000,
+    ...(deadline ? { deadline } : {}),
     headers: wbCheckinHeaders(at),
   });
   if (json?.code !== 0 || !json?.data) {
@@ -424,10 +448,12 @@ function liveBalance(data) {
   return null;
 }
 
-async function doCheckin(at, region = REGIONS.cn, uid = '') {
+async function doCheckin(at, region = REGIONS.cn, uid = '', deadline = 0) {
   const { status, json } = await wbFetch(region, '/v2/billing/meter/daily-checkin', {
     uid,
     retries: 0,
+    timeout: 15000,
+    ...(deadline ? { deadline } : {}),
     headers: wbCheckinHeaders(at),
   });
   if (status === 429) {
@@ -497,58 +523,62 @@ function wbTimestampMs(v) {
  *   get-user-resource-free/paid-packages 逐包计算最近到期日
  * 全部失败时返回 null 字段，不把累计当余额。
  */
-async function fetchWbCreditBalance(accessToken, region, uid = '') {
-  let totalLeft = null;
-  let packageCodes = [];
-  const packages = [];
-
-  try {
-    const r = await wbFetch(region, '/billing/meter/get-user-resource-summary', {
-      uid,
-      headers: wbCheckinHeaders(accessToken),
-      body: '{}',
-    });
-    if (r.status === 200 && r.json && r.json.data && typeof r.json.data === 'object') {
-      const pkgs = Array.isArray(r.json.data.Packages) ? r.json.data.Packages : [];
-      if (pkgs.length) {
-        totalLeft = pkgs.reduce((sum, p) => sum + wbLeft(p && p.CycleRemainCapacity), 0);
-        packageCodes = pkgs.map((p) => p && p.PackageCode).filter(Boolean).map(String);
-      }
-    }
-  } catch {
-    /* 汇总失败时用逐包结果兜底 */
-  }
-
+async function fetchWbCreditBalance(accessToken, region, uid = '', opts = {}) {
+  const dl = Number.isFinite(opts.deadline) && opts.deadline > 0 ? opts.deadline : 0;
+  // 余额只是页面展示用的增强信息：3 个接口并行查、单次最多等 8 秒、不重试。
+  // 之前这里是 3 个串行请求 × 20 秒超时 × 最多 1 次重试（最坏 120 秒），
+  // 国际版账号光查余额就能吃掉整轮 25s 预算，签到结果还没落盘就被强杀。
+  const timeout = Math.max(2000, Math.min(8000, Number(opts.timeout) || 8000));
+  const baseOpts = {
+    uid,
+    timeout,
+    retries: 0,
+    ...(dl ? { deadline: dl } : {}),
+  };
   const basePayload = {
     PageNumber: 1,
     PageSize: 100,
     Status: [0, 3],
     IsDisplayTotalInfo: true,
-    ...(packageCodes.length ? { PackageCodes: packageCodes } : {}),
   };
-  const endpoints = [
-    ['/billing/meter/get-user-resource-free-packages', basePayload],
-    ['/billing/meter/get-user-resource-paid-packages', { ...basePayload, NeedRenewInfo: true }],
-  ];
+  const [sumRes, freeRes, paidRes] = await Promise.allSettled([
+    wbFetch(region, '/billing/meter/get-user-resource-summary', {
+      ...baseOpts,
+      headers: wbCheckinHeaders(accessToken),
+      body: '{}',
+    }),
+    wbFetch(region, '/billing/meter/get-user-resource-free-packages', {
+      ...baseOpts,
+      headers: wbCheckinHeaders(accessToken),
+      body: JSON.stringify(basePayload),
+    }),
+    wbFetch(region, '/billing/meter/get-user-resource-paid-packages', {
+      ...baseOpts,
+      headers: wbCheckinHeaders(accessToken),
+      body: JSON.stringify({ ...basePayload, NeedRenewInfo: true }),
+    }),
+  ]);
+
+  let totalLeft = null;
+  const packages = [];
   const seen = new Set();
-  for (const [path, payload] of endpoints) {
-    try {
-      const r = await wbFetch(region, path, {
-        uid,
-        headers: wbCheckinHeaders(accessToken),
-        body: JSON.stringify(payload),
-      });
-      if (r.status !== 200 || !r.json || !r.json.data) continue;
-      const accounts = Array.isArray(r.json.data.Accounts) ? r.json.data.Accounts : [];
-      for (const acc of accounts) {
-        if (!acc || typeof acc !== 'object') continue;
-        const rid = String(acc.ResourceId || '');
-        if (rid && seen.has(rid)) continue;
-        if (rid) seen.add(rid);
-        packages.push(acc);
-      }
-    } catch {
-      /* 单个包接口失败不影响其它包 */
+
+  if (sumRes.status === 'fulfilled' && sumRes.value && sumRes.value.status === 200
+    && sumRes.value.json && sumRes.value.json.data && typeof sumRes.value.json.data === 'object') {
+    const pkgs = Array.isArray(sumRes.value.json.data.Packages) ? sumRes.value.json.data.Packages : [];
+    if (pkgs.length) totalLeft = pkgs.reduce((sum, p) => sum + wbLeft(p && p.CycleRemainCapacity), 0);
+  }
+  for (const settled of [freeRes, paidRes]) {
+    if (settled.status !== 'fulfilled') continue;
+    const r = settled.value;
+    if (!r || r.status !== 200 || !r.json || !r.json.data) continue;
+    const accounts = Array.isArray(r.json.data.Accounts) ? r.json.data.Accounts : [];
+    for (const acc of accounts) {
+      if (!acc || typeof acc !== 'object') continue;
+      const rid = String(acc.ResourceId || '');
+      if (rid && seen.has(rid)) continue;
+      if (rid) seen.add(rid);
+      packages.push(acc);
     }
   }
 
@@ -581,11 +611,11 @@ async function fetchWbCreditBalance(accessToken, region, uid = '') {
 }
 
 /** 把余额查询结果写回账号记录；只更新成功拿到的字段 */
-async function applyWbBalance(acct, accessToken, region, uid = '') {
+async function applyWbBalance(acct, accessToken, region, uid = '', deadline = 0) {
   if (region.key !== 'intl') return null;
   let bal = null;
   try {
-    bal = await fetchWbCreditBalance(accessToken, region, uid);
+    bal = await fetchWbCreditBalance(accessToken, region, uid, { deadline });
   } catch {
     return null;
   }
@@ -608,8 +638,9 @@ async function applyWbBalance(acct, accessToken, region, uid = '') {
 /* 单个账号的完整签到流程                                               */
 /* ------------------------------------------------------------------ */
 
-async function signinOne(env, acct, { force = false, retried = false } = {}) {
+async function signinOne(env, acct, { force = false, retried = false, deadline = 0 } = {}) {
   const now = Date.now();
+  const dl = Number.isFinite(deadline) && deadline > 0 ? deadline : 0;
   const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10); // 按北京时间算日期
   let region = regionForAccount(acct);
   const uid = accountUid(acct);
@@ -639,7 +670,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
 
   if (!usable) {
     try {
-      const tokens = await refreshTokens(usedRt, region, uid);
+      const tokens = await refreshTokens(usedRt, region, uid, dl);
       accessToken = tokens.accessToken;
       acct.refreshToken = tokens.refreshToken;
       acct.accessToken = accessToken;
@@ -651,12 +682,17 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       // 先落盘新令牌。哪怕后面签到失败，令牌链也不能断。
       await putAccount(env, acct);
     } catch (e) {
+      // 本轮分步任务的时间预算用完了：既不是账号问题也不是上游错误，
+      // 不写任何状态（保持原样），留到下一步继续，避免被误记成 error 并触发失败通知。
+      if (e && e.budgetTimeout) {
+        return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
+      }
       // 并发的另一次调用可能已经轮换过 refreshToken，导致这次用的旧令牌失效：
       // 重读一次，确认令牌确实变了就换新的再试一次。
       if (!retried) {
         const latest = await getAccount(env, acct.id);
         if (latest && latest.refreshToken && latest.refreshToken !== usedRt) {
-          return signinOne(env, latest, { force, retried: true });
+          return signinOne(env, latest, { force, retried: true, deadline: dl });
         }
       }
       acct.lastState = e.fatal ? 'token_dead' : 'error';
@@ -671,7 +707,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   // 国际版 v5.12.5 返回 today_checked_in / cumulative_days，国内版返回 checked_in_today / streak_days。
   if (!force) {
     try {
-      const st0 = await checkinStatus(accessToken, region, uid);
+      const st0 = await checkinStatus(accessToken, region, uid, dl);
       if (st0.ok && st0.data.active === false) {
         acct.lastState = 'inactive';
         acct.lastMsg = '当前账号签到活动未开启';
@@ -686,8 +722,14 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
         acct.lastRun = now;
         acct.streak = wbStreakDays(st0.data) ?? numOrNull(acct.streak);
         acct.total = wbTotalCredits(st0.data) ?? numOrNull(acct.total);
-        await applyWbBalance(acct, accessToken, region, uid);
+        // 先把「今日已签」这个核心结论落盘，再查余额：余额查询慢/失败不能把已签结果拖没。
         await putAccount(env, acct);
+        if (region.key === 'intl') {
+          const beforeBal = [acct.credits ?? null, acct.creditsExpiring ?? null, acct.creditsExpireDate ?? null].join('|');
+          const bal = await applyWbBalance(acct, accessToken, region, uid, dl);
+          const afterBal = [acct.credits ?? null, acct.creditsExpiring ?? null, acct.creditsExpireDate ?? null].join('|');
+          if (bal && afterBal !== beforeBal) await putAccount(env, acct);
+        }
         return {
           id: acct.id,
           label: acct.label,
@@ -698,15 +740,21 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
           points: 0,
         };
       }
-    } catch {
+    } catch (e) {
+      if (e && e.budgetTimeout) {
+        return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
+      }
       /* 状态查不到就照常提交，别把签到卡在这里 */
     }
   }
 
   let result;
   try {
-    result = await doCheckin(accessToken, region, uid);
+    result = await doCheckin(accessToken, region, uid, dl);
   } catch (e) {
+    if (e && e.budgetTimeout) {
+      return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
+    }
     acct.lastState = 'error';
     acct.lastMsg = `签到请求异常: ${e.message}`;
     acct.lastRun = now;
@@ -718,14 +766,17 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   // 否则账号会每天重复失败，永远无法自愈。refreshToken 一次性，必须先落盘再用。
   if (result.state === 'error' && (result.status === 401 || result.status === 403) && !retried) {
     try {
-      const tokens = await refreshTokens(acct.refreshToken, region, uid);
+      const tokens = await refreshTokens(acct.refreshToken, region, uid, dl);
       acct.accessToken = tokens.accessToken;
       acct.refreshToken = tokens.refreshToken;
       acct.tokenRefreshedAt = Date.now();
       if (tokens.domain) acct.domain = tokens.domain;
       await putAccount(env, acct);
-      return signinOne(env, acct, { force, retried: true });
+      return signinOne(env, acct, { force, retried: true, deadline: dl });
     } catch (e) {
+      if (e && e.budgetTimeout) {
+        return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
+      }
       acct.lastState = e.fatal ? 'token_dead' : 'error';
       acct.lastMsg = friendlyError(e);
       acct.lastRun = now;
@@ -737,7 +788,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   let streak = null;
   let total = null;
   try {
-    const st = await checkinStatus(accessToken, region, uid);
+    const st = await checkinStatus(accessToken, region, uid, dl);
     if (st.ok) {
       streak = wbStreakDays(st.data);
       total = wbTotalCredits(st.data);
@@ -796,12 +847,15 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     acct.lastOkDate = today;
   }
 
-  // 国际版签到后顺手查询总余额与最早过期日，页面「余额」列直接可见
-  if (region.key === 'intl' && result.state !== 'error' && result.state !== 'rate') {
-    await applyWbBalance(acct, accessToken, region, uid);
-  }
-
+  // 先落盘签到结果，再查国际版余额：余额只是页面展示的增强信息，
+  // 之前把它放在 putAccount 之前，上游一慢就可能吞掉整轮时间，连已签结果都写不进去。
   await putAccount(env, acct);
+  if (region.key === 'intl' && result.state !== 'error' && result.state !== 'rate' && result.state !== 'inactive') {
+    const beforeBal = [acct.credits ?? null, acct.creditsExpiring ?? null, acct.creditsExpireDate ?? null].join('|');
+    const bal = await applyWbBalance(acct, accessToken, region, uid, dl);
+    const afterBal = [acct.credits ?? null, acct.creditsExpiring ?? null, acct.creditsExpireDate ?? null].join('|');
+    if (bal && afterBal !== beforeBal) await putAccount(env, acct);
+  }
   return {
     id: acct.id,
     label: acct.label,

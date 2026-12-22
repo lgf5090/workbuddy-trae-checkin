@@ -644,8 +644,11 @@ function makePlatformKit(spec) {
    */
   async function selfRunBatch(origin, env, ids, force, deadline = 0, batchLocked = false) {
     const path = selfPrefix + '/api/run-batch';
-    const remMs = deadline && Number.isFinite(deadline) ? Math.max(5000, deadline - Date.now()) : runBatchTimeoutMs(env);
-    const timeoutMs = Math.min(runBatchTimeoutMs(env), remMs);
+    // deadline 是子调用自己的截止时间（handleRun 会传比父截止时间更早的值）。
+    // 父调用在子截止时间之后再等 3 秒：给子调用留出收尾/落盘的时间，
+    // 避免父调用提前 abort 后误判失败，而子请求仍在后台继续写（重复处理 / 令牌轮换竞态）。
+    const remMs = deadline && Number.isFinite(deadline) ? Math.max(2000, deadline - Date.now()) : runBatchTimeoutMs(env);
+    const timeoutMs = Math.min(runBatchTimeoutMs(env), remMs + 3000);
     const bodyText = JSON.stringify({ ids, force, stats: false, ...(batchLocked ? { batchLocked: true } : {}), ...(deadline ? { deadline } : {}) });
     const token = await signSelfToken(env, 'POST', path, bodyText, 60000, origin);
     if (!token) throw new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
@@ -698,11 +701,14 @@ function makePlatformKit(spec) {
   async function runIdsLocally(env, ids, force, deadline = 0, opts = {}) {
     const results = [];
     const skipAcctLock = opts && opts.skipAcctLock === true;
+    // 至少留 2.5 秒才值得启动一个账号：否则上游请求刚发出就到点，账号会被误记成
+    // error（写 lastRun / failStreak），而不是像 busy 一样干净地留到下一轮。
+    const MIN_START_MS = 2500;
     for (const id of ids) {
       let label = id;
       // 兜底路径同样要守预算：分片超时后父调用会本地重跑同一批账号，
       // 没有 deadline 的话这条路径可以无限超出 runBudgetMs / runBatchTimeoutMs。
-      if (deadline && Date.now() >= deadline) {
+      if (deadline && Date.now() >= deadline - MIN_START_MS) {
         results.push({ id, label, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
         continue;
       }
@@ -714,7 +720,9 @@ function makePlatformKit(spec) {
           continue;
         }
         label = acct.label || id;
-        const r = await runSigninLocked(env, acct, { force, skipAcctLock });
+        // 把本轮截止时间透传给平台签到逻辑：单账号内的每个上游请求都受它约束，
+        // 时间不够时及时中止并返回，而不是让一个慢账号拖到被运行时强杀。
+        const r = await runSigninLocked(env, acct, { force, skipAcctLock, deadline });
         results.push(r);
       } catch (e) {
         if (acct) {
@@ -796,10 +804,22 @@ function makePlatformKit(spec) {
 
     let executed = [];
     let selfSkipped = false;
+    let lockedBusy = false;
     if (pendingList.length) {
       const chunks = [];
       const batch = runBatchSize(env, platform);
-      for (let i = 0; i < pendingList.length; i += batch) chunks.push(pendingList.slice(i, i + batch));
+      // 排序：今天还没跑过的账号优先；今天已经失败过的账号排到最后，并且每个单独成片。
+      // 之前固定按 KV 列表顺序切片，只要排在前面的一个账号持续超时/挂起，它所在分片
+      // 后面的账号每一轮都跟着被截成 busy，永远轮不到（批量时大量账号“今日未签”的根因之一）。
+      const failedToday = (m) => {
+        const md = m && m.metadata;
+        return !!(md && typeof md === 'object' && md.ranToday === true
+          && ['error', 'token_dead', 'rate', 'cooldown'].includes(String(md.lastState || '')));
+      };
+      const freshPending = pendingList.filter((m) => !failedToday(m));
+      const retryPending = pendingList.filter((m) => failedToday(m));
+      for (let i = 0; i < freshPending.length; i += batch) chunks.push(freshPending.slice(i, i + batch));
+      for (const m of retryPending) chunks.push([m]);
       let fallbackUsed = false;
       const sharedBudget = env && env.RUN_PARENT_BUDGET && typeof env.RUN_PARENT_BUDGET === 'object'
         ? env.RUN_PARENT_BUDGET
@@ -807,7 +827,10 @@ function makePlatformKit(spec) {
       const parentBudget = sharedBudget ? (Number(sharedBudget.total) || runParentSubreqBudget(env)) : runParentSubreqBudget(env);
       let dispatched = 0;
 
-      const runLockTtl = runLockTtlMs(env);
+      // 平台锁 TTL 跟本轮实际截止时间走：分步任务每步 ~20s，只锁 ~40s。
+      // 之前固定用「RUN_BUDGET_MS + 30s = 270s」，一旦 invocation 被运行时强杀
+      // 没走到 finally 释放，接下来 4 分多钟内手动单账号签到/下一轮任务全被锁成 busy。
+      const runLockTtl = Math.max(20000, Math.min(runLockTtlMs(env), Math.max(0, deadline - Date.now()) + 20000));
       const locked = await withKvLock(kv(env), 'run:' + platform, async () => {
         const grouped = await runPool(chunks, 2, async (chunk) => {
           if (Date.now() >= deadline) {
@@ -835,7 +858,10 @@ function makePlatformKit(spec) {
           if (sharedBudget) sharedBudget.remaining--;
           dispatched++;
           try {
-            const got = await selfRunBatch(origin, env, ids, force, deadline, true);
+            // 子请求比父截止时间提前 1.2s 收尾，父调用在 selfRunBatch 里再多等 3s：
+            // 子请求能正常返回结果并落盘，不会出现「父已放弃、子还在后台写」的双跑竞态。
+            const childDeadline = Math.max(Date.now() + 1200, deadline - 1200);
+            const got = await selfRunBatch(origin, env, ids, force, childDeadline, true);
             const byId = new Map(got.map((r) => [String(r && r.id), r]));
             return chunk.map((meta) => byId.get(meta.id) || {
               id: meta.id,
@@ -844,6 +870,8 @@ function makePlatformKit(spec) {
               msg: '自请求没有返回这个账号的结果',
             });
           } catch (e) {
+            // 子请求失败（超时/不可达）后有没有剩余时间，交给 runIdsLocally 自己判断：
+            // 时间不够它会返回 busy 留到下一轮，不会再误记成 error。
             if (fallbackUsed) {
               selfSkipped = true;
               // 已经本地跑过一个分片：继续兜底会把父调用的子请求配额吃光，
@@ -868,19 +896,22 @@ function makePlatformKit(spec) {
               error: friendlyError(e),
             });
             recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-            return await runIdsLocally(env, ids, force, deadline, { skipAcctLock: true });
+            return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { skipAcctLock: true });
           }
         });
         return grouped.flat();
       }, runLockTtl);
-      executed = locked.busy
-        ? pendingList.map((meta) => ({
-            id: meta.id,
-            label: (meta.metadata && meta.metadata.label) || meta.id,
-            state: 'busy',
-            msg: '本平台正在批量签到中，请稍后重试',
-          }))
-        : (locked.value || []);
+      if (locked.busy) {
+        lockedBusy = true;
+        executed = pendingList.map((meta) => ({
+          id: meta.id,
+          label: (meta.metadata && meta.metadata.label) || meta.id,
+          state: 'busy',
+          msg: '本平台正在批量签到中，请稍后重试',
+        }));
+      } else {
+        executed = locked.value || [];
+      }
     }
 
     const results = [...preSkipped, ...executed];
@@ -896,6 +927,9 @@ function makePlatformKit(spec) {
       pending: results.filter((r) => r.state === 'pending' || r.state === 'confirming').length,
       skipped: results.filter((r) => r.state === 'skipped').length,
       busy: results.filter((r) => r.state === 'busy').length,
+      // locked=true 表示本平台被另一轮运行占着，整批 busy 只是“等一会儿再试”，
+      // 分步任务据此避免把它当成停滞或最终结果。
+      ...(lockedBusy ? { locked: true } : {}),
       ...(selfSkipped ? { warning: '分片自请求不可用，仅本地处理了首批账号，剩余账号留到下一轮（建议配置 WORKER_URL 或 SELF 绑定）' } : {}),
       results,
     });
