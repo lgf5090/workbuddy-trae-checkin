@@ -6,7 +6,7 @@ import { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit } from '../core/
 import { hashHex } from '../lib/crypto.js';
 import { _dec, _enc, b64decode, b64encode, b64urlDecode, b64urlEncode, bjDay, randomHex, randomId } from '../lib/encoding.js';
 import { json, readBody } from '../lib/http.js';
-import { friendlyError } from '../lib/log.js';
+import { friendlyError, isRuntimeLimitError } from '../lib/log.js';
 import { jwtExp, withKvLock } from '../lib/runtime.js';
 
 /* ================================================================== */
@@ -592,6 +592,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       acct.tokenRefreshedAt = now;
       await putAccount(env, acct); // 先落盘：令牌链不能断
     } catch (e) {
+      if (isRuntimeLimitError(e)) return { ...base, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
       // 并发轮换：别处的调用可能刚把 refreshToken 换掉，KV 里的已不是本次用的旧令牌
       if (!retried) {
         const latest = await getAccount(env, acct.id).catch(() => null);
@@ -651,6 +652,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       if (effBalBefore == null) effBalBefore = await creditsOf(token, acct, { fallback: false }).catch(() => null);
       res = await claim(token, acct);
     } catch (e) {
+      if (isRuntimeLimitError(e)) return { ...base, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
       if (!retried) {
         const latest = await getAccount(env, acct.id).catch(() => null);
         if (latest && latest.refreshToken && latest.refreshToken !== rtBefore) {

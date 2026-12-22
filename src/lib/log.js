@@ -14,6 +14,22 @@ function friendlyError(e) {
   return msg;
 }
 
+/**
+ * 是否是「本次 invocation 级资源限制」错误（子请求数 / CPU / 循环调用 / 公网回环被拒），
+ * 而不是账号或上游业务错误。
+ * 这类异常不能写成账号的 lastState=error / lastRun / failStreak：
+ * 否则一次调用资源耗尽会污染所有还没处理的账号，让它们看起来像「签到失败」，
+ * 并把它们排进 failedToday 的单独重试队列，之后每轮都继续失败。
+ */
+function isRuntimeLimitError(e) {
+  if (!e) return false;
+  if (e.budgetTimeout === true) return true;
+  const msg = String((e && e.message) || e || '');
+  if (/Too many subrequests|Worker 子请求数超限|Worker exceeded resource limits|Worker 资源超限|worker tried to fetch|error code: 1042|Error 1102|Error 1019/i.test(msg)) return true;
+  // 平台错误码 1102（CPU）/ 1019（循环调用）通常是附在 "Worker ..." 文案里的，单独数字不认，避免和上游业务码撞车
+  return /\b(1102|1019)\b/.test(msg) && /worker|exceeded|invocation/i.test(msg);
+}
+
 /* ------------------------------------------------------------------ */
 /* 结构化日志                                                          */
 /*                                                                     */
@@ -148,4 +164,4 @@ function redactNotifyError(env, raw, ch = null) {
   return s.slice(0, 500);
 }
 
-export { INSPECT_SENSITIVE, LOG_LEVELS, friendlyError, logError, logEvent, logLevelOf, logText, recordMetric, redactNotifyError, sanitizeInspect };
+export { INSPECT_SENSITIVE, LOG_LEVELS, friendlyError, isRuntimeLimitError, logError, logEvent, logLevelOf, logText, recordMetric, redactNotifyError, sanitizeInspect };

@@ -7,7 +7,7 @@ import { isPublicHttpsUrl } from '../core/notify.js';
 import { hashHex } from '../lib/crypto.js';
 import { _dec, b64urlDecode, bjDay, randomHex, randomId } from '../lib/encoding.js';
 import { json, readBody } from '../lib/http.js';
-import { friendlyError, sanitizeInspect } from '../lib/log.js';
+import { friendlyError, isRuntimeLimitError, sanitizeInspect } from '../lib/log.js';
 import { jwtExp, withKvLock } from '../lib/runtime.js';
 
 
@@ -687,6 +687,9 @@ async function signinOne(env, acct, { force = false, retried = false, deadline =
       if (e && e.budgetTimeout) {
         return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
       }
+      if (isRuntimeLimitError(e)) {
+        return { id: acct.id, label: acct.label, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
+      }
       // 并发的另一次调用可能已经轮换过 refreshToken，导致这次用的旧令牌失效：
       // 重读一次，确认令牌确实变了就换新的再试一次。
       if (!retried) {
@@ -744,6 +747,9 @@ async function signinOne(env, acct, { force = false, retried = false, deadline =
       if (e && e.budgetTimeout) {
         return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
       }
+      if (isRuntimeLimitError(e)) {
+        return { id: acct.id, label: acct.label, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
+      }
       /* 状态查不到就照常提交，别把签到卡在这里 */
     }
   }
@@ -754,6 +760,9 @@ async function signinOne(env, acct, { force = false, retried = false, deadline =
   } catch (e) {
     if (e && e.budgetTimeout) {
       return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
+    }
+    if (isRuntimeLimitError(e)) {
+      return { id: acct.id, label: acct.label, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
     }
     acct.lastState = 'error';
     acct.lastMsg = `签到请求异常: ${e.message}`;
@@ -776,6 +785,9 @@ async function signinOne(env, acct, { force = false, retried = false, deadline =
     } catch (e) {
       if (e && e.budgetTimeout) {
         return { id: acct.id, label: acct.label, state: 'busy', msg: '本轮时间预算不足，留到下一轮' };
+      }
+      if (isRuntimeLimitError(e)) {
+        return { id: acct.id, label: acct.label, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
       }
       acct.lastState = e.fatal ? 'token_dead' : 'error';
       acct.lastMsg = friendlyError(e);

@@ -6,7 +6,7 @@ import { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit } from '../core/
 import { hashHex } from '../lib/crypto.js';
 import { _dec, _enc, b64urlDecode, b64urlEncode, bjDay, randomHex, randomId } from '../lib/encoding.js';
 import { json, readBody } from '../lib/http.js';
-import { friendlyError, sanitizeInspect } from '../lib/log.js';
+import { friendlyError, isRuntimeLimitError, sanitizeInspect } from '../lib/log.js';
 import { jwtExp, withKvLock } from '../lib/runtime.js';
 
 
@@ -752,6 +752,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       list = await fetchCampaigns(at, acct, env);
     }
   } catch (e) {
+    if (isRuntimeLimitError(e)) return { id: acct.id, label: acct.label, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
     // refreshToken 会被轮换：同时跑的定时任务 / 单账号重签可能已经把新令牌写回 KV，
     // 这时本轮的旧令牌必然失效。重读一次账号，只有令牌确实变了才重试，避免死循环。
     if (!retried) {
@@ -838,6 +839,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   try {
     claim = await claimCampaign(at, campaignId, acct, env);
   } catch (e) {
+    if (isRuntimeLimitError(e)) return { id: acct.id, label: acct.label, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
     acct.lastState = 'error';
     acct.lastMsg = '领取请求异常：' + e.message;
     await putAccount(env, acct);

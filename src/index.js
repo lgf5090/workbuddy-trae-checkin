@@ -9,7 +9,7 @@ import { mergeFailStreak, mergeStatState } from './core/state.js';
 import { _openRecord, _openRecordWithKeys, _sealRecord, hashHex, masterKeyCandidates, md5Hex, oldMasterKeys } from './lib/crypto.js';
 import { b64decode, b64encode } from './lib/encoding.js';
 import { readRawBounded } from './lib/http.js';
-import { logEvent, recordMetric, redactNotifyError, sanitizeInspect } from './lib/log.js';
+import { isRuntimeLimitError, logEvent, recordMetric, redactNotifyError, sanitizeInspect } from './lib/log.js';
 import { jwtExp, runBatchSize, runBatchTimeoutMs, runBudgetMs, runLockTtlMs, runPool, withKvLock } from './lib/runtime.js';
 import { Qoder } from './platforms/qoder.js';
 import { normalizeQrImage } from './platforms/doubao.js';
@@ -44,6 +44,7 @@ export const __test = {
   revokeSessions,
   hashHex,
   sanitizeInspect,
+  isRuntimeLimitError,
   logEvent,
   recordMetric,
   runBudgetMs,

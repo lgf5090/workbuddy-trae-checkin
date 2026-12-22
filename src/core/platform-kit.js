@@ -7,7 +7,7 @@ import { ROOT_KV, invalidateStatsCache } from './stats-cache.js';
 import { _openRecordWithKeys, _sealRecord, oldMasterKeys } from '../lib/crypto.js';
 import { _enc, b64urlEncode, bjDay, randomHex } from '../lib/encoding.js';
 import { json, readBody, readResponseTextBounded } from '../lib/http.js';
-import { friendlyError, logEvent, recordMetric } from '../lib/log.js';
+import { friendlyError, isRuntimeLimitError, logEvent, recordMetric } from '../lib/log.js';
 import { fetchWithTimeout, runBatchSize, runBatchTimeoutMs, runBudgetMs, runLockTtlMs, runParentSubreqBudget, runPool, selfFetchImpl, withKvLock } from '../lib/runtime.js';
 
 
@@ -234,7 +234,19 @@ function makePlatformKit(spec) {
         const target = tracker.last || fresh;
         const { was, next } = mergeFailStreak(target, r.state);
         r.failStreak = next;
-        if (next !== was) await putAccount(env, target);
+        if (next !== was) {
+          try {
+            await putAccount(env, target);
+          } catch (e) {
+            // failStreak 是旁路：签到结果已经由 signin() 自己落盘，这里写失败不能把成功结果吞掉
+            if (!isRuntimeLimitError(e)) throw e;
+            logEvent(env, 'warn', 'signin.fail_streak_skipped', {
+              platform,
+              account: fresh.id,
+              error: friendlyError(e),
+            });
+          }
+        }
       }
     } finally {
       if (signinTrackers.get(acct.id) === tracker) signinTrackers.delete(acct.id);
@@ -651,17 +663,32 @@ function makePlatformKit(spec) {
     const timeoutMs = Math.min(runBatchTimeoutMs(env), remMs + 3000);
     const bodyText = JSON.stringify({ ids, force, stats: false, ...(batchLocked ? { batchLocked: true } : {}), ...(deadline ? { deadline } : {}) });
     const token = await signSelfToken(env, 'POST', path, bodyText, 60000, origin);
-    if (!token) throw new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
-    const res = await fetchWithTimeout(
-      origin + path,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
-        body: bodyText,
-      },
-      timeoutMs,
-      selfFetchImpl(env)
-    );
+    if (!token) {
+      const err = new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
+      err.selfRequestFailed = true;
+      throw err;
+    }
+    let res;
+    try {
+      res = await fetchWithTimeout(
+        origin + path,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
+          body: bodyText,
+        },
+        timeoutMs,
+        selfFetchImpl(env)
+      );
+    } catch (e) {
+      // fetchWithTimeout 只能靠 AbortError 区分「到点主动放弃」；其余（1042/未绑定 SELF/网络拒绝）
+      // 都算自请求通道不可用，调用方据此决定是否降级到本地兜底。
+      const err = new Error((e && e.message) || '自请求失败');
+      err.name = e && e.name ? e.name : 'Error';
+      err.selfRequestFailed = true;
+      err.timedOut = !!(e && (e.name === 'AbortError' || /abort/i.test(String(e.message || ''))));
+      throw err;
+    }
     let data = null;
     try {
       const text = await readResponseTextBounded(res, 1024 * 1024);
@@ -669,14 +696,35 @@ function makePlatformKit(spec) {
     } catch {
       logEvent(env, 'warn', 'self_request.bad_json', { platform, status: res.status });
     }
-    if (!data) throw new Error('自请求失败 HTTP ' + res.status);
-    if (data.error) throw new Error(data.error);
-    if (!Array.isArray(data.results)) throw new Error('自请求返回格式不正确');
+    if (!data) {
+      const err = new Error('自请求失败 HTTP ' + res.status);
+      err.selfRequestFailed = true;
+      throw err;
+    }
+    if (data.error) {
+      const err = new Error(data.error);
+      err.selfRequestFailed = true;
+      throw err;
+    }
+    if (!Array.isArray(data.results)) {
+      const err = new Error('自请求返回格式不正确');
+      err.selfRequestFailed = true;
+      throw err;
+    }
     return data.results;
   }
 
   /** 签到抛异常时把 error 状态与失败计数落盘；单账号与批量路径共用同一口径 */
   async function persistSigninException(env, acct, e) {
+    // invocation 级限制（子请求/CPU 超限）不是账号错误：不改账号记录与 failStreak，只标 busy 留到下一轮
+    if (isRuntimeLimitError(e)) {
+      logEvent(env, 'warn', 'signin.runtime_limit', {
+        platform,
+        account: acct && acct.id,
+        error: friendlyError(e),
+      });
+      return { id: acct.id, label: acct.label, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
+    }
     const msg = friendlyError(e) || String(e);
     acct.lastState = 'error';
     acct.lastMsg = msg;
@@ -704,8 +752,15 @@ function makePlatformKit(spec) {
     // 至少留 2.5 秒才值得启动一个账号：否则上游请求刚发出就到点，账号会被误记成
     // error（写 lastRun / failStreak），而不是像 busy 一样干净地留到下一轮。
     const MIN_START_MS = 2500;
+    // 一旦本 invocation 已经触到平台限制（Too many subrequests / 1102），后面的每个子请求都会立刻失败：
+    // 剩余账号直接记 busy，不再继续读 KV、更不能再把异常写成账号失败。
+    let capacityExhausted = false;
     for (const id of ids) {
       let label = id;
+      if (capacityExhausted) {
+        results.push({ id, label, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮' });
+        continue;
+      }
       // 兜底路径同样要守预算：分片超时后父调用会本地重跑同一批账号，
       // 没有 deadline 的话这条路径可以无限超出 runBudgetMs / runBatchTimeoutMs。
       if (deadline && Date.now() >= deadline - MIN_START_MS) {
@@ -725,6 +780,21 @@ function makePlatformKit(spec) {
         const r = await runSigninLocked(env, acct, { force, skipAcctLock, deadline });
         results.push(r);
       } catch (e) {
+        if (isRuntimeLimitError(e)) {
+          capacityExhausted = true;
+          logEvent(env, 'warn', 'signin.runtime_limit', {
+            platform,
+            account: acct ? acct.id : id,
+            error: friendlyError(e),
+          });
+          results.push({
+            id: acct ? acct.id : id,
+            label: acct ? (acct.label || id) : id,
+            state: 'busy',
+            msg: '本次调用资源已耗尽，留到下一轮重试',
+          });
+          continue;
+        }
         if (acct) {
           results.push(await persistSigninException(env, acct, e));
         } else {
@@ -826,6 +896,22 @@ function makePlatformKit(spec) {
         : null;
       const parentBudget = sharedBudget ? (Number(sharedBudget.total) || runParentSubreqBudget(env)) : runParentSubreqBudget(env);
       let dispatched = 0;
+      // 本地兜底配额：每次 invocation 最多只在本地接住 1 个分片。
+      // 分步任务里 5 个平台共享同一个 invocation 的 50 个外部子请求额度，如果每个平台都回退本地，
+      // 上游请求叠加起来必然 Too many subrequests（还会把正常账号误记成失败）。
+      const claimLocalFallback = () => {
+        if (fallbackUsed) return false;
+        if (sharedBudget && Number(sharedBudget.localFallbackUsed || 0) >= 1) return false;
+        fallbackUsed = true;
+        if (sharedBudget) sharedBudget.localFallbackUsed = Number(sharedBudget.localFallbackUsed || 0) + 1;
+        return true;
+      };
+      const chunkBusy = (chunk, msg) => chunk.map((meta) => ({
+        id: meta.id,
+        label: (meta.metadata && meta.metadata.label) || meta.id,
+        state: 'busy',
+        msg,
+      }));
 
       // 平台锁 TTL 跟本轮实际截止时间走：分步任务每步 ~20s，只锁 ~40s。
       // 之前固定用「RUN_BUDGET_MS + 30s = 270s」，一旦 invocation 被运行时强杀
@@ -834,12 +920,7 @@ function makePlatformKit(spec) {
       const locked = await withKvLock(kv(env), 'run:' + platform, async () => {
         const grouped = await runPool(chunks, 2, async (chunk) => {
           if (Date.now() >= deadline) {
-            return chunk.map((meta) => ({
-              id: meta.id,
-              label: (meta.metadata && meta.metadata.label) || meta.id,
-              state: 'busy',
-              msg: '本次运行时间预算已到，留到下一轮',
-            }));
+            return chunkBusy(chunk, '本次运行时间预算已到，留到下一轮');
           }
           const exhausted = sharedBudget ? sharedBudget.remaining <= 0 : dispatched >= parentBudget;
           if (exhausted) {
@@ -847,20 +928,26 @@ function makePlatformKit(spec) {
             // 「Too many subrequests」里失败，剩余账号明确标记为待处理。
             logEvent(env, 'warn', 'self_request.budget', { platform, accounts: chunk.length, budget: parentBudget });
             recordMetric(env, 'self_request', [platform, 'budget'], [chunk.length]);
-            return chunk.map((meta) => ({
-              id: meta.id,
-              label: (meta.metadata && meta.metadata.label) || meta.id,
-              state: 'busy',
-              msg: '本次运行的子请求预算已到，留到下一轮',
-            }));
+            return chunkBusy(chunk, '本次运行的子请求预算已到，留到下一轮');
           }
           const ids = chunk.map((meta) => meta.id);
+          // 子请求比父截止时间提前 1.2s 收尾，父调用在 selfRunBatch 里再多等 3s：
+          // 子请求能正常返回结果并落盘，不会出现「父已放弃、子还在后台写」的双跑竞态。
+          const childDeadline = Math.max(Date.now() + 1200, deadline - 1200);
+          // 本次 invocation 已确认自请求通道不可用（例如没绑 SELF 且公网回环被 1042 拒绝）：
+          // 不再为每个分片重复撞一次必然失败的请求，本地最多接住 1 个分片，其余留到下一轮。
+          if (sharedBudget && sharedBudget.selfUnavailable) {
+            if (claimLocalFallback()) {
+              logEvent(env, 'warn', 'self_request.fallback', { platform, accounts: chunk.length, error: 'selfUnavailable' });
+              recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
+              return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { skipAcctLock: true });
+            }
+            selfSkipped = true;
+            return chunkBusy(chunk, '分片自请求不可用，留到下一轮重试');
+          }
           if (sharedBudget) sharedBudget.remaining--;
           dispatched++;
           try {
-            // 子请求比父截止时间提前 1.2s 收尾，父调用在 selfRunBatch 里再多等 3s：
-            // 子请求能正常返回结果并落盘，不会出现「父已放弃、子还在后台写」的双跑竞态。
-            const childDeadline = Math.max(Date.now() + 1200, deadline - 1200);
             const got = await selfRunBatch(origin, env, ids, force, childDeadline, true);
             const byId = new Map(got.map((r) => [String(r && r.id), r]));
             return chunk.map((meta) => byId.get(meta.id) || {
@@ -870,33 +957,33 @@ function makePlatformKit(spec) {
               msg: '自请求没有返回这个账号的结果',
             });
           } catch (e) {
-            // 子请求失败（超时/不可达）后有没有剩余时间，交给 runIdsLocally 自己判断：
-            // 时间不够它会返回 busy 留到下一轮，不会再误记成 error。
-            if (fallbackUsed) {
-              selfSkipped = true;
-              // 已经本地跑过一个分片：继续兜底会把父调用的子请求配额吃光，
-              // 剩余分片明确标记为待处理，留到下一轮。
-              logEvent(env, 'warn', 'self_request.skipped', {
+            if (e && e.timedOut) {
+              // 子调用只是慢（可能仍在后台收尾）：父调用立刻本地重跑同一批会双跑并引发令牌轮换竞态，
+              // 直接留到下一轮，由 metadata / 已落盘结果去重。
+              logEvent(env, 'warn', 'self_request.timeout', { platform, accounts: chunk.length, error: friendlyError(e) });
+              recordMetric(env, 'self_request', [platform, 'timeout'], [chunk.length]);
+              return chunkBusy(chunk, '分片处理超时，留到下一轮');
+            }
+            if (sharedBudget) sharedBudget.selfUnavailable = true;
+            // 本地兜底前必须确认还有配额：每个 invocation 只允许 1 个分片回退到本地，
+            // 且 runIdsLocally 自己会守 deadline，时间不够返回 busy，不会误记成 error。
+            if (claimLocalFallback()) {
+              logEvent(env, 'warn', 'self_request.fallback', {
                 platform,
                 accounts: chunk.length,
                 error: friendlyError(e),
               });
-              recordMetric(env, 'self_request', [platform, 'skipped'], [chunk.length]);
-              return chunk.map((meta) => ({
-                id: meta.id,
-                label: (meta.metadata && meta.metadata.label) || meta.id,
-                state: 'busy',
-                msg: '自请求不可用，本次未执行：' + friendlyError(e),
-              }));
+              recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
+              return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { skipAcctLock: true });
             }
-            fallbackUsed = true;
-            logEvent(env, 'warn', 'self_request.fallback', {
+            selfSkipped = true;
+            logEvent(env, 'warn', 'self_request.skipped', {
               platform,
               accounts: chunk.length,
               error: friendlyError(e),
             });
-            recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-            return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { skipAcctLock: true });
+            recordMetric(env, 'self_request', [platform, 'skipped'], [chunk.length]);
+            return chunkBusy(chunk, '分片自请求不可用，本次未执行：' + friendlyError(e));
           }
         });
         return grouped.flat();
@@ -930,7 +1017,7 @@ function makePlatformKit(spec) {
       // locked=true 表示本平台被另一轮运行占着，整批 busy 只是“等一会儿再试”，
       // 分步任务据此避免把它当成停滞或最终结果。
       ...(lockedBusy ? { locked: true } : {}),
-      ...(selfSkipped ? { warning: '分片自请求不可用，仅本地处理了首批账号，剩余账号留到下一轮（建议配置 WORKER_URL 或 SELF 绑定）' } : {}),
+      ...(selfSkipped ? { warning: '分片自请求不可用，本次只本地处理了 1 个分片，剩余账号留到下一轮（请确认部署已启用 SELF Service Binding）' } : {}),
       results,
     });
   }

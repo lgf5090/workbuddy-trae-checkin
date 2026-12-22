@@ -6,7 +6,7 @@ import { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit } from '../core/
 import { hashHex, md5Hex } from '../lib/crypto.js';
 import { _dec, _enc, b64urlDecode, b64urlEncode, bjDay, randomHex, randomId } from '../lib/encoding.js';
 import { json, readBody } from '../lib/http.js';
-import { friendlyError, sanitizeInspect } from '../lib/log.js';
+import { friendlyError, isRuntimeLimitError, sanitizeInspect } from '../lib/log.js';
 import { withKvLock } from '../lib/runtime.js';
 
 
@@ -373,6 +373,7 @@ async function minimaxApi(env, region, path, { method = 'GET', token, subject = 
       try {
         r = await sendRequest(req);
       } catch (e) {
+        if (isRuntimeLimitError(e)) throw e; // invocation 级限制：换 host/换模式都没意义，立刻上抛
         problems.push(mode + ': 网络错误 ' + (e.message || e));
         break; // 网络层异常换 host 再试，plain 不会改善
       }
@@ -451,6 +452,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     try {
       await refreshTokens(env, acct, region);
     } catch (e) {
+      if (isRuntimeLimitError(e)) return { ...base, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
       // 并发的另一次调用可能已经轮换过 refreshToken：重读确认后再试一次
       if (!retried) {
         const latest = await getAccount(env, acct.id).catch(() => null);
@@ -539,6 +541,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       totalCredit: acct.totalCredit,
     });
   } catch (e) {
+    if (isRuntimeLimitError(e)) return { ...base, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
     const msg = friendlyError(e);
     if (e && e.fatal) return await save('token_dead', msg, { points: 0 });
     if (e && e.auth) return await save('token_dead', '登录态失效：' + msg, { points: 0 });

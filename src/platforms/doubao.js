@@ -6,7 +6,7 @@ import { DEDUP_FALLBACK_LIMIT, makeModuleFetch, makePlatformKit } from '../core/
 import { hashHex, md5Hex } from '../lib/crypto.js';
 import { _enc, b64encode, bjDay, randomHex } from '../lib/encoding.js';
 import { json, readBody, readBytesBounded, readResponseTextBounded } from '../lib/http.js';
-import { friendlyError, sanitizeInspect } from '../lib/log.js';
+import { friendlyError, isRuntimeLimitError, sanitizeInspect } from '../lib/log.js';
 import { fetchWithTimeout, withKvLock } from '../lib/runtime.js';
 
 
@@ -556,6 +556,7 @@ async function signinOne(env, acct, { force = false } = {}) {
       }
     }
   } catch (e) {
+    if (isRuntimeLimitError(e)) return { ...base, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
     acct.lastRun = now;
     acct.lastState = e.state || 'error';
     acct.lastMsg = friendlyError(e);
