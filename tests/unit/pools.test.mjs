@@ -131,6 +131,34 @@ test('mergeFailStreak 先应用状态补丁再累计失败次数', () => {
   assert.equal(middle.next, 4, '限流/待确认不改变失败计数');
 });
 
+test('runJobStepBudgetMs：分步任务每步预算默认 20s，可配置但限制在 5s~25s', () => {
+  assert.equal(__test.runJobStepBudgetMs({}), 20000);
+  assert.equal(__test.runJobStepBudgetMs({ JOB_STEP_BUDGET_MS: '8000' }), 8000);
+  assert.equal(__test.runJobStepBudgetMs({ JOB_STEP_BUDGET_MS: '1000' }), 20000, '太小的值不生效（至少 5s 才够一次上游往返）');
+  assert.equal(__test.runJobStepBudgetMs({ JOB_STEP_BUDGET_MS: '999999' }), 25000, '不能超过 waitUntil 墙钟允许的上限');
+  assert.equal(__test.runJobStepBudgetMs({ JOB_STEP_BUDGET_MS: 'abc' }), 20000);
+});
+
+test('normalizeJobKeys：只保留合法平台 key，未知/空按全部平台处理', () => {
+  assert.equal(__test.normalizeJobKeys(null), null);
+  assert.equal(__test.normalizeJobKeys(undefined), null);
+  assert.equal(__test.normalizeJobKeys([]), null);
+  assert.equal(__test.normalizeJobKeys(['nope']), null);
+  assert.deepEqual(__test.normalizeJobKeys(['qoder']), ['qoder']);
+  assert.deepEqual(__test.normalizeJobKeys(['mm', 'trae', 'bogus']), ['trae', 'mm']);
+});
+
+test('mergeJobRow：busy 只是占位不能盖掉真实结果，真实结果按状态优先级合并', () => {
+  const checked = { id: 'a', state: 'checked' };
+  const busy = { id: 'a', state: 'busy' };
+  const error = { id: 'a', state: 'error' };
+  assert.equal(__test.mergeJobRow(checked, busy), checked, '后续步骤的 busy 不能覆盖已拿到的 checked');
+  assert.equal(__test.mergeJobRow(busy, checked), checked, 'busy 占位应被后面的真实结果替换');
+  assert.equal(__test.mergeJobRow(error, checked), checked, '先失败后成功以成功为准');
+  assert.equal(__test.mergeJobRow(checked, error), checked, '成功结果不被后续失败覆盖');
+  assert.equal(__test.mergeJobRow(null, checked), checked);
+});
+
 test('cronPlatforms：按 CRON_PLATFORMS 映射，未配置时回退历史规则', () => {
   // 未配置：保持历史行为（10:20 只补 Qoder），改 Cron 表达式会全跑
   assert.deepEqual(__test.cronPlatforms({}, '20 2 * * *'), ['qoder']);

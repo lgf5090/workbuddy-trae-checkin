@@ -7,15 +7,15 @@ import { SESSION_TTL, checkAdmin, checkLoginRate, clearLoginRate, cookieValue, e
 import { QQ_OPENID_HELPER, isEmailAddress, isPublicHttpsUrl, loadNotifyConfigStrict, notifyChannels, notifyConfigForUi, notifyManualFailure, notifyRun, openidHelperSha256, saveNotifyConfig, sendLoginAlertThrottled } from '../core/notify.js';
 import { SELF_ORIGIN_KEY, checkCrossSite, readSelfOriginValue, rememberSelfOrigin } from '../core/self-origin.js';
 import { masterKeyCandidates, oldMasterKeys } from '../lib/crypto.js';
-import { _dec, b64urlDecode, randomHex } from '../lib/encoding.js';
+import { _dec, b64urlDecode } from '../lib/encoding.js';
 import { MAX_BODY_BYTES, json, readBody } from '../lib/http.js';
-import { friendlyError, logError, logEvent } from '../lib/log.js';
+import { friendlyError, logError, logEvent, recordMetric } from '../lib/log.js';
 import { runBudgetMs } from '../lib/runtime.js';
 import { IMPORT_BATCH, backupIterations, backupPassphraseLenOk, backupPassphraseOk, decryptBackup, encryptBackup, exportAllAccounts, importAllAccounts } from './backup.js';
-import { runCronJob } from './cron.js';
+import { cronPlatforms, runCronJob } from './cron.js';
 import { PLATFORM_RUNTIME, setAllAccountsEnabled } from './env.js';
+import { advanceRunAllJob, resolveSelfOrigin, runCronJobChain, startRunAllJob } from './jobs.js';
 import { migrateMasterKey } from './rekey.js';
-import { runAll } from './run.js';
 import { buildStats } from './stats.js';
 import { BUILD, FAVICON_SVG, appleIcon, assetResponse, htmlResponse, pageAssets, pageEtag } from '../ui/page.js';
 
@@ -124,9 +124,26 @@ export default {
           return c.res;
         }
         // 外部调度器（cron-job.org / GitHub Actions / curl）通常 30~60 秒就超时：
-        // 同步跑完再返回，账号多时客户端会先断开。改成后台执行 + 立即 202，
-        // 结果写进 system:cron:last，由 /api/version 与统计页查看。
-        ctx.waitUntil(runCronJob(env, 'external', ctx, { deadline: Date.now() + Math.min(runBudgetMs(env), 25000) }));
+        // 同步跑完再返回，账号多时客户端会先断开。改成后台分步任务 + 立即 202：
+        // 每步约 20s（waitUntil 只有 ~30s 墙钟），没跑完会用自请求继续驱动下一步，
+        // 直到所有账号都拿到结果才写 system:cron:last 并发通知。
+        rememberSelfOrigin(env, ctx, url.origin);
+        ctx.waitUntil((async () => {
+          try {
+            // 没配 WORKER_URL 且还没学到 origin 时，用本次 /cron 请求自己的域名兜底：
+            // 调用方已经过了 CRON_SECRET 鉴权，这个 origin 就是部署本身，能立刻自请求续跑。
+            const origin = (await resolveSelfOrigin(env)) || url.origin;
+            const jobId = await startRunAllJob(env, { force: false, source: 'cron', cron: 'external' });
+            if (!jobId) {
+              // 没绑定 KV：退回旧的一次性运行（单步）
+              await runCronJob(env, 'external', ctx, { deadline: Date.now() + Math.min(runBudgetMs(env), 25000) });
+              return;
+            }
+            await runCronJobChain(env, origin, jobId, ctx);
+          } catch (e) {
+            logError(env, 'cron.external_failed', e, {});
+          }
+        })());
         return json({ accepted: true }, 202);
       }
 
@@ -463,34 +480,34 @@ export default {
       if (path === '/api/run-all' && method === 'POST') {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
+        if (!env.KV) return json({ error: '未绑定 KV' }, 500);
         const force = url.searchParams.get('force') === '1';
-        // 改为后台任务 + 立即 202：同步等待几分钟容易被浏览器/代理断连并让用户误判失败
-        const jobId = randomHex(8);
-        const startedAt = Date.now();
-        const deadline = startedAt + Math.min(runBudgetMs(env), 25000);
-        if (env.KV) {
-          await env.KV.put('system:job:' + jobId, JSON.stringify({
-            id: jobId, status: 'running', at: startedAt, force,
-          }), { expirationTtl: 3600 }).catch(() => null);
-        }
-        ctx.waitUntil((async () => {
-          try {
-            const result = await runAll(env, url.origin, force, null, { deadline, ctx });
-            if (env.KV) {
-              await env.KV.put('system:job:' + jobId, JSON.stringify({
-                id: jobId, status: 'done', at: Date.now(), startedAt, result,
-              }), { expirationTtl: 3600 }).catch(() => null);
-            }
-          } catch (e) {
-            logError(env, 'runall.job_failed', e, { jobId });
-            if (env.KV) {
-              await env.KV.put('system:job:' + jobId, JSON.stringify({
-                id: jobId, status: 'error', at: Date.now(), startedAt,
-                error: friendlyError(e) || '全部签到失败',
-              }), { expirationTtl: 3600 }).catch(() => null);
-            }
-          }
-        })());
+        // 后台分步任务 + 立即 202：HTTP waitUntil 在 CF 上只有约 30s 墙钟，
+        // 单次不可能跑完几十个账号。这里只创建/复用任务并推进第一步（约 20s），
+        // 后续由前端轮询 /api/jobs/:id 时继续推进，直到所有账号都有最终结果。
+        const jobId = await startRunAllJob(env, { force, source: 'ui' });
+        ctx.waitUntil(
+          advanceRunAllJob(env, url.origin, jobId, ctx).catch((e) => {
+            logError(env, 'runall.step_failed', e, { jobId });
+          })
+        );
+        return json({ accepted: true, jobId }, 202);
+      }
+
+      // 分步任务的续跑入口（内部自请求链用；外部 /cron 跑完一步后唤起下一次调用）
+      // 每一步在 waitUntil 里跑完后，如果任务还没定稿，会再签一枚内部令牌自请求本入口，
+      // 形成「一步一个 invocation」的链条：Cron 触发/外部 /cron 不需要前端轮询也能一直跑到完成。
+      if (path.startsWith('/api/jobs/') && path.endsWith('/advance') && method === 'POST') {
+        const jobId = String(path.slice('/api/jobs/'.length, -'/advance'.length) || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        if (!jobId) return json({ error: '缺少 jobId' }, 400);
+        const a = await guardAdmin(request, env, { allowInternal: true });
+        if (!a.ok) return a.res;
+        if (!env.KV) return json({ error: '未绑定 KV' }, 500);
+        ctx.waitUntil(
+          runCronJobChain(env, url.origin, jobId, ctx).catch((e) => {
+            logError(env, 'runall.advance_failed', e, { jobId });
+          })
+        );
         return json({ accepted: true, jobId }, 202);
       }
 
@@ -502,11 +519,22 @@ export default {
         if (!env.KV) return json({ error: '未绑定 KV' }, 500);
         const raw = await env.KV.get('system:job:' + jobId).catch(() => null);
         if (!raw) return json({ error: '任务不存在或已过期' }, 404);
+        let job;
         try {
-          return json(JSON.parse(raw));
+          job = JSON.parse(raw);
         } catch {
           return json({ error: '任务记录损坏' }, 500);
         }
+        // 每次轮询都顺手推进下一小步：任务内部有 KV 租约锁，同一时刻只会有一个步骤在跑，
+        // 正在跑的步骤返回前不会重复执行；跑完/出错的任务直接返回快照。
+        if (job && job.status === 'running') {
+          ctx.waitUntil(
+            advanceRunAllJob(env, url.origin, jobId, ctx).catch((e) => {
+              logError(env, 'runall.advance_failed', e, { jobId });
+            })
+          );
+        }
+        return json(job);
       }
 
       // 本机脚本：用 WebSocket 抓 user_openid（不需要域名/备案）。
@@ -688,9 +716,44 @@ export default {
     }
   },
 
-  /** Cloudflare Cron Trigger：按 cron 选择平台，统一走 runAll（含通知） */
+  /** Cloudflare Cron Trigger：按 cron 选择平台，和 /api/run-all、/cron 共用同一套分步任务（每步 ~20s + 自请求续跑） */
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runCronJob(env, String(event?.cron || ''), ctx));
+    const cron = String(event?.cron || '');
+    ctx.waitUntil((async () => {
+      try {
+        if (!env || !env.KV) {
+          await runCronJob(env, cron, ctx);
+          return;
+        }
+        // CRON_PLATFORMS 映射：null=全部平台；空数组=这条 Cron 什么都不跑（例如给外部调度预留）
+        const keys = cronPlatforms(env, cron);
+        if (Array.isArray(keys) && keys.length === 0) {
+          logEvent(env, 'info', 'cron.skipped', { cron });
+          return;
+        }
+        const origin = await resolveSelfOrigin(env);
+        if (!origin) logEvent(env, 'warn', 'cron.no_self_origin', { cron });
+        const jobId = await startRunAllJob(env, { force: false, source: 'cron', keys, cron });
+        if (!jobId) {
+          await runCronJob(env, cron, ctx);
+          return;
+        }
+        await runCronJobChain(env, origin, jobId, ctx);
+      } catch (e) {
+        logError(env, 'cron.scheduled_failed', e, { cron });
+        try {
+          if (env && env.KV) {
+            await env.KV.put('system:cron:last', JSON.stringify({
+              at: Date.now(),
+              cron,
+              ok: false,
+              error: String((e && e.message) || e).slice(0, 300),
+            }), { expirationTtl: 7 * 86400 });
+          }
+        } catch { /* 状态写失败不影响 cron 本身 */ }
+        recordMetric(env, 'cron', [cron, 'error'], [0]);
+      }
+    })());
   },
 };
 

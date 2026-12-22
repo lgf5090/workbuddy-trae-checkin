@@ -16,6 +16,7 @@ import { normalizeQrImage } from './platforms/doubao.js';
 import { Trae } from './platforms/trae.js';
 import { backupPassphraseOk, decryptBackup, encryptBackup, exportAllAccounts, importAllAccounts } from './shell/backup.js';
 import { cronPlatforms } from './shell/cron.js';
+import { mergeJobRow, normalizeJobKeys, runJobStepBudgetMs } from './shell/jobs.js';
 import { buildStats } from './shell/stats.js';
 import { pageAssets } from './ui/page.js';
 
@@ -49,6 +50,9 @@ export const __test = {
   runLockTtlMs,
   runBatchSize,
   runBatchTimeoutMs,
+  runJobStepBudgetMs,
+  normalizeJobKeys,
+  mergeJobRow,
   mergeFailStreak,
   mergeStatState,
   redactNotifyError,

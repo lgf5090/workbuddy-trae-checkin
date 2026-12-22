@@ -28,6 +28,13 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
   const startedAt = Date.now();
   const out = {};
   const all = platformModules(env);
+  // 分步任务每步轮换平台优先级：总是先跑固定顺序的前两个平台时，
+  // 排在后面的平台在 20s 步长内可能永远轮不到（一直 deferred），所以按步号左移起点。
+  if (opts.rotate) {
+    const n = all.length;
+    const k = ((Number(opts.rotate) % n) + n) % n;
+    if (k) all.push(...all.splice(0, k));
+  }
   const picked = keys ? all.filter(([k]) => keys.includes(k)) : all;
   // 整轮共享一个截止时间与父子请求预算：避免 5 个平台各自计满预算触发 Too many subrequests。
   const rawDeadline = Number(opts.deadline);
@@ -37,7 +44,9 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
   // 五平台并行（并发 2）：串行时最坏总时长会超过 Cron 的 15 分钟墙钟。
   const done = await runPool(picked, 2, async ([key, mod, e]) => {
     if (Date.now() >= deadline) {
-      return [key, { error: '本次运行时间预算已到，留到下一轮' }];
+      // deferred：这轮预算到点时这个平台还没来得及跑，不是平台本身出错；
+      // 分步任务据此把该平台留到下一步继续，而不是提前定稿。
+      return [key, { error: '本次运行时间预算已到，留到下一轮', deferred: true }];
     }
     try {
       return [key, await runPlatform(mod, e, origin, force, deadline, opts.ctx, sharedBudget)];
@@ -82,7 +91,13 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
     [keys ? keys.join(',') : 'all', hasError ? 'error' : 'ok'],
     [elapsed, totals.accounts, totals.checked, totals.failed]
   );
-  // 通知放在最后：失败只记一笔，不能影响签到结果
+  // 通知放在最后：失败只记一笔，不能影响签到结果。分步任务最后一步统一发通知（notify:false 跳过中间步骤）
+  if (opts.notify !== false) await finalizeRunNotifications(env, result);
+  return result;
+}
+
+/** 结果通知的统一出口：runAll 单次运行与分步任务定稿时共用，保证通知只发一次 */
+async function finalizeRunNotifications(env, result) {
   try {
     // 同一账号当天只推一次失败：08:40 补跑又失败时不再重复推送。
     // 标记要等至少一个渠道真正发出去之后才写，避免渠道抖动把当天的提醒永久吃掉。
@@ -109,4 +124,4 @@ async function runAll(env, origin, force, keys = null, opts = {}) {
   return result;
 }
 
-export { runAll, runPlatform };
+export { finalizeRunNotifications, runAll, runPlatform };
