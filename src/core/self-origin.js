@@ -37,15 +37,26 @@ function readSelfOriginValue(raw) {
   }
 }
 
-/** 登录成功后学习自身 origin，供 Cron 自请求使用；WORKER_URL 优先，且只写一次。 */
+/** 登录成功后学习自身 origin，供 Cron 自请求使用；WORKER_URL 优先，最多每天续期一次 TTL。 */
 function rememberSelfOrigin(env, ctx, origin) {
   if (!env.KV || String(env.WORKER_URL || '').trim()) return;
   const clean = normalizeSelfOrigin(origin);
   if (!clean) return;
   ctx.waitUntil((async () => {
     try {
-      const cur = readSelfOriginValue(await env.KV.get(SELF_ORIGIN_KEY));
-      if (cur === clean) return;
+      const raw = await env.KV.get(SELF_ORIGIN_KEY);
+      let cur = '';
+      let ageMs = Infinity;
+      try {
+        const d = JSON.parse(raw || 'null');
+        if (d && typeof d === 'object') {
+          ageMs = Date.now() - Number(d.at || 0);
+          if (normalizeSelfOrigin(d.origin) === clean) cur = clean;
+        }
+      } catch { /* 旧格式按需要重写 */ }
+      // 以前「内容相同就不写」会让 KV 键在首次登录 7 天后自然过期：只要一周没打开
+      // 控制台，Cron 就失去 origin 只能本地处理首批账号。改成超过 1 天就续写一次。
+      if (cur === clean && ageMs >= 0 && ageMs < 86400 * 1000) return;
       await env.KV.put(SELF_ORIGIN_KEY, JSON.stringify({ origin: clean, at: Date.now() }), {
         expirationTtl: SELF_ORIGIN_TTL_SEC,
       });
