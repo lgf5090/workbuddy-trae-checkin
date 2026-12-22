@@ -3,6 +3,18 @@
   "name": "workbuddy-trae-checkin",
   "main": "worker.js",
   "compatibility_date": "2026-12-10",
+  // 允许 Worker 通过公网 URL 访问另一个 Worker（含自己）。没有它时 Worker 之间用全局 fetch()
+  // 会被平台以 1042 拒绝；真正稳定的自请求通道是下面的 SELF Service Binding，这个开关只是兜底。
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  // 绑定自身（Worker-to-Worker Service Binding）：批量签到的「分片自请求」和分步任务续跑都走它。
+  // 不走公网、不受同 zone 路由 / WAF / 1042 影响，每次调用都有独立的时间与子请求配额。
+  // 注意：service 必须与上面的 name 一致；首次部署若提示找不到 service，先去掉 services 部署一次再恢复。
+  "services": [
+    {
+      "binding": "SELF",
+      "service": "workbuddy-trae-checkin"
+    }
+  ],
   // 部署前把 id 换成你自己的 KV Namespace ID（wrangler kv namespace create KV）
   "kv_namespaces": [
     {

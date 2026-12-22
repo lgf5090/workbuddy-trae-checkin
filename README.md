@@ -63,8 +63,8 @@
 | Secret          | `CRON_SECRET` | `/cron` 专用口令，**必填**（不再回退 `ADMIN_TOKEN`）        |
 | Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求口令，**只用于 `/<platform>/api/run-one` 与 `/api/run-batch`**；Worker 用它签发 60 秒、绑定方法/路径的 HMAC 令牌，网络上不再传口令明文。不配时自动改用 `SESSION_SECRET` / `ADMIN_TOKEN` 签名，仍会走分片自请求 |
 | Secret          | `SESSION_SECRET` | （可选）会话 Cookie 签名密钥；不配时用 `ADMIN_TOKEN`，换密码即让所有旧会话失效 |
-| Variable        | `WORKER_URL`  | （强烈推荐）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；cron 自请求优先用它。未配置且未绑定 `SELF` 时，管理员首次登录前 Cron 只能本地处理每平台首批账号（`/api/version` 与定时状态会告警） |
-| Service Binding | `SELF`        | （可选）指向自身的 Service Binding；配了之后分片自请求不再走公网 origin，延迟更低、不消耗外部请求配额。在 wrangler.jsonc 里加 `"services": [{"binding": "SELF", "service": "workbuddy-trae-checkin"}]` |
+| Variable        | `WORKER_URL`  | （可选）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；用于 Cron 续跑和通知。已绑定 `SELF` 时不再是必需项（登录控制台后也会自动记住站点 origin 并每天续期） |
+| Service Binding | `SELF`        | **（远程必配，wrangler.jsonc 已内置）** 指向自身的 Service Binding。Cloudflare 默认禁止 Worker 用公网 `fetch()` 访问自身（1042），分片自请求和分步任务续跑必须走 `SELF` 绑定；配了之后自请求不经过公网、不受同 zone 路由 / WAF 影响，也不消耗外部子请求额度。`wrangler.jsonc` 已写 `"services": [{"binding": "SELF", "service": "workbuddy-trae-checkin"}]`，改了 Worker `name` 要同步改这里；`/api/version` 的 `selfRequest.binding` 可确认是否生效 |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
 | Variable        | `RUN_BUDGET_MS` | （可选）单次批量运行的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮；分步任务每步的预算由 `JOB_STEP_BUDGET_MS` 控制 |
 | Variable        | `JOB_STEP_BUDGET_MS` | （可选）分步任务每一步的时间预算，默认 20000（20 秒），可设 5000~25000；Cloudflare 在 HTTP 响应后的 `waitUntil` 只有约 30 秒，单步不宜过大，账号很多时会自动多走几步 |
@@ -118,7 +118,11 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 > 轮换期间请尽量不要同时跑「全部签到」。如果某条记录显示 `failed`，保留 `MASTER_KEY_OLD`，排查后再执行一次迁移即可（迁移是幂等的，已用新密钥的记录会跳过）。
 
 
-> 命令行部署（推荐，配置可版本化）：`npm install` → `npx wrangler kv namespace create KV` → 把返回的 id 填进 `wrangler.jsonc` → `npx wrangler secret put MASTER_KEY`（ADMIN_TOKEN / CRON_SECRET / INTERNAL_SECRET / SESSION_SECRET 同理）→ `npx wrangler deploy`。本地开发用 `.dev.vars.example` 复制成 `.dev.vars` 后 `npm run dev`。
+> 命令行部署（推荐，配置可版本化）：`npm install` → `npx wrangler kv namespace create KV` → 把返回的 id 填进 `wrangler.jsonc` → `npx wrangler secret put MASTER_KEY`（ADMIN_TOKEN / CRON_SECRET / INTERNAL_SECRET / SESSION_SECRET 同理）→ `npx wrangler deploy`。`wrangler.jsonc` 已内置指向自身的 `SELF` Service Binding；**全新账号首次部署**如果 wrangler 提示找不到 service `workbuddy-trae-checkin`，先临时删掉 `services` 段部署一次把 Worker 建出来，再恢复 `services` 重新部署。本地开发用 `.dev.vars.example` 复制成 `.dev.vars` 后 `npm run dev`（本地没有 `SELF` 绑定，会自动退回公网回环，Miniflare 支持这种自请求）。
+
+> 控制面板粘贴代码部署（不走 wrangler，`wrangler.jsonc` 不生效）：把最新 `worker.js` 粘进 **Workers & Pages → 你的 Worker → 编辑代码 → 部署**，然后到 **设置（Settings）→ 绑定（Bindings）→ 添加 → 服务绑定（Service Binding）**：变量名（Variable name）填 `SELF`，服务（Service）选**当前这个 Worker 自己**，保存后点一次**部署**。面板的 Compatibility flags 是下拉白名单，搜不到 `global_fetch_strictly_public`，所以远程部署以 `SELF` 绑定为准。
+> 如果服务绑定下拉里选不到自己：新建一个 4 行的中转 Worker（如 `self-relay`，代码 `export default { async fetch(request, env) { return env.MAIN.fetch(request); } };`）→ 给 `self-relay` 加服务绑定 `MAIN` 指向主 Worker → 回主 Worker 加服务绑定 `SELF` 指向 `self-relay`，保存部署即可，效果与自绑定相同且不需要兼容开关。
+> 配好后刷新 `/api/version`，`selfRequest.binding` 应为 `true` 且 `warnings` 里没有未绑 `SELF` 的提示。
 
 1. **Settings → Triggers → Cron Triggers** 加一条：`10 0 * * *`（北京 08:10）；建议再加 `40 0 * * *`（北京 08:40，失败账号自动补跑）；想给 Qoder 补一轮，再加 `20 2 * * *`（北京 10:20，只跑 Qoder）
 
@@ -421,7 +425,7 @@ ORDER BY n DESC
 > - 每一步会按步号轮换优先平台（避免固定顺序下后面的平台总被截断）；当天已经失败过的账号排在最后单独成片，不会再堵住其它账号；
 > - WorkBuddy 国际版改为先落盘「已签」再并行查余额（余额查询最多 8 秒、不重试、受本轮截止时间约束），查余额卡住不会再把签到结果拖没。
 >
-> 自请求续跑需要能访问到自身地址：**强烈建议配置 `WORKER_URL` 或绑定 `SELF`**（登录控制台后也会自动记住站点 origin 并每天续期；没配 `WORKER_URL` 时也能用，但换域名或清空 KV 后需要重新登录一次）。
+> 自请求续跑需要能访问到自身：**远程部署必须绑定 `SELF`**（`wrangler.jsonc` 已内置），它不经过公网、不受 1042 / 同 zone 路由限制。未绑定时会退化为公网回环 `fetch(origin + path)`，Cloudflare 会以 1042 拒绝（`/api/version` 的 `selfRequest.binding=false` 与 `warnings` 会提示），系统仍能跑但每次 invocation 只会在本地接住 1 个分片、其余留到下一轮。登录控制台后也会自动记住站点 origin 作为 `WORKER_URL` 的兜底。
 
 ### 方式一：Cloudflare 自带的 Cron（推荐）
 
@@ -593,7 +597,7 @@ UI 保存的配置优先于环境变量；密钥类字段在 UI 中只显示“�
 | 一直没动静                                  | 检查 cron 是否配了，注意填的是 UTC                    |
 | 令牌失效                                   | 改过密码或在别处登出，删掉账号重新添加                       |
 | 统计页是空的                                 | 统计从这一版才开始记，之前的签到补不回来；跑一次签到就有数据            |
-| 批量签到报 `Too many subrequests`             | 本版已按 6 个账号一片（Trae 4 个）分片自请求；确认登录过控制台或配置 `WORKER_URL`，免费版单次 50 子请求，账号很多时升级套餐或分多轮跑 |
+| 批量签到每次只成功 2~3 个、提示「分片自请求不可用」，或报 `Too many subrequests` | 远程没有可用的自请求通道：以前 `wrangler.jsonc` 没绑 `SELF`，分片自请求走公网回环被 Cloudflare 1042 拒绝，退化成父调用本地跑分片、很快打满 50 子请求，还会把正常账号误记成「签到失败」。本版已在 `wrangler.jsonc` 内置 `SELF` Service Binding + `global_fetch_strictly_public`；**重新部署后**看 `/api/version` 的 `selfRequest.binding` 应为 `true`，账号上旧的「子请求超限」失败状态点一次「立即签到」即可刷新 |
 | 报 `1102 Worker exceeded CPU time limit`      | 免费版单次只有 10ms CPU；升级 Workers Paid，或调小 `RUN_BATCH_SIZE`、统计改看 30 天，见「免费版 CPU 与账号规模」 |
 | 国际版账号一直「无可领」                           | 国际版活动按账号灰度开放，接口返回空就是没活动，不是脚本失败            |
 | WorkBuddy 国际版一直显示「无活动」                  | 状态接口返回 `active=false`（客户端未升级到 5.12.5 / 活动未对该账号开放），不会提交签到；升级客户端或等待下一轮 |
@@ -646,7 +650,7 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 
 五个平台的账号存储、列表摘要、改名删除、单账号自请求、批量执行、每日统计和模块路由都由同一个 `makePlatformKit` 提供，平台只描述自己的差异项（KV 绑定、HKDF info、签到函数、对外字段）。所以改一次并发/锁/鉴权逻辑，五个平台同时生效，不用再改五遍。
 
-控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到按 6 个账号一片（Trae 4 个）发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；单账号入口带 KV 锁，降低并发轮换令牌的概率。
+控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到按 6 个账号一片（Trae 4 个）发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；自请求通过 `SELF` Service Binding 直达本 Worker（不经过公网）；单账号入口带 KV 锁，降低并发轮换令牌的概率。分片自请求不可用时每次 invocation 最多只在本地兜底 1 个分片，其余账号标 `busy` 留到下一轮，且 invocation 级限制（Too many subrequests / 1102）不会被写成账号失败。
 
 `/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 只认会话 Cookie；内部 HMAC 令牌只用于 `/<platform>/api/run-one` 与 `/<platform>/api/run-batch`。
 

@@ -36,11 +36,13 @@ function defaultOutbound(request) {
   });
 }
 
-export async function createHarness({ bindings = {}, outbound = defaultOutbound, origin = 'https://worker.test', ratelimits } = {}) {
+export async function createHarness({ bindings = {}, outbound = defaultOutbound, origin = 'https://worker.test', ratelimits, selfHandler } = {}) {
   const selfHost = new URL(origin).hostname;
   const outboundService = async (request) => {
     const url = new URL(request.url);
     if (url.hostname === selfHost) {
+      // 生产环境上 Worker 公网回环 fetch 会被平台以 1042 拒绝；用 selfHandler 可以模拟这条失败路径。
+      if (selfHandler) return selfHandler(request);
       // 让 Worker 对自身 origin 的 fetch 回到同一个 Miniflare 实例，
       // 这样可以真实验证 /api/run 的自请求路径，而不是只测本地降级。
       return mf.dispatchFetch(request.url, request);
