@@ -30,6 +30,8 @@ export default defineConfig({
       ? [{
           name: 'webkit-smoke',
           testMatch: '**/webkit-smoke.spec.mjs',
+          // Windows 版 WebKit 冷启动 newPage 偶发超过默认 30s，项目级放宽避免误报
+          timeout: 90000,
           use: { ...devices['iPhone 13'] },
         }]
       : []),
