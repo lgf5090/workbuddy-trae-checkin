@@ -12,7 +12,8 @@
     "test:integration": "node --test --test-concurrency=1 --test-timeout=120000 tests/integration/*.test.mjs",
     "test:coverage": "node --test --experimental-test-coverage tests/unit/*.test.mjs",
     "test:e2e": "playwright test",
-    "test:e2e:install": "playwright install chromium",
+    "test:e2e:webkit": "playwright test --project=webkit-smoke",
+    "test:e2e:install": "playwright install chromium webkit",
     "check:bundle": "node scripts/check-bundle.mjs",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"

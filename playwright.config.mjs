@@ -1,9 +1,15 @@
-import { defineConfig, devices } from '@playwright/test';
+import fs from 'node:fs';
+import { defineConfig, devices, webkit } from '@playwright/test';
 
 /**
  * 前端 E2E：静态服务器直接输出 worker.js 里的页面资源，
  * 所有 /api/* 请求由用例内 mock，不依赖 wrangler、KV 或外部网络。
+ *
+ * WebKit（Mobile Safari 模拟）只跑 webkit-smoke.spec.mjs 的核心冒烟：
+ * 本机未安装 WebKit（例如 CI 只安装 chromium）时自动跳过该项目，不阻塞常规 E2E。
  */
+const webkitInstalled = process.env.PW_WEBKIT !== '0' && fs.existsSync(webkit.executablePath());
+
 export default defineConfig({
   testDir: './tests/e2e',
   testMatch: '**/*.spec.mjs',
@@ -18,8 +24,15 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   projects: [
-    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
-    { name: 'mobile-chromium', use: { ...devices['Pixel 7'] } },
+    { name: 'chromium', testIgnore: '**/webkit-smoke.spec.mjs', use: { ...devices['Desktop Chrome'] } },
+    { name: 'mobile-chromium', testIgnore: '**/webkit-smoke.spec.mjs', use: { ...devices['Pixel 7'] } },
+    ...(webkitInstalled
+      ? [{
+          name: 'webkit-smoke',
+          testMatch: '**/webkit-smoke.spec.mjs',
+          use: { ...devices['iPhone 13'] },
+        }]
+      : []),
   ],
   webServer: {
     command: 'node tests/e2e/server.mjs',
