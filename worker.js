@@ -1422,6 +1422,9 @@ function makePlatformKit(spec) {
    * 分片自请求：一次最多处理 RUN_BATCH_SIZE 个账号，让子调用各自拥有独立配额。
    * 父调用只为每个分片花 1 个子请求，账号数再多也不会先把自己的配额打满。
    */
+  // 每个账号一次签到大致需要的外部 fetch 次数（保守上限），本地兜底按「父调用剩余外部子请求预算」限流
+  const UPSTREAM_FETCH_COST = { trae: 12, wb: 8, qoder: 8, doubao: 6, mm: 12 };
+  const LOCAL_EXTERNAL_SUBREQ_BUDGET = 46; // Free 50 次外部子请求，留 4 次给 KV/收尾
   async function selfRunBatch(origin, env, ids, force, deadline = 0) {
     const path = selfPrefix + '/api/run-batch';
     // deadline 是子调用自己的截止时间（handleRun 会传比父截止时间更早的值）。
@@ -1458,6 +1461,9 @@ function makePlatformKit(spec) {
       const err = new Error((e && e.message) || '自请求失败');
       err.name = e && e.name ? e.name : 'Error';
       err.selfRequestFailed = true;
+      // 传输层失败（1042/未绑定 SELF/连接被拒/超时）才说明自请求通道不可用；
+      // HTTP 业务错误（4xx/5xx JSON error）只影响当前分片，不能污染其他平台的通道判断。
+      err.transport = true;
       err.timedOut = !!(e && (e.name === 'AbortError' || /abort/i.test(String(e.message || ''))));
       throw err;
     }
@@ -1471,11 +1477,14 @@ function makePlatformKit(spec) {
     if (!data) {
       const err = new Error('自请求失败 HTTP ' + res.status);
       err.selfRequestFailed = true;
+      err.transport = res.status >= 500 || res.status === 429;
       throw err;
     }
     if (data.error) {
       const err = new Error(data.error);
       err.selfRequestFailed = true;
+      err.transport = false;
+      err.status = res.status;
       throw err;
     }
     if (!Array.isArray(data.results)) {
@@ -1682,6 +1691,37 @@ function makePlatformKit(spec) {
         if (sharedBudget) sharedBudget.localFallbackUsed = Number(sharedBudget.localFallbackUsed || 0) + 1;
         return true;
       };
+      // 本地兜底不按「整分片」硬吃：按父 invocation 剩余外部子请求预算估算本批最多能安全容纳几个账号，
+      // 超出的账号直接标 busy 留到下一轮（账号锁与 deadline 仍由 runIdsLocally 负责）。
+      const fallbackSplit = (chunk) => {
+        const ids = chunk.map((meta) => meta.id);
+        const cost = UPSTREAM_FETCH_COST[platform] || 12;
+        const selfUsed = sharedBudget ? Math.max(0, parentBudget - Number(sharedBudget.remaining || 0)) : dispatched;
+        const extLeft = sharedBudget ? Math.max(0, LOCAL_EXTERNAL_SUBREQ_BUDGET - selfUsed) : 44;
+        const safe = Math.max(1, Math.floor(extLeft / cost));
+        const take = Math.min(ids.length, safe);
+        return { takeIds: ids.slice(0, take), rest: chunk.slice(take), safe };
+      };
+      const runLocalFallback = async (chunk, ids) => {
+        const split = fallbackSplit(chunk);
+        const dlLocal = Math.max(Date.now() + 1500, deadline - 500);
+        const got = await runIdsLocally(env, split.takeIds, force, dlLocal, { ignoreRunLock: true });
+        if (split.rest.length) {
+          logEvent(env, 'warn', 'self_request.fallback_trimmed', {
+            platform, accounts: chunk.length, take: split.takeIds.length, rest: split.rest.length,
+          });
+          recordMetric(env, 'self_request', [platform, 'fallback_trimmed'], [split.rest.length]);
+          for (const meta of split.rest) {
+            got.push({
+              id: meta.id,
+              label: (meta.metadata && meta.metadata.label) || meta.id,
+              state: 'busy',
+              msg: '父调用剩余子请求预算不足，本分片仅本地兜底 ' + split.takeIds.length + ' 个账号，其余留到下一轮',
+            });
+          }
+        }
+        return got;
+      };
       const chunkBusy = (chunk, msg) => chunk.map((meta) => ({
         id: meta.id,
         label: (meta.metadata && meta.metadata.label) || meta.id,
@@ -1716,11 +1756,15 @@ function makePlatformKit(spec) {
           const childDeadline = Math.max(Date.now() + 1200, deadline - 1200);
           // 本次 invocation 已确认自请求通道不可用（例如没绑 SELF 且公网回环被 1042 拒绝）：
           // 不再为每个分片重复撞一次必然失败的请求，本地最多接住 1 个分片，其余留到下一轮。
-          if (sharedBudget && sharedBudget.selfUnavailable) {
+          const channelDown = !!sharedBudget && (
+            sharedBudget.selfUnavailable === true
+            || !!(sharedBudget.selfUnavailable && sharedBudget.selfUnavailable[platform])
+          );
+          if (channelDown) {
             if (claimLocalFallback()) {
               logEvent(env, 'warn', 'self_request.fallback', { platform, accounts: chunk.length, error: 'selfUnavailable' });
               recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-              return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { ignoreRunLock: true });
+              return await runLocalFallback(chunk, ids);
             }
             selfSkipped = true;
             return chunkBusy(chunk, '分片自请求不可用，留到下一轮重试');
@@ -1744,7 +1788,17 @@ function makePlatformKit(spec) {
               recordMetric(env, 'self_request', [platform, 'timeout'], [chunk.length]);
               return chunkBusy(chunk, '分片处理超时，留到下一轮');
             }
-            if (sharedBudget) sharedBudget.selfUnavailable = true;
+            if (sharedBudget) {
+              // 只有传输层/网络类失败才标记该平台的远程分片通道不可用；HTTP 业务错误不跨平台污染
+              if (e && e.transport) {
+                if (!sharedBudget.selfUnavailable || typeof sharedBudget.selfUnavailable !== 'object') sharedBudget.selfUnavailable = {};
+                sharedBudget.selfUnavailable[platform] = true;
+              } else {
+                logEvent(env, 'warn', 'self_request.business_error', {
+                  platform, accounts: chunk.length, status: e && e.status, error: friendlyError(e),
+                });
+              }
+            }
             // 本地兜底前必须确认还有配额：每个 invocation 只允许 1 个分片回退到本地，
             // 且 runIdsLocally 自己会守 deadline，时间不够返回 busy，不会误记成 error。
             if (claimLocalFallback()) {
@@ -1754,7 +1808,7 @@ function makePlatformKit(spec) {
                 error: friendlyError(e),
               });
               recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-              return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { ignoreRunLock: true });
+              return await runLocalFallback(chunk, ids);
             }
             selfSkipped = true;
             logEvent(env, 'warn', 'self_request.skipped', {
@@ -2597,6 +2651,7 @@ function creditedFrom(before, after) {
 /* 账号存储 / 列表 / 批量执行 / 统计：全部委托共享管道                   */
 /* ------------------------------------------------------------------ */
 
+const TRAE_BALANCE_CAL_MS = 6 * 3600e3;
 const kit = makePlatformKit({
   kv: (env) => env.TRAE_KV,
   masterKey: (env) => env.TRAE_MASTER_KEY,
@@ -2609,7 +2664,8 @@ const kit = makePlatformKit({
     if (acct.lastOkDate !== bjDay(now)) return null;
     if (Number(acct.cooldownUntil || 0) > now) return null;
     const staleCredit = acct.lastCredit != null && !['balance', 'claim'].includes(String(acct.creditSource || ''));
-    const staleBalance = !acct.balanceAt || now - Number(acct.balanceAt) > 24 * 3600e3;
+    // 与 signinOne 的只读余额校准周期保持同一常量（之前一边 24h 一边 6h，导致 6h 校准分支几乎不可达）
+    const staleBalance = !acct.balanceAt || now - Number(acct.balanceAt) > TRAE_BALANCE_CAL_MS;
     if (staleCredit || staleBalance) return null;
     return {
       id: acct.id,
@@ -2686,7 +2742,7 @@ async function signinOne(env, acct, { force = false, retried = false, deadline =
       changed = true;
     }
     // 余额每 6 小时最多校准一次，避免老版本把 status.credits 当余额写错后一直不纠正
-    if (!acct.balanceAt || now - Number(acct.balanceAt) > 6 * 3600e3) {
+    if (!acct.balanceAt || now - Number(acct.balanceAt) > TRAE_BALANCE_CAL_MS) {
       const bal = await creditsOf(String(acct.accessToken || ''), acct).catch(() => null);
       if (bal != null) {
         acct.credits = bal;
@@ -4286,6 +4342,7 @@ async function signinOne(env, acct, { force = false, retried = false, deadline =
       acct.refreshToken = tokens.refreshToken;
       acct.accessToken = accessToken;
       acct.tokenRefreshedAt = now;
+      if (tokens.refreshExpiresIn > 0) acct.refreshTokenExpiresAt = now + tokens.refreshExpiresIn * 1000;
       if (tokens.domain) {
         acct.domain = tokens.domain;
         region = regionForAccount(acct);
@@ -4390,6 +4447,7 @@ async function signinOne(env, acct, { force = false, retried = false, deadline =
       acct.accessToken = tokens.accessToken;
       acct.refreshToken = tokens.refreshToken;
       acct.tokenRefreshedAt = Date.now();
+      if (tokens.refreshExpiresIn > 0) acct.refreshTokenExpiresAt = acct.tokenRefreshedAt + tokens.refreshExpiresIn * 1000;
       if (tokens.domain) acct.domain = tokens.domain;
       await putAccount(env, acct);
       return signinOne(env, acct, { force, retried: true, deadline: dl });
@@ -5621,6 +5679,31 @@ async function signinOne(env, acct, { force = false, retried = false, deadline =
     acct.lastMsg = '领取请求异常：' + e.message;
     await putAccount(env, acct);
     return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
+  }
+
+  // 列表查询通过、claim 时 accessToken 刚好过期或被提前吊销：用 refreshToken 换新令牌后重试一次，
+  // 只有刷新接口本身返回 401/403（e.fatal）才判定 token_dead，不再误导用户删号重加。
+  if ((claim.status === 401 || claim.status === 403) && acct.refreshToken) {
+    const rtBeforeClaim = String(acct.refreshToken || '');
+    try {
+      at = await refreshAccount(acct);
+      await putAccount(env, acct);
+      claim = await claimCampaign(at, campaignId, acct, env);
+    } catch (re) {
+      if (isRuntimeLimitError(re)) return { id: acct.id, label: acct.label, state: 'busy', msg: '本次调用资源已耗尽，留到下一轮重试' };
+      if (!retried) {
+        const latest = await getAccount(env, acct.id).catch(() => null);
+        if (latest && latest.refreshToken && latest.refreshToken !== rtBeforeClaim) {
+          return signinOne(env, latest, { force, retried: true, deadline: dl });
+        }
+      }
+      acct.lastState = re && re.fatal ? 'token_dead' : 'error';
+      acct.lastMsg = re && re.fatal
+        ? '领取失败，refreshToken 已失效，请重新添加账号'
+        : '领取前刷新令牌失败：' + friendlyError(re);
+      await putAccount(env, acct);
+      return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
+    }
   }
 
   // 领取响应可能像活动列表一样包一层 data，两种形状都认。
@@ -9803,23 +9886,22 @@ function runJobStepBudgetMs(env) {
 function delayMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-const JOB_ROW_RANK = {
-  checked: 6, already: 5, skipped: 4,
-  available: 3, wait: 3, pending: 3, confirming: 3, blocked: 3,
-  inactive: 2, rate: 2, cooldown: 2,
-  error: 1, token_dead: 1,
-  busy: 0,
-};
-
-/** 合并同一账号在不同步骤里的结果：成功/已处理优先，busy 只是占位，不能盖掉真实结果 */
+/** 合并同一账号在不同步骤里的结果：
+ *  - busy 只是占位，不能盖掉真实结果；
+ *  - 一旦进入成功终态（checked/already/skipped），后续非强制轮的结果不再把它改写成失败；
+ *  - 其余情况用「最近一次真实结果」覆盖旧结果（rate→error 要变 error，error→rate 要变 rate），
+ *    避免旧 rank 规则把 error 藏成 rate 导致失败通知漏发。 */
 function mergeJobRow(prev, next) {
   if (!prev) return next;
   if (!next) return prev;
   if (next.state === 'busy') return prev;
   if (prev.state === 'busy') return next;
-  const rp = JOB_ROW_RANK[String(prev.state || '')] ?? 0;
-  const rn = JOB_ROW_RANK[String(next.state || '')] ?? 0;
-  return rp > rn ? prev : next;
+  const p = String(prev.state || '');
+  const n = String(next.state || '');
+  const terminalOk = (st) => st === 'checked' || st === 'already' || st === 'skipped';
+  if (terminalOk(p)) return prev;
+  if (terminalOk(n)) return next;
+  return next;
 }
 
 function summarizeJobPlatform(rows, at) {
@@ -10003,7 +10085,7 @@ async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0, leaseTt
         }
       }
     }
-    job.progress = { done, total };
+    job.progress = { done, total, rounds: job.rounds, maxRounds: 30 };
     job.updatedAt = Date.now();
     if (progressed) job.stalls = 0;
     else if (!lockedBusy && !deferred) job.stalls = Number(job.stalls || 0) + 1;
@@ -10037,6 +10119,7 @@ async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0, leaseTt
       }
       job.status = complete ? 'done' : 'partial';
       job.result = result;
+      job.notifyPending = true;
       job.updatedAt = Date.now();
       // 先把「已定稿」状态落盘、释放 active 指针，再做通知这类慢操作：
       // 通知渠道超时不会把已完成的任务拖回 running（否则下一轮轮询会重复跑、重复通知）。
@@ -10068,11 +10151,10 @@ async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0, leaseTt
           result: counts,
         }), { expirationTtl: 7 * 86400 }).catch(() => null);
       }
-      try { await finalizeRunNotifications(env, result); } catch { /* 通知失败不影响任务结果 */ }
-      if (result.notifyError && result.notifyError.length) {
-        job.updatedAt = Date.now();
-        await env.KV.put(jobKey, JSON.stringify(job), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
-      }
+      // 通知不再和定稿绑死在同一段 waitUntil 预算里：先把待通知摘要写入 pending 标记（TTL 15 分钟），
+      // 再尝试发送一次；若被运行时截断/超时导致标记未删除，后续首次 GET /api/jobs/:id 或 /advance 会补发。
+      await env.KV.put(NOTIFY_PENDING_PREFIX + jobId, JSON.stringify(result), { expirationTtl: NOTIFY_PENDING_TTL }).catch(() => null);
+      try { await flushPendingNotify(env, jobId, { job }); } catch { /* 通知失败不影响任务结果 */ }
       return job;
     }
     await env.KV.put(jobKey, JSON.stringify(job), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
@@ -10124,7 +10206,47 @@ async function driveRunAllJob(env, origin, jobId, ctx, { maxMs = RUN_JOB_DRIVE_M
 /* 通知失败只记在返回值的 notifyError 里，绝不影响签到本身。              */
 /* ------------------------------------------------------------------ */
 
-const NOTIFY_TIMEOUT = 12000;
+const NOTIFY_TIMEOUT = 6000;
+const NOTIFY_PENDING_PREFIX = 'notify:pending:';
+const NOTIFY_PENDING_TTL = 15 * 60;
+
+/**
+ * 发送（或补发）某个任务的待发通知：
+ *  - 用 notify:<jobId> 锁去重，避免恢复 Cron / GET / advance 并发重复推送；
+ *  - 成功后删除 pending 标记并把 job.notifyPending 置 false；失败则保留标记，留待下次补发。
+ */
+async function flushPendingNotify(env, jobId, { job = null } = {}) {
+  if (!env || !env.KV || !jobId) return null;
+  const pendingKey = NOTIFY_PENDING_PREFIX + jobId;
+  const locked = await withKvLock(env.KV, 'notify:' + jobId, async () => {
+    const raw = await env.KV.get(pendingKey);
+    if (!raw) return { done: true };
+    let result;
+    try { result = JSON.parse(raw); } catch { await env.KV.delete(pendingKey).catch(() => null); return { done: true }; }
+    await finalizeRunNotifications(env, result);
+    const failed = !!(result.notifyError && result.notifyError.length);
+    if (!failed) await env.KV.delete(pendingKey).catch(() => null);
+    else await env.KV.put(pendingKey, JSON.stringify(result), { expirationTtl: NOTIFY_PENDING_TTL }).catch(() => null);
+    // 把最终发送状态写回任务快照（仅改通知相关字段，不参与推进）
+    try {
+      const jobKey = 'system:job:' + jobId;
+      const jraw = await env.KV.get(jobKey);
+      if (jraw) {
+        const j = JSON.parse(jraw);
+        if (j && j.status !== 'running') {
+          j.notifyPending = failed;
+          if (failed) j.notifyError = result.notifyError;
+          else delete j.notifyError;
+          j.updatedAt = Date.now();
+          await env.KV.put(jobKey, JSON.stringify(j), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
+        }
+      }
+    } catch { /* 任务快照回写失败不影响通知结果 */ }
+    return { done: !failed, errors: result.notifyError || [] };
+  }, 30000);
+  if (locked.busy) return null;
+  return locked.value;
+}
 
 /* 本机抓 openid 的脚本，从 /qq/openid-helper.mjs 下载 */
 const QQ_OPENID_HELPER = `#!/usr/bin/env node
@@ -14878,6 +15000,7 @@ function runAllNow(){
       // 新协议：后台任务 202 + jobId，轮询直到完成（旧同步响应依然兼容）
       if(!(d && d.accepted && d.jobId)) return d;
       let tries = 0, pollErrs = 0;
+      let maxTries = 420;
       const poll = function(){
         if(!state.tok || seq !== runAllSeq) return Promise.resolve(null);
         if(myEpoch !== sessionEpoch) return Promise.reject(new Error('已退出登录'));
@@ -14889,7 +15012,10 @@ function runAllNow(){
           if(job && job.status === 'error') throw new Error(job.error || '全部签到失败');
           // 轮询只读任务快照（推进由服务端驱动循环与恢复 Cron 负责），按钮上显示已完成/总账号数
           if(job && job.progress && job.progress.total && btnLabel) btnLabel.textContent = '签到中… ' + job.progress.done + '/' + job.progress.total;
-          if(tries > 300) throw new Error('任务仍在后台运行，请稍后刷新查看结果');
+          if(job && job.progress && Number(job.progress.maxRounds) > 0){
+            maxTries = Math.max(420, Math.ceil(Number(job.progress.maxRounds) * 14 + 60));
+          }
+          if(tries > maxTries) throw new Error('任务仍在后台继续运行，请稍后重新点击全部签到查看结果');
           return new Promise(function(res){ setTimeout(res, 2000); }).then(poll);
         }, function(err){
           if(myEpoch !== sessionEpoch) throw err;
@@ -18400,6 +18526,9 @@ export default {
         if (!env.KV) return json({ error: '未绑定 KV' }, 500);
         const job = await advanceRunAllJob(env, url.origin, jobId, ctx);
         if (!job) return json({ accepted: false, busy: true }, 202);
+        if (job.status !== 'running' && job.notifyPending) {
+          await flushPendingNotify(env, jobId, { job }).catch(() => null);
+        }
         return json(job);
       }
 
@@ -18419,6 +18548,10 @@ export default {
         }
         // 纯只读快照：刷新页面、开多个标签页、关掉页面都不会创建任务或影响推进；
         // 推进由 /api/run-all 的 waitUntil 驱动循环与恢复 Cron 负责。
+        // 唯一副作用是「已完成但通知仍 pending」时在后台补发一次通知（不推进任务、不重复推送）。
+        if (job && job.status !== 'running' && job.notifyPending) {
+          ctx.waitUntil(flushPendingNotify(env, jobId).catch(() => null));
+        }
         return json(job);
       }
 
