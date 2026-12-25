@@ -943,6 +943,21 @@ function makePlatformKit(spec) {
     return out;
   }
 
+  // 记录当前 env 下每个账号被 withAccountLock 持有的深度：putAccount 在锁内只需要写前一次 tombstone 读
+  const _acctLockHeld = new WeakMap();
+  function acctLockMark(env, id, delta) {
+    if (!env || typeof env !== 'object') return;
+    let m = _acctLockHeld.get(env);
+    if (!m) { m = new Map(); _acctLockHeld.set(env, m); }
+    const n = (m.get(id) || 0) + delta;
+    if (n > 0) m.set(id, n);
+    else m.delete(id);
+  }
+  function acctLockHeld(env, id) {
+    const m = env && typeof env === 'object' ? _acctLockHeld.get(env) : null;
+    return !!(m && m.get(id));
+  }
+
   /**
    * 账号级锁：所有“读整条记录 → 修改 → 写回”的入口都应在锁内重读，
    * 避免后写者用旧快照覆盖刚轮换的 refreshToken。
@@ -967,7 +982,12 @@ function makePlatformKit(spec) {
       } else {
         fresh = await getAccount(env, id);
       }
-      return fn(fresh);
+      acctLockMark(env, id, 1);
+      try {
+        return await fn(fresh);
+      } finally {
+        acctLockMark(env, id, -1);
+      }
     }, ttlMs);
   }
 
@@ -1216,7 +1236,10 @@ function makePlatformKit(spec) {
   async function putAccount(env, acct) {
     const key = acctKey(acct.id);
     // 删除后的短 TTL tombstone：正在跑的签到不能把已删除账号重新写回来。
-    if (await isDeleted(env, acct.id)) return false;
+    // 删除也走同一把账号锁，所以锁内写只需在 put 前做一次 tombstone 读；
+    // 只有绕开账号锁的调用（理论上不应存在）才保留封印前后双读兜底。
+    const underLock = acctLockHeld(env, acct.id);
+    if (!underLock && (await isDeleted(env, acct.id))) return false;
     const text = await sealRecord(env, acct, key);
     // metadata 供列表页免解密；KV 对 metadata 有 1KB 上限，按 UTF-8 字节数判断，
     // 超了先截短说明文字，还超就直接留空（宁可少显示一行，也不能写失败）
@@ -1225,8 +1248,7 @@ function makePlatformKit(spec) {
     if (size() > 1000) meta = { ...meta, lastMsg: String(meta.lastMsg ?? '').slice(0, 120) };
     if (size() > 1000) meta = { ...meta, lastMsg: '' };
     if (size() > 1000) meta = undefined;
-    // 封印（HKDF + AES-GCM）期间可能有人删了这个账号：写回前再确认一次，
-    // 把「读 tombstone → 封印 → 写回」的窗口收窄到最后一次读。
+    // 写回前确认一次 tombstone：锁内这是一次读即可，把删除与写回的窗口压到最小。
     if (await isDeleted(env, acct.id)) return false;
     try {
       await kv(env).put(key, text, meta ? { metadata: meta } : undefined);
@@ -11290,17 +11312,25 @@ async function readStatMonth(env, platform, month) {
   }
 }
 
-/** 写入跨平台每日聚合统计键 stat:all:YYYY-MM-DD（5 平台合为一键，读取次数降为 1/5） */
+/**
+ * 写入跨平台月度聚合统计键 stat:all:YYYY-MM（5 平台 × 整月合为一键，30 天最多读 2 个键）。
+ * 结构：{ [day]: { [platform]: { __at, [id]: [state, points, balance, label] } } }，
+ * 每个平台桶带 __at，供 buildStats 与分平台日键按时间戳合并（避免陈旧快照盖掉新数据）。
+ */
 async function writeStatAllDay(env, platform, day, rows) {
   if (!env || !env.KV || !platform || !rows || !rows.length) return;
-  const key = 'stat:all:' + day;
+  const month = String(day).slice(0, 7);
+  const key = 'stat:all:' + month;
   const apply = async () => {
     let all = {};
     const raw = await env.KV.get(key);
     if (raw) {
-      try { all = JSON.parse(raw) || {}; } catch { all = {}; }
+      let parsed;
+      try { parsed = JSON.parse(raw); } catch { throw new Error('stat:all 月键 JSON 损坏'); }
+      all = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
     }
-    const box = all[platform] && typeof all[platform] === 'object' ? all[platform] : {};
+    const dayBox = all[day] && typeof all[day] === 'object' ? all[day] : (all[day] = {});
+    const box = dayBox[platform] && typeof dayBox[platform] === 'object' ? dayBox[platform] : {};
     for (const r of rows) {
       const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
       const bal = r.credits == null ? NaN : Number(r.credits);
@@ -11317,7 +11347,7 @@ async function writeStatAllDay(env, platform, day, rows) {
       ];
     }
     box.__at = Date.now();
-    all[platform] = box;
+    dayBox[platform] = box;
     await env.KV.put(key, JSON.stringify(all), { expirationTtl: STAT_TTL });
   };
   let locked = { busy: true };
@@ -11332,14 +11362,28 @@ async function writeStatAllDay(env, platform, day, rows) {
     failed = e;
   }
   if (failed || locked.busy) {
-    // 不能静默：stat:all 会停留在旧快照，buildStats 只有在发现聚合缺某个平台时才会回退读分平台日键；
+    // 不能静默：月度聚合会停留在旧快照，buildStats 只对最近 3 天及缺失日期回读分平台日键；
     // 写失败/抢锁失败本身必须可观测，否则这类「某天少一个平台」的漏数据永远查不到原因。
     logEvent(env, 'warn', failed ? 'stats.all_write_failed' : 'stats.all_lock_busy', {
       platform,
-      day,
+      month,
       error: failed ? String((failed && failed.message) || failed) : '',
     });
     recordMetric(env, 'stats_error', [platform, failed ? 'all_write' : 'all_busy'], [1]);
+  }
+}
+
+/** 读取跨平台月度聚合键 stat:all:YYYY-MM；读失败/JSON 损坏返回 null（区别于「确实没有数据」的 {}） */
+async function readStatAllMonth(env, month) {
+  try {
+    const raw = await env.KV.get('stat:all:' + month);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (e) {
+    logEvent(env, 'warn', 'stats.read_failed', { platform: 'all', month, error: String((e && e.message) || e) });
+    recordMetric(env, 'stats_error', ['all', 'read'], [1]);
+    return null;
   }
 }
 
@@ -11432,35 +11476,35 @@ async function buildStats(env, days) {
   let degraded = false;
   const list = dayRange(n);
   const months = Array.from(new Set(list.map((d) => d.slice(0, 7))));
+  const recentSet = new Set(list.slice(-3));
 
-  // 一个月一个键，30 天最多读 2 个键 × 5 个平台；并发上限 5（不超过 KV 同时连接 6 的上限）
-  const boxes = {};
-  const jobs = [];
-  for (const p of STAT_PLATFORMS) {
-    boxes[p.key] = {};
-    for (const m of months) {
-      jobs.push({ p: p.key, m });
-    }
-  }
-  await runPool(jobs, 5, async ({ p: pk, m }) => {
-    const b = await readStatMonth(env, pk, m);
-    if (b === null) { degraded = true; boxes[pk][m] = {}; }
-    else boxes[pk][m] = b;
+  // 1) 先读跨平台月度聚合键 stat:all:YYYY-MM：30 天最多 2 个键，
+  //    取代原先「每天一个 stat:all:YYYY-MM-DD」的 30 次读取。
+  const monthAgg = {};
+  await runPool(months, 5, async (m) => {
+    const agg = await readStatAllMonth(env, m);
+    if (agg === null) { degraded = true; monthAgg[m] = {}; }
+    else monthAgg[m] = agg;
   });
 
-  // 优先读跨平台每日聚合键 stat:all:YYYY-MM-DD（5 平台合 1 键，读次数降为 1/5）；
-  // 没有聚合键的历史日期自动回退读旧的分平台日键，保证老数据零丢失。
+  const boxes = {};
   const dayAt = {};
-  for (const p of STAT_PLATFORMS) dayAt[p.key] = {};
-  const mergeDayBucket = (platform, day, bucket, sourceTag) => {
+  for (const p of STAT_PLATFORMS) {
+    boxes[p.key] = {};
+    dayAt[p.key] = {};
+    for (const m of months) boxes[p.key][m] = {};
+  }
+  const haveDay = {};
+  const mergeDayBucket = (platform, day, bucket) => {
+    if (!bucket || typeof bucket !== 'object') return false;
     const ids = Object.keys(bucket).filter((k) => k !== '__at');
-    if (!ids.length) return;
+    if (!ids.length) return false;
     const month = day.slice(0, 7);
     const box = boxes[platform][month] || (boxes[platform][month] = {});
     const target = box[day] || (box[day] = {});
     const at = Number(bucket.__at) || 0;
-    const prevAt = (dayAt[platform][month] || {})[day] || 0;
-    // 已经合并过更新的来源（例如 stat:all 比陈旧的分平台日键新）时，旧来源只补积分最大值，
+    const prevAt = dayAt[platform][day] || 0;
+    // 已经合并过更新的来源（例如月度聚合比陈旧的分平台日键新）时，旧来源只补积分最大值，
     // 不覆盖状态/余额/备注，避免「聚合已有新数据又被旧快照盖回去」。
     const preferNew = at >= prevAt;
     for (const id of ids) {
@@ -11480,57 +11524,57 @@ async function buildStats(env, days) {
         (preferNew ? String(row[3] || '') : '') || (prev ? prev[3] || '' : ''),
       ];
     }
-    if (at && at >= prevAt) (dayAt[platform][month] || (dayAt[platform][month] = {}))[day] = at;
-    if (sourceTag === 'day' && !Object.keys(bucket).filter((k) => k !== '__at').length) return;
+    if (at && at >= prevAt) dayAt[platform][day] = at;
+    haveDay[platform + '|' + day] = true;
+    return true;
   };
 
-  const missingDays = [];
-  const missingPlatformDays = [];
-  const recentCheck = [];
-  const recentSet = new Set(list.slice(-3));
-  await runPool(list, 5, async (day) => {
-    let agg = null;
-    let aggErr = false;
-    try {
-      const raw = await env.KV.get('stat:all:' + day);
-      if (raw) agg = JSON.parse(raw);
-    } catch { agg = null; aggErr = true; }
-    if (aggErr) degraded = true;
-    if (agg && typeof agg === 'object') {
-      for (const p of STAT_PLATFORMS) {
-        if (agg[p.key] && typeof agg[p.key] === 'object') {
-          mergeDayBucket(p.key, day, agg[p.key], 'agg');
-          // 最近 3 天额外比对分平台日键：stat:all 抢锁失败停留旧快照时，补签的新数据仍能合并进来
-          if (recentSet.has(day)) recentCheck.push({ platform: p.key, day });
-        } else {
-          // 聚合键里缺这个平台（例如该平台写 stat:all 时抢锁失败，聚合键停在旧快照）：
-          // 回退读该平台当天的分平台日键，避免当天的数据被静默漏掉
-          missingPlatformDays.push({ platform: p.key, day });
-        }
-      }
-      return;
+  // 2) 合并月度聚合里的数据；历史日期直接信月度聚合，只有缺失平台/日期才回退旧来源。
+  for (const p of STAT_PLATFORMS) {
+    for (const d of list) {
+      const m = d.slice(0, 7);
+      const dayBox = monthAgg[m] && monthAgg[m][d];
+      const bucket = dayBox && typeof dayBox === 'object' ? dayBox[p.key] : null;
+      mergeDayBucket(p.key, d, bucket);
     }
-    missingDays.push(day);
-  });
+  }
 
-  if (missingDays.length || missingPlatformDays.length || recentCheck.length) {
-    const dayTasks = [];
-    const seen = new Set();
-    const addTask = (platform, day) => {
-      const k = platform + '|' + day;
-      if (seen.has(k)) return;
-      seen.add(k);
-      dayTasks.push({ platform, day });
-    };
-    for (const p of STAT_PLATFORMS) {
-      for (const d of missingDays) addTask(p.key, d);
+  // 3) 旧整月键 platform:stat:YYYY-MM 只在对应月份存在未命中月度聚合的日期时惰性读取
+  //    （兼容旧格式历史数据，正常情况下完全不读）。
+  const missingByMonth = new Map();
+  for (const p of STAT_PLATFORMS) {
+    for (const d of list) {
+      if (haveDay[p.key + '|' + d]) continue;
+      const m = d.slice(0, 7);
+      const tag = p.key + '|' + m;
+      if (!missingByMonth.has(tag)) missingByMonth.set(tag, { platform: p.key, month: m });
     }
-    for (const t of missingPlatformDays) addTask(t.platform, t.day);
-    for (const t of recentCheck) addTask(t.platform, t.day);
+  }
+  if (missingByMonth.size) {
+    await runPool(Array.from(missingByMonth.values()), 5, async ({ platform, month }) => {
+      const oldBox = await readStatMonth(env, platform, month);
+      if (oldBox === null) { degraded = true; return; }
+      for (const d of list) {
+        if (d.slice(0, 7) !== month) continue;
+        mergeDayBucket(platform, d, oldBox[d]);
+      }
+    });
+  }
+
+  // 4) 最近 3 天额外读分平台日键按 __at 合并，修正月度聚合失败/陈旧时的补签数据；
+  //    历史日期只在聚合与旧整月键都缺失时才回退读分平台日键。
+  const dayTasks = [];
+  for (const p of STAT_PLATFORMS) {
+    for (const d of list) {
+      if (!recentSet.has(d) && haveDay[p.key + '|' + d]) continue;
+      dayTasks.push({ platform: p.key, day: d });
+    }
+  }
+  if (dayTasks.length) {
     await runPool(dayTasks, 5, async ({ platform, day }) => {
       const bucket = await readStatDay(env, platform, day);
       if (bucket === null) { degraded = true; return; }
-      mergeDayBucket(platform, day, bucket, 'day');
+      mergeDayBucket(platform, day, bucket);
     });
   }
 
@@ -11547,9 +11591,7 @@ async function buildStats(env, days) {
       const month = day.slice(0, 7);
       if (!boxes[p.key][month]) boxes[p.key][month] = {};
       const bucket = boxes[p.key][month][day] || (boxes[p.key][month][day] = {});
-      const monthAt = Number(boxes[p.key][month].__at) || 0;
-      const dayMainAt = (dayAt[p.key][month] || {})[day] || 0;
-      const mainAt = Math.max(monthAt, dayMainAt);
+      const mainAt = dayAt[p.key][day] || 0;
       const newer = (Number(delta.at) || 0) >= mainAt;
       for (const row of delta.rows) {
         if (!Array.isArray(row) || row.length < 2) continue;
