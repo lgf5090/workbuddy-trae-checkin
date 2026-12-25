@@ -18634,6 +18634,11 @@ export default {
           if (!Number.isFinite(n)) warnings.push('KDF_ITERATIONS 不是有效数字，回退路径已按默认 ' + KDF_ITER_DEFAULT + ' 处理');
           else if (n < 10000 || n > 200000) warnings.push('KDF_ITERATIONS 超出 10000–200000，回退路径已钳制到 ' + kdfIterations(env));
         }
+        if (env.BACKUP_KDF_ITERATIONS != null && String(env.BACKUP_KDF_ITERATIONS).trim() !== '') {
+          const n = Number(env.BACKUP_KDF_ITERATIONS);
+          if (!Number.isFinite(n)) warnings.push('BACKUP_KDF_ITERATIONS 不是有效数字，备份加解密已按默认 ' + BACKUP_KDF_ITERATIONS + ' 处理');
+          else if (n < BACKUP_KDF_MIN_ITERATIONS || n > BACKUP_KDF_MAX_ITERATIONS) warnings.push('BACKUP_KDF_ITERATIONS 超出 ' + BACKUP_KDF_MIN_ITERATIONS + '–' + BACKUP_KDF_MAX_ITERATIONS + '，备份导出已钳制到 ' + backupIterations(env) + '（免费版 10ms CPU 下默认值偏高时可降到 30000）');
+        }
         if (!(env.LOGIN_LIMITER && typeof env.LOGIN_LIMITER.limit === 'function')) {
           warnings.push('未配置 LOGIN_LIMITER 边缘限流：登录防爆破只依赖最终一致的 KV 计数，跨边缘并发可以多试几次');
         }

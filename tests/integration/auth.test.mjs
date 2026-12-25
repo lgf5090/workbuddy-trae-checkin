@@ -267,6 +267,21 @@ test('/api/version 报告弱密钥、密钥复用与 KDF_ITERATIONS 回退提示
   assert.match(text, /KDF_ITERATIONS=30000/);
 });
 
+test('/api/version 报告非法或越界的 KDF_ITERATIONS 与 BACKUP_KDF_ITERATIONS', async (t) => {
+  const h = await createHarness({
+    bindings: { KDF_ITERATIONS: 'abc', BACKUP_KDF_ITERATIONS: '999999' },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  const res = await h.fetch('/api/version', { headers: cookieHeader(cookie) });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  const text = (data.warnings || []).join('\n');
+  assert.match(text, /KDF_ITERATIONS 不是有效数字/);
+  assert.match(text, /BACKUP_KDF_ITERATIONS 超出 10000–100000/);
+  assert.match(text, /钳制到 100000/);
+});
+
 test('会话列表与按设备吊销：当前会话标记正确，踢掉后该设备立即失效', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());
