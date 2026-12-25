@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHarness, cookieHeader, futureJwt, jsonResponse } from './helpers.mjs';
+import { createHarness, cookieHeader, futureJwt, jsonResponse, MASTER_KEY, INFO } from './helpers.mjs';
+import { __test } from '../../worker.js';
 
 function qoderMock({ actionType = 'CLAIM_BENEFIT', claimBody = { status: 'CLAIMED', benefit: { amount: 100 } }, claimStatus = 200, campaignStatus = 'CLAIMABLE', rowExtra = {} } = {}) {
   return async (request) => {
@@ -303,4 +304,50 @@ test('Qoder inspect 回显上游结构时会裁掉令牌与 Cookie 字段', asyn
   const data = JSON.parse(text);
   assert.equal(data.count, 1);
   assert.equal(data.campaigns[0].actionType, 'CLAIM_BENEFIT');
+});
+
+test('Qoder claim 401 时刷新令牌并重试成功，且持久化新 refreshToken', async (t) => {
+  let claimCalls = 0;
+  let refreshCalls = 0;
+  const h = await createHarness({
+    outbound: async (request) => {
+      const u = new URL(request.url);
+      if (u.hostname !== 'openapi.qoder.com.cn') return jsonResponse({ error: 'unexpected host ' + u.hostname }, 502);
+      if (u.pathname === '/sash/api/v1/me/campaigns') {
+        return jsonResponse({
+          campaigns: [{ campaignId: 'c1', actionType: 'CLAIM_BENEFIT', claimStatus: 'CLAIMABLE', benefit: { amount: 100 } }],
+        });
+      }
+      if (u.pathname === '/sash/api/v1/me/campaigns/c1/claim') {
+        claimCalls++;
+        if (claimCalls === 1) return jsonResponse({ error: 'token expired' }, 401);
+        return jsonResponse({ status: 'CLAIMED', benefit: { amount: 100 } });
+      }
+      if (u.pathname === '/api/v1/deviceToken/refresh') {
+        refreshCalls++;
+        return jsonResponse({ data: { device_token: 'new-access-token', refresh_token: 'rt-new' } });
+      }
+      return jsonResponse({ error: 'unmocked ' + u.pathname }, 502);
+    },
+  });
+  t.after(() => h.dispose());
+  const { cookie } = await h.login();
+  await seedQoder(h);
+
+  const res = await h.fetch('/qoder/api/run-one', {
+    method: 'POST',
+    headers: { ...cookieHeader(cookie), 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'qoder-1' }),
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.state, 'checked', 'claim 401 后刷新令牌重试应成功');
+  assert.equal(data.points, 100);
+  assert.equal(claimCalls, 2, 'claim 应重试一次');
+  assert.equal(refreshCalls, 1, '只刷新一次令牌');
+
+  const raw = await h.kv.get('qoder:acct:qoder-1');
+  const opened = await __test._openRecord(MASTER_KEY, INFO.qoder, raw, 'acct:qoder-1');
+  assert.equal(opened.refreshToken, 'rt-new', '轮换后的 refreshToken 必须立刻回写');
+  assert.equal(opened.accessToken, 'new-access-token');
 });
