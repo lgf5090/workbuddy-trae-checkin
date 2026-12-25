@@ -8683,18 +8683,39 @@ function mmEnv(env) {
   };
 }
 
+/* 安全响应头唯一来源：所有响应（JSON / HTML / 静态资源 / 图标 / 脚本 / 重定向）
+   都经 securityHeaders() 合并基线，避免新增或调整策略时漏改某个构造点。 */
+const SECURITY_BASELINE_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'X-Frame-Options': 'DENY',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+});
+const HTML_SECURITY_HEADERS = Object.freeze({
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; " +
+    "style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
+    "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  // same-origin-allow-popups：保留跨窗口隔离能力，同时允许扫码登录弹窗跨域导航后仍能被打开方引用/关闭
+  'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+});
+function securityHeaders(extra) {
+  return { ...SECURITY_BASELINE_HEADERS, ...(extra || {}) };
+}
+function redirectResponse(location, status = 302) {
+  return new Response(null, { status, headers: securityHeaders({ Location: location }) });
+}
+
 function json(data, status = 200, extraHeaders) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: {
+    headers: securityHeaders({
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'X-Frame-Options': 'DENY',
-      'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
       ...(extraHeaders || {}),
-    },
+    }),
   });
 }
 
@@ -8789,37 +8810,25 @@ function assetResponse(body, type, request) {
     _assetEtags.set(type, etag);
   }
   if (request && request.headers.get('If-None-Match') === etag) {
-    return new Response(null, { status: 304, headers: { ETag: etag } });
+    return new Response(null, { status: 304, headers: securityHeaders({ ETag: etag }) });
   }
   return new Response(body, {
-    headers: {
+    headers: securityHeaders({
       'Content-Type': type,
       // 文件名带内容哈希，可以放心长缓存
       'Cache-Control': 'public, max-age=31536000, immutable',
       'ETag': etag,
-      'X-Content-Type-Options': 'nosniff',
-    },
+    }),
   });
 }
 
 function htmlResponse(body, status = 200) {
-  const headers = {
+  const headers = securityHeaders({
+    ...HTML_SECURITY_HEADERS,
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-cache',
     'ETag': '"' + pageEtag() + '"',
-    'Content-Security-Policy':
-      "default-src 'self'; script-src 'self'; " +
-      "style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
-      "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-    // same-origin-allow-popups：保留跨窗口隔离能力，同时允许扫码登录弹窗跨域导航后仍能被打开方引用/关闭
-    'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
-    'Cross-Origin-Resource-Policy': 'same-origin',
-    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
-    'X-Frame-Options': 'DENY',
-    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-  };
+  });
   return new Response(String(body), { status, headers });
 }
 
@@ -18341,24 +18350,23 @@ export default {
       // 站点图标：不需要登录，允许浏览器长缓存
       if (path === '/favicon.svg') {
         return new Response(FAVICON_SVG, {
-          headers: {
+          headers: securityHeaders({
             'Content-Type': 'image/svg+xml; charset=utf-8',
             'Cache-Control': 'public, max-age=604800',
-            'X-Content-Type-Options': 'nosniff',
-          },
+          }),
         });
       }
-      if (path === '/favicon.ico') return Response.redirect(url.origin + '/favicon.svg', 302);
+      if (path === '/favicon.ico') return redirectResponse(url.origin + '/favicon.svg');
       if (path === '/apple-touch-icon.png') {
         return new Response(appleIcon(), {
-          headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=604800', 'X-Content-Type-Options': 'nosniff' },
+          headers: securityHeaders({ 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=604800' }),
         });
       }
 
       // 存活检查：故意不鉴权，任何探针都能打；只回一个 ok，不含版本、配置或环境信息
       if (path === '/health') {
         return new Response('ok', {
-          headers: { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' },
+          headers: securityHeaders({ 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' }),
         });
       }
 
@@ -18368,7 +18376,7 @@ export default {
       if (path === '/' || path === '/index.html') {
         const etag = '"' + pageEtag() + '"';
         if (request.headers.get('If-None-Match') === etag) {
-          return new Response(null, { status: 304, headers: { ETag: etag } });
+          return new Response(null, { status: 304, headers: securityHeaders({ ETag: etag }) });
         }
         return htmlResponse(pageAssets().html);
       }
@@ -18854,18 +18862,18 @@ export default {
       // 下载这一步跨机器/跨终端都要能直接 curl，加登录反而没法用。
       if (path === '/qq/openid-helper.mjs' && method === 'GET') {
         return new Response(QQ_OPENID_HELPER, {
-          headers: {
+          headers: securityHeaders({
             'content-type': 'text/javascript; charset=utf-8',
             'cache-control': 'no-store',
             'X-Content-SHA256': await openidHelperSha256(),
-          },
+          }),
         });
       }
 
       // 脚本摘要：给用户一个可以自己比对的完整性依据（脚本本身不鉴权）
       if (path === '/qq/openid-helper.mjs.sha256' && method === 'GET') {
         return new Response(await openidHelperSha256(), {
-          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+          headers: securityHeaders({ 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }),
         });
       }
 
@@ -18990,7 +18998,7 @@ export default {
 
       // 平台命名空间：/trae/api/* → 模块内的 /api/*
       if (path === '/trae' || path === '/wb' || path === '/qoder' || path === '/doubao' || path === '/mm') {
-        return Response.redirect(url.origin + '/', 302);
+        return redirectResponse(url.origin + '/');
       }
       // /cron 和「全部签到」走 runAll() 统一通知；手动单平台/单账号签到也在这里
       // 补一条失败通知（同一账号当天只推一次），否则页面里看到「签到失败」不会发 Bark。
