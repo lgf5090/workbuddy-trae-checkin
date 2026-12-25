@@ -8833,12 +8833,13 @@ async function _internalKey(env) {
   const secret = internalSecret(env);
   if (!secret) return null;
   const dedicated = String(env.INTERNAL_SECRET || env.SESSION_SECRET || '');
-  const cacheKey = (dedicated ? 'd:' : 'p:') + secret;
+  const iter = kdfIterations(env);
+  const cacheKey = dedicated ? 'd:' + secret : 'p:' + iter + ':' + secret;
   const cached = _internalKeyCache.get(cacheKey);
   if (cached) return cached;
   const key = dedicated
     ? await crypto.subtle.importKey('raw', _enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
-    : await pbkdf2HmacKey(secret, 'signin-internal-v1', ['sign', 'verify']);
+    : await pbkdf2HmacKey(secret, 'signin-internal-v1', ['sign', 'verify'], iter);
   if (_internalKeyCache.size > 8) _internalKeyCache.clear();
   _internalKeyCache.set(cacheKey, key);
   return key;
@@ -8891,11 +8892,19 @@ function invalidateSessionDev(env, sid) {
   if (m) m.delete(String(sid || ''));
 }
 
+const KDF_ITER_DEFAULT = 100000;
+/** 回退路径的 PBKDF2 迭代数：可用 KDF_ITERATIONS 调整（免费版 10ms CPU 下可降到 3 万），钳制在 1 万–20 万 */
+function kdfIterations(env) {
+  const raw = Number(env && env.KDF_ITERATIONS);
+  if (!Number.isFinite(raw) || raw <= 0) return KDF_ITER_DEFAULT;
+  return Math.min(Math.max(Math.floor(raw), 10000), 200000);
+}
+
 /** 把人类口令派生成 HMAC 密钥：PBKDF2 抬高离线爆破成本（每 isolate 只算一次） */
-async function pbkdf2HmacKey(secret, salt, usage) {
+async function pbkdf2HmacKey(secret, salt, usage, iterations = KDF_ITER_DEFAULT) {
   const base = await crypto.subtle.importKey('raw', _enc.encode(secret), 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt: _enc.encode(salt), iterations: 100000, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt: _enc.encode(salt), iterations, hash: 'SHA-256' },
     base,
     256
   );
@@ -8952,10 +8961,11 @@ async function _sessionKey(env) {
   const sessionSecret = String(env.SESSION_SECRET || '');
   const adminToken = String(env.ADMIN_TOKEN || '');
   const masterKey = String(env.MASTER_KEY || '');
+  const iter = kdfIterations(env);
   const material = sessionSecret
     ? 's1:' + sessionSecret + '\u0000' + adminToken
     : adminToken
-      ? 'p1:' + adminToken
+      ? 'p1:' + iter + ':' + adminToken
       : masterKey
         ? 'm1:' + masterKey
         : '';
@@ -8964,7 +8974,7 @@ async function _sessionKey(env) {
   if (cached) return cached;
   let key;
   if (material.startsWith('p1:')) {
-    key = await pbkdf2HmacKey(adminToken, 'signin-session-v1', ['sign', 'verify']);
+    key = await pbkdf2HmacKey(adminToken, 'signin-session-v1', ['sign', 'verify'], iter);
   } else {
     const digest = await crypto.subtle.digest('SHA-256', _enc.encode(material));
     key = await crypto.subtle.importKey('raw', digest, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
@@ -16114,7 +16124,7 @@ $('#loginForm').onsubmit = function(e){
   e.preventDefault();
   if(!$('#loginbtn').disabled) login($('#pwd').value);
 };
-$('#logout').onclick = function(){ uiConfirm('退出登录？', function(){ logout(''); }); };
+$('#logout').onclick = function(){ uiConfirm('退出登录？\\n\\n所有设备的登录状态会立即失效（本节点立即生效，其它边缘节点最多约 15 秒完成同步）。', function(){ logout(''); }); };
 /* ---------------- 通用弹窗：确认 / 长文本输入 ---------------- */
 let uiModalCleanup = null;
 function uiModal(opts){
@@ -16560,10 +16570,12 @@ document.getElementById('sessionsList').addEventListener('click', function(ev){
   const btn = ev.target.closest && ev.target.closest('[data-kick]');
   if(!btn) return;
   const sid = btn.dataset.kick;
-  btn.disabled = true;
-  api('/api/sessions/revoke', { method:'POST', body: JSON.stringify({ sid: sid }) })
-    .then(function(){ sessionsMessage('已踢掉该设备'); return loadSessions(); })
-    .catch(function(e){ sessionsMessage('踢掉失败：' + String(e.message || e)); btn.disabled = false; });
+  uiConfirm('踢掉该设备？\\n\\n该设备会立即失效，其它边缘节点最多约 15 秒完成同步，之后需要重新输入密码。', function(){
+    btn.disabled = true;
+    api('/api/sessions/revoke', { method:'POST', body: JSON.stringify({ sid: sid }) })
+      .then(function(){ sessionsMessage('已踢掉该设备'); return loadSessions(); })
+      .catch(function(e){ sessionsMessage('踢掉失败：' + String(e.message || e)); btn.disabled = false; });
+  });
 });
 
 document.querySelectorAll('[data-run]').forEach(function(b){
@@ -18014,7 +18026,7 @@ const PAGE_HTML = `<!DOCTYPE html>
         <button type="button" class="nv-x" aria-label="关闭" id="sessionsClose">×</button>
       </div>
       <div class="nv-body">
-        <p class="nv-tip">每个设备登录后会在这里登记。踢掉后该设备立即失效，需要重新输入密码。点「退出」会踢掉所有设备。</p>
+        <p class="nv-tip">每个设备登录后会在这里登记。踢掉后该设备立即失效（其它边缘节点最多约 15 秒完成同步），需要重新输入密码。点「退出」会让所有设备下线。</p>
         <div id="sessionsList" class="sessions-list"></div>
       </div>
       <div class="nv-foot">
@@ -18460,19 +18472,34 @@ export default {
       if (path === '/api/version' && method === 'GET') {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
-        const weak = ['ADMIN_TOKEN', 'CRON_SECRET', 'INTERNAL_SECRET', 'SESSION_SECRET']
-          .filter((k) => {
-            const v = String(env[k] || '');
-            // 登录口令是唯一能直接进控制台的因子，阈值提高到 20
-            return v && v.length < (k === 'ADMIN_TOKEN' ? 20 : 12);
-          });
+        const keyMin = { ADMIN_TOKEN: 20, CRON_SECRET: 12, INTERNAL_SECRET: 12, SESSION_SECRET: 12 };
+        const weak = [];
+        const seenSecrets = new Map();
+        for (const k of Object.keys(keyMin)) {
+          const v = String(env[k] || '');
+          if (!v) continue;
+          const low = v.toLowerCase();
+          // 登录口令是唯一能直接进控制台的因子，阈值提高到 20；同时拦住全同字符、纯数字与常见弱口令
+          const guessable = /^(.)\1+$/.test(v) || /^\d+$/.test(v)
+            || ['admin', 'admin123', 'password', '123456', '12345678', '1234567890', 'changeme', 'secret', 'test', 'test1234'].includes(low);
+          if (v.length < keyMin[k]) weak.push(k + ' 长度不足（建议 ≥' + keyMin[k] + '）');
+          else if (guessable) weak.push(k + ' 可猜测/熵不足');
+          if (seenSecrets.has(v)) weak.push(k + ' 与 ' + seenSecrets.get(v) + ' 复用同一值');
+          else seenSecrets.set(v, k);
+        }
         const warnings = [];
         if (weak.length) {
-          warnings.push('以下密钥长度不足（ADMIN_TOKEN 建议 ≥20，其余 ≥12），建议换成更长的随机值：' + weak.join('、'));
+          warnings.push('密钥存在风险，建议各自换成独立的高熵随机值：' + weak.join('、'));
         }
         const fallback = ['INTERNAL_SECRET', 'SESSION_SECRET'].filter((k) => !String(env[k] || '').trim());
         if (fallback.length) {
-          warnings.push('未配置 ' + fallback.join('、') + '：会回退到 ADMIN_TOKEN，一个口令同时承担登录、会话签名与内部调用三种用途');
+          const kdfIter = kdfIterations(env);
+          warnings.push('未配置 ' + fallback.join('、') + '：会回退到 ADMIN_TOKEN，一个口令同时承担登录、会话签名与内部调用三种用途；回退路径每次冷启动需在 isolate 内执行 ' + kdfIter + ' 次 PBKDF2-SHA256，免费版 10ms CPU 限额下可能触发 1102。请分别配置独立的随机密钥（≥12 位）；如暂时无法配置，可设 KDF_ITERATIONS=30000 降低回退开销');
+        }
+        if (env.KDF_ITERATIONS != null && String(env.KDF_ITERATIONS).trim() !== '') {
+          const n = Number(env.KDF_ITERATIONS);
+          if (!Number.isFinite(n)) warnings.push('KDF_ITERATIONS 不是有效数字，回退路径已按默认 ' + KDF_ITER_DEFAULT + ' 处理');
+          else if (n < 10000 || n > 200000) warnings.push('KDF_ITERATIONS 超出 10000–200000，回退路径已钳制到 ' + kdfIterations(env));
         }
         if (!(env.LOGIN_LIMITER && typeof env.LOGIN_LIMITER.limit === 'function')) {
           warnings.push('未配置 LOGIN_LIMITER 边缘限流：登录防爆破只依赖最终一致的 KV 计数，跨边缘并发可以多试几次');

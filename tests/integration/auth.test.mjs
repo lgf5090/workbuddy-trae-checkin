@@ -244,6 +244,29 @@ test('/api/version 提示未配置 LOGIN_LIMITER 与密钥回退', async (t) => 
   assert.match(text, /INTERNAL_SECRET/);
 });
 
+test('/api/version 报告弱密钥、密钥复用与 KDF_ITERATIONS 回退提示', async (t) => {
+  const h = await createHarness({
+    bindings: {
+      ADMIN_TOKEN: '123456789012345678901',
+      CRON_SECRET: 'shared-reused-secret',
+      INTERNAL_SECRET: 'shared-reused-secret',
+      SESSION_SECRET: '',
+      KDF_ITERATIONS: '30000',
+    },
+  });
+  t.after(() => h.dispose());
+  const { res: loginRes, cookie } = await h.login('123456789012345678901');
+  assert.equal(loginRes.status, 200, '回退路径使用 KDF_ITERATIONS 仍应能正常签发会话');
+  const res = await h.fetch('/api/version', { headers: { Cookie: cookie } });
+  const data = await res.json();
+  const text = (data.warnings || []).join('\n');
+  assert.match(text, /ADMIN_TOKEN 可猜测\/熵不足/, '纯数字 ADMIN_TOKEN 即使够长也要提示弱熵');
+  assert.match(text, /复用同一值/, '多个密钥复用同一值必须提示');
+  assert.match(text, /30000 次 PBKDF2-SHA256/, '回退告警要写明实际迭代数与 1102 风险');
+  assert.match(text, /1102/);
+  assert.match(text, /KDF_ITERATIONS=30000/);
+});
+
 test('会话列表与按设备吊销：当前会话标记正确，踢掉后该设备立即失效', async (t) => {
   const h = await createHarness();
   t.after(() => h.dispose());
