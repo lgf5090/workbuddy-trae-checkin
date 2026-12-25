@@ -175,13 +175,14 @@ test('旧记录超过单次解密上限时，列表只解密前 20 条并标记 
   assert.equal(second.pending, 0);
 });
 
-test('分片大小 × 请求数不超过子请求预算：超限账号进入 ignoredIds 而非静默丢失', async (t) => {
+test('run-batch 超出单次 30 条上限的 ID 进入 ignoredIds 交还调用方，结果与忽略 ID 总数守恒', async (t) => {
   const h = await createHarness({ outbound: async () => jsonResponse({ error: 'unmocked' }, 502) });
   t.after(() => h.dispose());
   const { cookie } = await h.login();
   const headers = { ...cookieHeader(cookie), 'content-type': 'application/json' };
 
-  // 超出分片上限的 id 会被返回到 ignoredIds，由父调用下一轮再处理
+  // 单次 run-batch 最多处理 30 个 id（超出部分返回 ignoredIds，由调用方决定下一轮如何处理）；
+  // 本用例只验证数量守恒与返回形状，上游失败照样计入 results，不代表子请求预算本身已被验证
   const ids = Array.from({ length: 30 }, (_, i) => 'budget-' + i);
   const res = await h.fetch('/trae/api/run-batch', {
     method: 'POST', headers, body: JSON.stringify({ ids, stats: false }),
