@@ -339,15 +339,16 @@ function runBatchTimeoutMs(env) {
 }
 
 /**
- * 父调用一次运行最多发多少个分片自请求。
- * 免费版单次调用只有 50 个子请求：每个分片 1 个，通知最多 4 渠道 × 重试 1 次 = 8 个，
- * 还要给统计与兜底留余量，所以默认 40。超过后剩余分片标记为 busy，留到下一轮，
- * 而不是让父调用在「Too many subrequests」里整片失败。
+ * 父调用一次运行最多发多少个分片自请求（也是单次调用里嵌套 Worker 调用的上限）。
+ * - 免费版单次调用只有 50 个子请求；
+ * - Service Binding / 自请求还有「单请求最多 32 次 Worker 调用」的平台硬上限（每个分片算 1 次，
+ *   父调用自身占 1 次，通知与统计还要留余量），因此封顶 24，环境变量也不允许调高；
+ * 超出预算的分片标记为 busy，交给下一步/下一轮继续，而不是在单个父调用里堆几十个子 Worker 调用。
  */
-const RUN_PARENT_SUBREQ_BUDGET = 40;
+const RUN_PARENT_SUBREQ_BUDGET = 24;
 function runParentSubreqBudget(env) {
   const n = Number(env && env.RUN_PARENT_SUBREQ_BUDGET);
-  return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), 200) : RUN_PARENT_SUBREQ_BUDGET;
+  return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), 24) : RUN_PARENT_SUBREQ_BUDGET;
 }
 
 /** 带超时的 fetch：自请求这一跳也要有上限，否则一个账号卡住会拖死整批 */
@@ -939,16 +940,20 @@ function makePlatformKit(spec) {
   /**
    * 账号级锁：所有“读整条记录 → 修改 → 写回”的入口都应在锁内重读，
    * 避免后写者用旧快照覆盖刚轮换的 refreshToken。
-   * 批量签到持有平台级运行锁 lock:run:<platform> 时，这里先用 1 次便宜的读避让。
+   * 默认先用 1 次便宜的读避让平台运行锁（手动单账号在批量运行期间直接返回 busy）；
+   * ignoreRunLock=true 用于批量运行自己的分片（它本就是平台锁的持有者/子调用），
+   * 只跳过这次读，账号锁本身绝不跳过——平台锁在超时后可能已被父调用释放。
    */
-  async function withAccountLock(env, id, fn, ttlMs = 300000, { tolerateError = false } = {}) {
-    try {
-      const runRaw = await kv(env).get('lock:run:' + platform);
-      if (runRaw) {
-        const cur = JSON.parse(runRaw);
-        if (Number(cur.exp || 0) > Date.now()) return { ok: false, busy: true };
-      }
-    } catch { /* 读不到按无平台锁继续由账号锁保护 */ }
+  async function withAccountLock(env, id, fn, ttlMs = 300000, { tolerateError = false, ignoreRunLock = false } = {}) {
+    if (!ignoreRunLock) {
+      try {
+        const runRaw = await kv(env).get('lock:run:' + platform);
+        if (runRaw) {
+          const cur = JSON.parse(runRaw);
+          if (Number(cur.exp || 0) > Date.now()) return { ok: false, busy: true };
+        }
+      } catch { /* 读不到按无平台锁继续由账号锁保护 */ }
+    }
     return withKvLock(kv(env), 'acct:' + id, async () => {
       let fresh;
       if (tolerateError) {
@@ -995,7 +1000,11 @@ function makePlatformKit(spec) {
     return r;
   }
 
-  /** 在账号锁（或外层已持有的平台级批量锁）内执行签到。 */
+  /**
+   * 在账号锁内执行签到。无论是否处于平台批量运行（含容器孤儿分片），都保留账号级互斥：
+   * ignoreRunLock 只跳过「平台运行锁预检」，避免把分片父调用的锁误判成他人占用；
+   * 账号锁 TTL 取 2 分钟（足够单账号最坏耗时，崩溃后也不会长时间卡住该账号）。
+   */
   async function runSigninLocked(env, acct, opts = {}) {
     const startedAt = Date.now();
     // 快路径：今天已经签过、且平台确认这次不需要任何维护工作时，不拿账号锁。
@@ -1004,15 +1013,16 @@ function makePlatformKit(spec) {
       : null;
     let out = fast;
     if (!out) {
-      if (opts.skipAcctLock) {
-        // 调用方已持有 lock:run:<platform>，跳过 33 次单账号锁 put+delete（节省 ~50% 写删配额）
-        out = await execSigninCore(env, acct, acct, opts);
-      } else {
-        const locked = await withAccountLock(env, acct.id, (fresh) => execSigninCore(env, acct, fresh, opts));
-        out = locked.busy
-          ? { id: acct.id, label: acct.label, state: 'busy', msg: '另一个任务正在处理该账号' }
-          : locked.value;
-      }
+      const locked = await withAccountLock(
+        env,
+        acct.id,
+        (fresh) => execSigninCore(env, acct, fresh, opts),
+        120000,
+        { ignoreRunLock: opts.ignoreRunLock === true }
+      );
+      out = locked.busy
+        ? { id: acct.id, label: acct.label, state: 'busy', msg: '另一个任务正在处理该账号' }
+        : locked.value;
     }
     if (out && out.state) {
       const level = FAIL_STATES.has(out.state)
@@ -1297,13 +1307,16 @@ function makePlatformKit(spec) {
    * 别把「本期累计 / 累计领取」当成余额写进来。
    */
   async function recordStats(env, results, day = bjDay()) {
-    // busy（这轮没轮到）与 skipped（当天已成功、未变更）都不必重写统计键
-    const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy' && r.state !== 'skipped');
+    // busy 是占位不是结果；skipped/already 也要参与：已有一致记录时 0 次写（内容没变不 put、不更新 __at），
+    // 但当日桶缺失（孤儿分片、超时、旧数据）时能自动把「今日已完成」补记回来。
+    const rows = (results || []).filter((r) => r && r.id && r.state !== 'busy');
     if (!rows.length) return;
     const sc = streakCacheOf(env);
     if (sc) { sc.at = 0; sc.value = new Map(); }
     invalidateStatsCache(env);
     const key = 'stat:' + day;
+    // 本次真正改动了日桶的行：只有它们需要再写位图与跨平台聚合，没变化就一个键都不写。
+    let changedRows = [];
     // 只读改写当天：账号多时也只是一天的数据，不会随月份增长
     const apply = async () => {
       let box = {};
@@ -1311,6 +1324,7 @@ function makePlatformKit(spec) {
       if (raw) {
         try { box = JSON.parse(raw) || {}; } catch { box = {}; }
       }
+      changedRows = [];
       for (const r of rows) {
         const pt = Number(r.points ?? r.lastCredit ?? 0) || 0;
         // 余额缺失（例如这一轮只是「已签跳过」）别当 0 记：Number(null) 会变成 0
@@ -1322,13 +1336,24 @@ function makePlatformKit(spec) {
         const balNow = Number.isFinite(bal) ? Math.round(bal * 100) / 100 : null;
         // 同一天可能跑好几轮：积分只取最大值（后面那轮多半是「已签跳过」，别把到账覆盖成 0）；
         // 状态经 mergeStatState 合并，同日已有成功状态不会被后续失败/限流降级。
-        box[r.id] = [
+        const next = [
           mergeStatState(prev ? prev[0] : '', r.state),
           Math.max(prevPt, pt),
           balNow == null ? prevBal : balNow,
           label || (prev ? prev[3] || '' : ''),
         ];
+        // 与已有条目逐字段比对：完全一致就跳过，避免每轮重复 put（免费版 1000 put/天很紧张）
+        const prevArr = Array.isArray(prev) ? prev : null;
+        const same = !!prevArr
+          && String(prevArr[0] ?? '') === String(next[0] ?? '')
+          && Number(prevArr[1] ?? 0) === Number(next[1] ?? 0)
+          && String(prevArr[2] ?? '') === String(next[2] ?? '')
+          && String(prevArr[3] ?? '') === String(next[3] ?? '');
+        if (same) continue;
+        box[r.id] = next;
+        changedRows.push(r);
       }
+      if (!changedRows.length) return; // 内容完全没变：不写 KV、不刷新 __at
       box.__at = Date.now();
       await kv(env).put(key, JSON.stringify(box), { expirationTtl: STAT_TTL });
     };
@@ -1340,8 +1365,10 @@ function makePlatformKit(spec) {
         if (!locked.busy) break;
       }
       if (!locked.busy) {
-        await recordStatOk(env, day, rows);
-        await writeStatAllDay(env, platform, day, rows).catch(() => null);
+        if (changedRows.length) {
+          await recordStatOk(env, day, changedRows);
+          await writeStatAllDay(env, platform, day, changedRows).catch(() => null);
+        }
         return;
       }
       // 抢不到当天锁时不再直接丢弃：写一条按天的小 delta，由统计读取时合并。
@@ -1365,8 +1392,10 @@ function makePlatformKit(spec) {
       await kv(env).put('statd:dirty', '1', { expirationTtl: 8 * 86400 }).catch(() => null);
       await recordStatOk(env, day, rows);
       await writeStatAllDay(env, platform, day, rows).catch(() => null);
-    } catch {
-      /* 统计是旁路，坏了不影响签到 */
+    } catch (e) {
+      // 统计是旁路，坏了不影响签到；但不能再静默吞掉：记一条可检索的日志
+      logEvent(env, 'warn', 'stats.record_failed', { platform, day, error: friendlyError(e) });
+      recordMetric(env, 'stats_error', [platform, 'record'], [1]);
     }
   }
 
@@ -1393,15 +1422,19 @@ function makePlatformKit(spec) {
    * 分片自请求：一次最多处理 RUN_BATCH_SIZE 个账号，让子调用各自拥有独立配额。
    * 父调用只为每个分片花 1 个子请求，账号数再多也不会先把自己的配额打满。
    */
-  async function selfRunBatch(origin, env, ids, force, deadline = 0, batchLocked = false) {
+  async function selfRunBatch(origin, env, ids, force, deadline = 0) {
     const path = selfPrefix + '/api/run-batch';
     // deadline 是子调用自己的截止时间（handleRun 会传比父截止时间更早的值）。
     // 父调用在子截止时间之后再等 3 秒：给子调用留出收尾/落盘的时间，
     // 避免父调用提前 abort 后误判失败，而子请求仍在后台继续写（重复处理 / 令牌轮换竞态）。
     const remMs = deadline && Number.isFinite(deadline) ? Math.max(2000, deadline - Date.now()) : runBatchTimeoutMs(env);
     const timeoutMs = Math.min(runBatchTimeoutMs(env), remMs + 3000);
-    const bodyText = JSON.stringify({ ids, force, stats: false, ...(batchLocked ? { batchLocked: true } : {}), ...(deadline ? { deadline } : {}) });
-    const token = await signSelfToken(env, 'POST', path, bodyText, 60000, origin);
+    // stats:true —— 分片自己记录当日统计（幂等）：父调用超时放弃后，孤儿分片签完的账号也不会漏记；
+    // batchLocked:true —— 只跳过平台运行锁预检，账号锁仍由分片逐个获取。
+    const bodyText = JSON.stringify({ ids, force, stats: true, batchLocked: true, ...(deadline ? { deadline } : {}) });
+    // 令牌 TTL 30s（覆盖一次分片调用的排队 + 执行启动）：不再往 KV 写 self:used 防重放键（省 put 配额），
+    // 重放窗口由「短 TTL + 请求体绑定 ids/deadline + 账号锁互斥」共同约束。
+    const token = await signSelfToken(env, 'POST', path, bodyText, 30000, origin);
     if (!token) {
       const err = new Error('未配置 INTERNAL_SECRET / ADMIN_TOKEN，改用本地执行');
       err.selfRequestFailed = true;
@@ -1487,7 +1520,7 @@ function makePlatformKit(spec) {
   /** 本地兜底：只在一个分片内执行，避免父调用把所有账号的上游请求都揽下来 */
   async function runIdsLocally(env, ids, force, deadline = 0, opts = {}) {
     const results = [];
-    const skipAcctLock = opts && opts.skipAcctLock === true;
+    const ignoreRunLock = opts && opts.ignoreRunLock === true;
     // 至少留 2.5 秒才值得启动一个账号：否则上游请求刚发出就到点，账号会被误记成
     // error（写 lastRun / failStreak），而不是像 busy 一样干净地留到下一轮。
     const MIN_START_MS = 2500;
@@ -1516,7 +1549,7 @@ function makePlatformKit(spec) {
         label = acct.label || id;
         // 把本轮截止时间透传给平台签到逻辑：单账号内的每个上游请求都受它约束，
         // 时间不够时及时中止并返回，而不是让一个慢账号拖到被运行时强杀。
-        const r = await runSigninLocked(env, acct, { force, skipAcctLock, deadline });
+        const r = await runSigninLocked(env, acct, { force, ignoreRunLock, deadline });
         results.push(r);
       } catch (e) {
         if (isRuntimeLimitError(e)) {
@@ -1544,7 +1577,12 @@ function makePlatformKit(spec) {
     return results;
   }
 
-  /** 内部批量签到：只接受父调用的分片请求，统计由父调用统一记录 */
+  /**
+   * 内部批量签到：只接受父调用的分片请求。
+   * batchLocked=true 只表示「调用方是平台锁持有者」，仅跳过平台运行锁预检；
+   * 账号锁始终保留（父调用超时后平台锁会被释放，而本分片可能还在后台跑）。
+   * stats 默认由分片自己记录：即使父调用已超时放弃，孤儿分片签完的账号也能进当日统计。
+   */
   async function handleRunBatch(request, env) {
     const body = await readBody(request);
     if (!body) return json({ error: '请求体JSON格式错误' }, 400);
@@ -1556,13 +1594,13 @@ function makePlatformKit(spec) {
     const ignoredIds = all.slice(limit);
     if (!ids.length) return json({ error: '缺少 ids' }, 400);
     const force = body.force === true || body.force === 1 || body.force === '1';
-    const skipAcctLock = body.batchLocked === true;
+    const ignoreRunLock = body.batchLocked === true;
     const bodyDeadline = Number(body.deadline);
     const localDeadline = Date.now() + runBatchTimeoutMs(env);
     const effectiveDeadline = Number.isFinite(bodyDeadline) && bodyDeadline > 0
       ? Math.min(localDeadline, bodyDeadline)
       : localDeadline;
-    const results = await runIdsLocally(env, ids, force, effectiveDeadline, { skipAcctLock });
+    const results = await runIdsLocally(env, ids, force, effectiveDeadline, { ignoreRunLock });
     if (body.stats !== false) await recordStats(env, results);
     return json({ results, ...(ignoredIds.length ? { ignoredIds } : {}) });
   }
@@ -1660,6 +1698,12 @@ function makePlatformKit(spec) {
           if (Date.now() >= deadline) {
             return chunkBusy(chunk, '本次运行时间预算已到，留到下一轮');
           }
+          // 预算尾巴分片不再派发：剩余时间不够跑完最慢一个账号时，发出去也只会被父调用 abort，
+          // 既浪费一次子请求，又可能留下父调用已放弃、子分片仍在后台跑的孤儿执行。
+          const minChunkMs = Math.min(6000, Math.max(2500, Math.floor(runJobStepBudgetMs(env) / 2)));
+          if (Date.now() >= deadline - minChunkMs) {
+            return chunkBusy(chunk, '本次运行时间预算不足，留到下一轮');
+          }
           const exhausted = sharedBudget ? sharedBudget.remaining <= 0 : dispatched >= parentBudget;
           if (exhausted) {
             logEvent(env, 'warn', 'self_request.budget', { platform, accounts: chunk.length, budget: parentBudget });
@@ -1676,7 +1720,7 @@ function makePlatformKit(spec) {
             if (claimLocalFallback()) {
               logEvent(env, 'warn', 'self_request.fallback', { platform, accounts: chunk.length, error: 'selfUnavailable' });
               recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-              return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { skipAcctLock: true });
+              return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { ignoreRunLock: true });
             }
             selfSkipped = true;
             return chunkBusy(chunk, '分片自请求不可用，留到下一轮重试');
@@ -1684,7 +1728,7 @@ function makePlatformKit(spec) {
           if (sharedBudget) sharedBudget.remaining--;
           dispatched++;
           try {
-            const got = await selfRunBatch(origin, env, ids, force, childDeadline, true);
+            const got = await selfRunBatch(origin, env, ids, force, childDeadline);
             const byId = new Map(got.map((r) => [String(r && r.id), r]));
             return chunk.map((meta) => byId.get(meta.id) || {
               id: meta.id,
@@ -1710,7 +1754,7 @@ function makePlatformKit(spec) {
                 error: friendlyError(e),
               });
               recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-              return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { skipAcctLock: true });
+              return await runIdsLocally(env, ids, force, Math.max(Date.now() + 1500, deadline - 500), { ignoreRunLock: true });
             }
             selfSkipped = true;
             logEvent(env, 'warn', 'self_request.skipped', {
@@ -1738,7 +1782,9 @@ function makePlatformKit(spec) {
     }
 
     const results = [...preSkipped, ...executed];
-    await recordStats(env, executed);
+    // 把提前跳过（skipped/already）的行也交给 recordStats：已有一致记录的账号 0 次写，
+    // 但若之前因孤儿分片/超时漏记了当日统计，这里会自动把缺失的日桶补回来。
+    await recordStats(env, results);
     return json({
       at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
       accounts: results.length,
@@ -2601,10 +2647,14 @@ function cooldownMinutes() {
 /* 单个账号的完整签到流程                                               */
 /* ------------------------------------------------------------------ */
 
-async function signinOne(env, acct, { force = false, retried = false } = {}) {
+async function signinOne(env, acct, { force = false, retried = false, deadline = 0 } = {}) {
+  const dl = Number.isFinite(deadline) && deadline > 0 ? deadline : 0;
   const now = Date.now();
   const today = bjDay(now);
   const base = { id: acct.id, label: acct.label };
+  // 本轮时间预算已到：不再启动新的上游调用，干净地留到下一轮（不写 lastRun / failStreak）
+  const outOfTime = () => ({ ...base, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
+  if (dl && now >= dl) return outOfTime();
 
   if (!force && Number(acct.cooldownUntil || 0) > now) {
     const left = Math.ceil((acct.cooldownUntil - now) / 60000);
@@ -2673,7 +2723,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       if (!retried) {
         const latest = await getAccount(env, acct.id).catch(() => null);
         if (latest && latest.refreshToken && latest.refreshToken !== rtBefore) {
-          return signinOne(env, latest, { force, retried: true });
+          return signinOne(env, latest, { force, retried: true, deadline: dl });
         }
       }
       const dead = isAuthRefreshError(e);
@@ -2708,6 +2758,8 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   }
 
   // 3) 提交签到（鉴权类错误刷新一次再试）
+  // 时间预算不够开新的写入请求时直接留到下一轮（已刷新的令牌已在上面落盘，不会丢）
+  if (dl && Date.now() >= dl - 1500) return outOfTime();
   // 先记下签到前余额：签完用差额算「本次实际到账」。status 里的 150+50 只是活动
   // 展示值（免费号实际 100、会员 200），不能拿来记账。
   const balBefore = await creditsOf(token, acct, { fallback: false }).catch(() => null);
@@ -2732,7 +2784,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       if (!retried) {
         const latest = await getAccount(env, acct.id).catch(() => null);
         if (latest && latest.refreshToken && latest.refreshToken !== rtBefore) {
-          return signinOne(env, latest, { force, retried: true });
+          return signinOne(env, latest, { force, retried: true, deadline: dl });
         }
       }
       const dead = isAuthRefreshError(e);
@@ -2817,8 +2869,9 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     bal = await creditsOf(token, acct, { fallback: false }).catch(() => null);
     amount = creditedFrom(effBalBefore, bal);
     if (amount == null) {
-      // 余额更新可能比 checked_in 晚一拍，等 1.2 秒再补一次
-      await new Promise((r) => setTimeout(r, 1200));
+      // 余额更新可能比 checked_in 晚一拍，等 1.2 秒再补一次；等待时间不超过本轮剩余预算
+      const waitMs = dl ? Math.max(0, Math.min(1200, dl - Date.now())) : 1200;
+      if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
       const b2 = await creditsOf(token, acct, { fallback: false }).catch(() => null);
       if (b2 != null) bal = b2;
       amount = creditedFrom(effBalBefore, bal);
@@ -5431,9 +5484,12 @@ function digestCampaigns(payload) {
 /* 单个账号的完整签到流程                                               */
 /* ------------------------------------------------------------------ */
 
-async function signinOne(env, acct, { force = false, retried = false } = {}) {
+async function signinOne(env, acct, { force = false, retried = false, deadline = 0 } = {}) {
+  const dl = Number.isFinite(deadline) && deadline > 0 ? deadline : 0;
   const now = Date.now();
   const today = bjDay(now);
+  const outOfTime = () => ({ id: acct.id, label: acct.label, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
+  if (dl && now >= dl) return outOfTime();
 
   // 只有「我们真的领到了」才允许当天跳过后续轮次；
   // already（活动本来就是 CLAIMED）不算，因为官方可能在 10:00 后才补发新活动，得让它再查一次。
@@ -5468,7 +5524,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     if (!retried) {
       const latest = await getAccount(env, acct.id).catch(() => null);
       if (latest && latest.refreshToken && latest.refreshToken !== rtBefore) {
-        return signinOne(env, latest, { force, retried: true });
+        return signinOne(env, latest, { force, retried: true, deadline: dl });
       }
     }
     acct.lastState = e.fatal ? 'token_dead' : 'error';
@@ -5545,6 +5601,8 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
   }
 
+  // 领取是不可逆的写入：时间预算不足就留给下一轮，不发出注定被父调用放弃的 claim
+  if (dl && Date.now() >= dl - 1500) return outOfTime();
   let claim;
   try {
     claim = await claimCampaign(at, campaignId, acct, env);
@@ -5616,7 +5674,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
     if (!retried) {
       const latest = await getAccount(env, acct.id).catch(() => null);
       if (latest && latest.refreshToken && latest.refreshToken !== acct.refreshToken) {
-        return signinOne(env, latest, { force, retried: true });
+        return signinOne(env, latest, { force, retried: true, deadline: dl });
       }
     }
     acct.lastState = 'token_dead';
@@ -6253,10 +6311,13 @@ async function probeAccount(acct) {
 
 /* ---------------- 单账号流程 ---------------- */
 
-async function signinOne(env, acct, { force = false } = {}) {
+async function signinOne(env, acct, { force = false, deadline = 0 } = {}) {
+  const dl = Number.isFinite(deadline) && deadline > 0 ? deadline : 0;
   const now = Date.now();
   const today = bjDay(now);
   const base = { id: acct.id, label: acct.label, kind: acct.kind };
+  // 本轮时间预算已到：不再启动新的上游调用，干净地留到下一轮
+  if (dl && now >= dl) return { ...base, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' };
 
   if (!force && acct.lastOkDate === today && ['checked', 'already'].includes(acct.lastState)) {
     return { ...base, state: 'skipped', msg: '今日已完成' };
@@ -6305,6 +6366,10 @@ async function signinOne(env, acct, { force = false } = {}) {
       acct.lastMsg = acct.noClaimMsg || '今天已经提交过领取（或需要电脑版），为避免重复消耗当天机会，不再重试';
       result = { ...base, state: acct.lastState, msg: acct.lastMsg };
     } else {
+      // 领取是消耗当天机会的写入：本轮预算不足就留给下一轮，不提交注定被放弃的 claim
+      if (dl && Date.now() >= dl - 1500) {
+        return { ...base, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' };
+      }
       const claim = await dbFetch(acct, EP.claim, { scene: probe.task.group }, { retries: 0 });
       const cb = bizInfo(claim);
       const receipt = claim.json?.data && typeof claim.json.data === 'object' ? claim.json.data : {};
@@ -6367,11 +6432,13 @@ async function signinOne(env, acct, { force = false } = {}) {
         acct.noClaimMsg = '';
         result = { ...base, state: 'already', msg: acct.lastMsg, points: 0 };
       } else if (receipt.checked_in === true) {
-        // 回执只代表动作被接受，必须再用详情确认 checked_in_today
+        // 回执只代表动作被接受，必须再用详情确认 checked_in_today；每次等待都受本轮剩余预算约束
         let confirmed = false;
         let confirmedTask = null;
         for (let i = 0; i < 3 && !confirmed; i++) {
-          await new Promise((r) => setTimeout(r, 1000));
+          const waitMs = dl ? Math.max(0, Math.min(1000, dl - Date.now() - 500)) : 1000;
+          if (waitMs < 200) break; // 预算不够再等一轮：按未确认处理（不重复领取，明天再查）
+          await new Promise((r) => setTimeout(r, waitMs));
           try {
             const again = await fetchDetail(acct, probe.task.group);
             const rows = collectTasks(again.json?.data || again.json, probe.task.group);
@@ -7708,13 +7775,23 @@ function classifyApiResponse(r) {
   return { ok: true, data: r.json.data };
 }
 
-async function minimaxApi(env, region, path, { method = 'GET', token, subject = '', body } = {}) {
+async function minimaxApi(env, region, path, { method = 'GET', token, subject = '', body, deadline = 0 } = {}) {
+  const dl = Number.isFinite(deadline) && deadline > 0 ? deadline : 0;
   const problems = [];
   let sawAuth = false;
   let sawRate = false;
   const appVersion = minimaxDesktopVersion(env);
   for (const host of region.agents) {
+    // 本轮预算不足时不再换 host 重试（跨 host × signed/plain 最多 4 次请求，单次 status 最坏可跑 80s）
+    if (dl && Date.now() >= dl - 1200) {
+      problems.push('本轮时间预算已到，未继续尝试其它 host');
+      break;
+    }
     for (const mode of ['signed', 'plain']) {
+      if (dl && Date.now() >= dl - 1200) {
+        problems.push('本轮时间预算已到，未继续尝试其它模式');
+        break;
+      }
       let req;
       try {
         req = mode === 'signed'
@@ -7788,11 +7865,15 @@ function parseClaim(data) {
 /* 单个账号的完整签到流程                                               */
 /* ------------------------------------------------------------------ */
 
-async function signinOne(env, acct, { force = false, retried = false } = {}) {
+async function signinOne(env, acct, { force = false, retried = false, deadline = 0 } = {}) {
+  const dl = Number.isFinite(deadline) && deadline > 0 ? deadline : 0;
   const now = Date.now();
   const today = bjDay(now);
   const region = regionOf(acct.region);
   const base = { id: acct.id, label: acct.label };
+  // 本轮时间预算已到：不再启动新的上游调用，干净地留到下一轮
+  const outOfTime = () => ({ ...base, state: 'busy', msg: '本次运行时间预算已到，留到下一轮' });
+  if (dl && now >= dl) return outOfTime();
 
   if (!force && canSkipToday(acct, today)) {
     return { ...base, state: 'skipped', msg: '今日已完成' };
@@ -7812,7 +7893,7 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       if (!retried) {
         const latest = await getAccount(env, acct.id).catch(() => null);
         if (latest && str(latest.refreshToken) && str(latest.refreshToken) !== usedRt) {
-          return signinOne(env, latest, { force, retried: true });
+          return signinOne(env, latest, { force, retried: true, deadline: dl });
         }
       }
       acct.lastState = e.fatal ? 'token_dead' : 'error';
@@ -7827,10 +7908,12 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
   const call = async (path, method, body) => {
     for (;;) {
       try {
-        return await minimaxApi(env, region, path, { method, token: acct.accessToken, subject: acct.subject, body, env });
+        return await minimaxApi(env, region, path, { method, token: acct.accessToken, subject: acct.subject, body, env, deadline: dl });
       } catch (e) {
         if (e && e.auth && !refreshedAfterAuth) {
           refreshedAfterAuth = true;
+          // 刷新令牌后若已没时间，不再重发请求（新令牌已落盘，下一轮直接用）
+          if (dl && Date.now() >= dl - 1500) throw e;
           await refreshTokens(env, acct, region);
           continue;
         }
@@ -7872,6 +7955,8 @@ async function signinOne(env, acct, { force = false, retried = false } = {}) {
       return await save('wait', '今日暂无可领取的签到奖励', { points: 0 });
     }
 
+    // claim 是不可逆的写入：时间预算不足就留到下一轮，不让父调用放弃后分片还在后台扣次数
+    if (dl && Date.now() >= dl - 1500) return outOfTime();
     const claimRaw = await call(EP.claim, 'POST', '{}');
     const claim = parseClaim(claimRaw);
     if (claim.panelDays) acct.streak = streakOf(claim.panelDays);
@@ -8344,6 +8429,7 @@ function commonModuleEnv(env) {
     // 模块也要能用它验签，否则只配 SESSION_SECRET 的部署分片自请求全部 401。
     SESSION_SECRET: env.SESSION_SECRET,
     RUN_BUDGET_MS: env.RUN_BUDGET_MS,
+    JOB_STEP_BUDGET_MS: env.JOB_STEP_BUDGET_MS,
     RUN_BATCH_SIZE: env.RUN_BATCH_SIZE,
     RUN_BATCH_SIZE_BY_PLATFORM: env.RUN_BATCH_SIZE_BY_PLATFORM,
     RUN_PARENT_SUBREQ_BUDGET: env.RUN_PARENT_SUBREQ_BUDGET,
@@ -8578,7 +8664,7 @@ function internalSecret(env) {
 
 /**
  * 自请求令牌：不再把 INTERNAL_SECRET 明文发到网络上。
- * 令牌绑定「方法 + 路径 + 过期时间」，有效期 60 秒且不能跨路径复用；
+ * 令牌绑定「方法 + 路径 + 目标 origin + 请求体摘要 + 过期时间」，有效期短且不能跨路径/跨请求体复用；
  * 即使 WORKER_URL 配错、请求被转发到别处，泄露的也只是一枚很快失效的签名。
  */
 /** 请求体摘要：把 body 绑进内部令牌签名，防止同一路径的令牌被换成别的参数重放 */
@@ -8633,16 +8719,10 @@ async function verifySelfToken(env, request) {
   if (!key) return false;
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, _enc.encode(msg)));
   if (!safeEqual(b64urlEncode(sig), parts[2])) return false;
-  // 一次性使用：60 秒内同一签名只接受一次，截获的令牌不能重复触发签到。
-  // best-effort（KV 最终一致），读失败不阻塞自请求。
-  if (env && env.KV) {
-    const usedKey = 'self:used:' + parts[1] + ':' + String(parts[2]).slice(0, 32);
-    const replayTtl = Math.max(60, Math.ceil((exp - Date.now()) / 1000) + 30);
-    try {
-      if (await env.KV.get(usedKey)) return false;
-      await env.KV.put(usedKey, '1', { expirationTtl: replayTtl });
-    } catch { /* KV 异常时保持可用 */ }
-  }
+  // 防重放不再逐枚令牌写 KV：
+  // - 令牌绑定方法 + 路径 + origin + 请求体摘要（含 ids / deadline 等本次参数），TTL 很短；
+  // - 真正需要互斥的账号写入由账号锁保证（重放同一枚令牌会在锁上返回 busy，不会重复执行/重复扣费）；
+  // - 去掉每片 1 次 self:used put，直接省掉每天数百次 KV 写（免费版 1000 put/天）。
   return true;
 }
 
