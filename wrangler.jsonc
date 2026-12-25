@@ -6,8 +6,9 @@
   // 允许 Worker 通过公网 URL 访问另一个 Worker（含自己）。没有它时 Worker 之间用全局 fetch()
   // 会被平台以 1042 拒绝；真正稳定的自请求通道是下面的 SELF Service Binding，这个开关只是兜底。
   "compatibility_flags": ["global_fetch_strictly_public"],
-  // 绑定自身（Worker-to-Worker Service Binding）：批量签到的「分片自请求」和分步任务续跑都走它。
+  // 绑定自身（Worker-to-Worker Service Binding）：批量签到的「分片自请求」走它。
   // 不走公网、不受同 zone 路由 / WAF / 1042 影响，每次调用都有独立的时间与子请求配额。
+  // （分步任务已改为在 scheduled 主体内循环推进，不再通过自请求递归接力。）
   // 注意：service 必须与上面的 name 一致；首次部署若提示找不到 service，先去掉 services 部署一次再恢复。
   "services": [
     {
@@ -23,8 +24,10 @@
     }
   ],
   "triggers": {
-    // 北京 08:10 全跑 / 08:40 补跑一轮失败账号 / 10:20 只补 Qoder；Cloudflare Cron 使用 UTC
-    "crons": ["10 0 * * *", "40 0 * * *", "20 2 * * *"]
+    // 北京 08:10 全跑 / 08:40 补跑一轮失败账号 / 10:20 只补 Qoder；Cloudflare Cron 使用 UTC。
+    // '*/2 * * * *' 是恢复型 Cron：不创建新任务，只把页面或外部 /cron 触发后仍在 running 的分步任务继续推进
+    // （不要把它写进下面的 CRON_PLATFORMS 映射）。
+    "crons": ["10 0 * * *", "40 0 * * *", "20 2 * * *", "*/2 * * * *"]
   },
   // Cron → 平台映射：只有列出的 Cron 才限定平台，没列到的跑全部平台。
   // 改了上面的 crons 记得同步改这里；/api/version 会回显当前映射。

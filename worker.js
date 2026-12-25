@@ -9676,19 +9676,33 @@ async function finalizeRunNotifications(env, result) {
 /* HTTP 触发的 waitUntil 在 Cloudflare 上只有约 30s 墙钟：以前 /api/run-all  */
 /* 把整轮 5 平台截断在 25s，排在后面的账号全被标成 busy（不写 lastRun），   */
 /* 手点「全部签到」永远只签完最前面几个账号。现在把一轮全部签到拆成多个     */
-/* ~20s 的小步，任务状态存 KV，由控制台轮询或 /cron 自请求链继续推进，      */
-/* 直到所有启用账号都拿到最终结果后才定稿并发通知。                        */
+/* ~20s 的小步，任务状态存 KV，由驱动循环继续推进（不再自请求 HTTP 递归接力）:*/
+/*   - /api/run-all 与 /cron 在 waitUntil 预算内循环推进多步；               */
+/*   - Cloudflare scheduled（含每 2 分钟的恢复 Cron）在自身墙钟内循环推进；  */
+/*   - 页面 GET /api/jobs/:id 只读快照，不承担推进职责，刷新/关页都不影响任务；*/
+/* 直到所有启用账号都拿到最终结果后才定稿并发通知；没跑完的任务定稿为        */
+/* partial 并写明原因，不再以 done 虚报成功。                               */
 /* ------------------------------------------------------------------ */
 
 const JOB_STEP_BUDGET_MS = 20000;
 const RUN_JOB_ACTIVE_KEY = 'system:job:active';
 const RUN_JOB_TTL_SEC = 6 * 3600;
+/** HTTP waitUntil 里驱动任务的总时长上限（响应后约 30s 墙钟，留出收尾余量） */
+const RUN_JOB_DRIVE_MAX_MS = 25000;
+/** 恢复型 Cron 表达式：不创建新任务，只把仍在 running 的活动任务继续推进 */
+const CRON_RESUME_EXPR = '*/2 * * * *';
+/** scheduled 主体内单次驱动上限（scheduled 墙钟 15 分钟，留出收尾与通知的余量） */
+const CRON_DRIVE_MAX_MS = 4 * 60 * 1000;
 
-/** 每一步的预算：默认 20s（给 waitUntil 的 ~30s 墙钟留出收尾 + 自请求续跑的余量）；可用环境变量微调 */
+/** 每一步的预算：默认 20s（给 waitUntil 的 ~30s 墙钟留出收尾余量）；可用环境变量微调 */
 function runJobStepBudgetMs(env) {
   const v = Number(env && env.JOB_STEP_BUDGET_MS);
   if (Number.isFinite(v) && v >= 5000) return Math.min(Math.floor(v), 25000);
   return JOB_STEP_BUDGET_MS;
+}
+
+function delayMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 const JOB_ROW_RANK = {
   checked: 6, already: 5, skipped: 4,
@@ -9736,13 +9750,6 @@ async function resolveSelfOrigin(env) {
   return origin || '';
 }
 
-/** 自请求链使用的 origin：绑定了 SELF Service Binding 时，用占位域名也能直达本 Worker */
-function chainOriginFor(env, origin) {
-  const o = String(origin || '').trim();
-  if (o) return o;
-  return env && env.SELF && typeof env.SELF.fetch === 'function' ? 'http://internal' : '';
-}
-
 /** 只保留合法的平台 key；null/空数组表示全部平台 */
 function normalizeJobKeys(keys) {
   if (!Array.isArray(keys)) return null;
@@ -9750,7 +9757,12 @@ function normalizeJobKeys(keys) {
   return picked.length ? picked : null;
 }
 
-/** 创建（或复用正在运行的）分步签到任务，返回 jobId */
+/**
+ * 创建（或合并进正在运行的）分步签到任务，返回 jobId。
+ * 全局只允许一个活动任务：已有 running 任务（15 分钟内更新过）时不再新建，
+ * 而是把本次请求合并进去——平台范围取并集（任一为全部平台则全部）、force 只能升级为 true、
+ * 任意一方来自 Cron 都要打上 cronTriggered 标记（定稿时必写 system:cron:last）。
+ */
 async function startRunAllJob(env, { force = false, source = 'ui', keys = null, cron = '' } = {}) {
   if (!env || !env.KV) return '';
   const startedAt = Date.now();
@@ -9761,10 +9773,18 @@ async function startRunAllJob(env, { force = false, source = 'ui', keys = null, 
       const raw = await env.KV.get('system:job:' + active);
       if (raw) {
         const j = JSON.parse(raw);
-        const sameKeys = JSON.stringify(normalizeJobKeys(j && j.keys)) === JSON.stringify(jobKeys);
-        const sameForce = !!j.force === !!force;
-        if (j && j.status === 'running' && Date.now() - Number(j.updatedAt || j.at || 0) < 15 * 60 * 1000
-          && sameKeys && sameForce) {
+        if (j && j.status === 'running' && Date.now() - Number(j.updatedAt || j.at || 0) < 15 * 60 * 1000) {
+          const prevKeys = normalizeJobKeys(j.keys);
+          const merged = prevKeys === null || jobKeys === null
+            ? null
+            : PLATFORM_KEYS.filter((k) => prevKeys.includes(k) || jobKeys.includes(k));
+          if (merged === null) delete j.keys;
+          else j.keys = merged;
+          if (force && !j.force) j.force = true;
+          if (source === 'cron' || j.cronTriggered) j.cronTriggered = true;
+          if (source === 'cron' && cron && !j.cron) j.cron = String(cron).slice(0, 64);
+          j.updatedAt = Date.now();
+          await env.KV.put('system:job:' + active, JSON.stringify(j), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
           return active;
         }
       }
@@ -9779,6 +9799,7 @@ async function startRunAllJob(env, { force = false, source = 'ui', keys = null, 
     updatedAt: startedAt,
     force: !!force,
     source,
+    ...(source === 'cron' ? { cronTriggered: true } : {}),
     ...(cron ? { cron: String(cron).slice(0, 64) } : {}),
     ...(jobKeys ? { keys: jobKeys } : {}),
     rounds: 0,
@@ -9804,14 +9825,16 @@ async function clearActiveJob(env, jobId) {
 /**
  * 推进分步签到任务一小步（最多约 budgetMs 毫秒）。
  * - 每一步复用 runAll（平台内部分片自请求、按 metadata 提前跳过已签账号），天然幂等可续跑；
- * - 每个账号结果按优先级合并进任务状态；所有启用账号都有非 busy 结果才算完成，最后统一发一次通知；
- * - 同一 job 用 KV 租约锁保证同一时刻只有一步在跑（轮询与自请求链同时到达也不会重复执行）。
+ * - 每个账号结果按优先级合并进任务状态；所有启用账号都有非 busy 结果才算完整完成，最后统一发一次通知；
+ * - 同一 job 用 KV 租约锁保证同一时刻只有一步在跑（多个驱动者同时到达也不会重复执行）；
+ * - 返回 null 表示「租约被其他驱动者占用或任务不存在」，由调用方 driveRunAllJob 决定等待还是退出；
+ *   job.status：'running' 未定稿 / 'done' 完整完成 / 'partial' 有平台或账号没跑完。
  */
-async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0 } = {}) {
+async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0, leaseTtlMs = 0 } = {}) {
   if (!env || !env.KV || !jobId) return null;
   const jobKey = 'system:job:' + jobId;
-  const stepBudget = Math.max(5000, Math.min(Number(budgetMs) || runJobStepBudgetMs(env), 25000));
-  const leaseTtl = stepBudget + 15000;
+  const stepBudget = Math.max(2000, Math.min(Number(budgetMs) || runJobStepBudgetMs(env), 25000));
+  const leaseTtl = Math.max(stepBudget + 15000, Number(leaseTtlMs) || 0);
   const locked = await withKvLock(env.KV, 'job:' + jobId, async () => {
     const raw = await env.KV.get(jobKey);
     if (!raw) return null;
@@ -9850,12 +9873,13 @@ async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0 } = {}) 
       for (const r of rows || []) if (r && r.state !== 'busy') beforeDone.add(String(r.id));
     }
     let lockedBusy = false;
+    let deferred = 0;
     for (const key of jobKeys) {
       const pr = stepRes[key];
-      if (!pr) continue;
-      if (pr.locked === true) { lockedBusy = true; continue; }
+      if (!pr) { deferred++; continue; }
+      if (pr.locked === true) { lockedBusy = true; deferred++; continue; }
       if (pr.error) {
-        if (pr.deferred === true) continue; // 这轮预算没轮到该平台，留到下一步继续
+        if (pr.deferred === true) { deferred++; continue; } // 这轮预算没轮到该平台，留到下一步继续
         job.platformErrors[key] = String(pr.error).slice(0, 200);
         continue;
       }
@@ -9883,40 +9907,65 @@ async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0 } = {}) 
     job.progress = { done, total };
     job.updatedAt = Date.now();
     if (progressed) job.stalls = 0;
-    else if (!lockedBusy) job.stalls = Number(job.stalls || 0) + 1;
+    else if (!lockedBusy && !deferred) job.stalls = Number(job.stalls || 0) + 1;
     delete job.error;
 
-    const allHaveData = jobKeys.every((key) => Array.isArray(job.platforms[key]) || job.platformErrors[key]);
-    const finished = (allHaveData && busy === 0) || Number(job.stalls || 0) >= 3 || job.rounds >= 30;
+    const missingKeys = jobKeys.filter((key) => !Array.isArray(job.platforms[key]) && !job.platformErrors[key]);
+    const errorKeys = jobKeys.filter((key) => !!job.platformErrors[key]);
+    const allHaveData = missingKeys.length === 0;
+    // 预算提前截断导致本步没推进（deferred>0）不算停顿；只有连续空转或轮次耗尽才强制收尾，
+    // 收尾时按真实完成度定稿（done / partial），不再把缺失平台从 result 里悄悄漏掉后报 done。
+    const exhausted = Number(job.stalls || 0) >= 3 || job.rounds >= 30;
+    const finished = (allHaveData && busy === 0) || exhausted;
     if (finished) {
       const at = new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00');
       const result = { at };
       for (const key of jobKeys) {
-        if (job.platformErrors[key]) result[key] = { error: job.platformErrors[key] };
+        if (job.platformErrors[key]) result[key] = { error: job.platformErrors[key], incomplete: true, results: [] };
         else if (Array.isArray(job.platforms[key])) result[key] = summarizeJobPlatform(job.platforms[key], at);
+        else result[key] = { error: '该平台本轮未获得执行机会（运行资源被占用或轮次耗尽），未执行', incomplete: true, results: [] };
       }
-      if (busy > 0) {
-        job.warning = '有 ' + busy + ' 个账号本次未能处理完（上游响应慢或暂时不可用），已保留已有结果，稍后会自动重试';
+      const complete = allHaveData && busy === 0 && errorKeys.length === 0;
+      if (!complete) {
+        const reasons = [];
+        if (busy > 0) reasons.push(busy + ' 个账号本次未处理完（上游响应慢或暂时不可用）');
+        if (missingKeys.length) reasons.push(missingKeys.join('、') + ' 平台未获得执行机会');
+        if (errorKeys.length) reasons.push(errorKeys.join('、') + ' 平台执行失败');
+        job.warning = '本轮任务未完整完成：' + reasons.join('；') + '。已保留已有结果，可稍后重新发起「全部签到」补跑，或等待下一次定时任务。';
         result.warning = job.warning;
+        result.partial = true;
+        if (missingKeys.length) result.missing = missingKeys;
       }
-      job.status = 'done';
+      job.status = complete ? 'done' : 'partial';
       job.result = result;
       job.updatedAt = Date.now();
-      // 先把「已完成」状态落盘、释放 active 指针，再做通知这类慢操作：
+      // 先把「已定稿」状态落盘、释放 active 指针，再做通知这类慢操作：
       // 通知渠道超时不会把已完成的任务拖回 running（否则下一轮轮询会重复跑、重复通知）。
       await env.KV.put(jobKey, JSON.stringify(job), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
       await clearActiveJob(env, jobId);
-      if (job.source === 'cron') {
+      // Cron 触发过（来源是 Cron 或被 Cron 合并过）的任务定稿必写 system:cron:last，
+      // 且只有完整完成、无失败账号时才记 ok:true，避免部分完成被当成成功。
+      if (job.source === 'cron' || job.cronTriggered) {
         const counts = {};
+        let failedAccounts = 0;
         for (const key of jobKeys) {
           const v = result[key];
-          counts[key] = v && !v.error ? v.count : undefined;
+          if (v && typeof v.count === 'number') {
+            counts[key] = v.count;
+            failedAccounts += Number(v.failed || 0);
+          } else {
+            counts[key] = undefined;
+          }
         }
+        const ok = complete && failedAccounts === 0;
         await env.KV.put('system:cron:last', JSON.stringify({
           at: job.startedAt || job.at || Date.now(),
           cron: job.cron || 'external',
-          ok: true,
+          ok,
+          ...(complete ? {} : { status: job.status }),
           ...(job.warning ? { warning: job.warning } : {}),
+          ...(missingKeys.length ? { missing: missingKeys } : {}),
+          ...(failedAccounts ? { failedAccounts } : {}),
           result: counts,
         }), { expirationTtl: 7 * 86400 }).catch(() => null);
       }
@@ -9933,26 +9982,40 @@ async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0 } = {}) 
   return locked.busy ? null : locked.value;
 }
 
-/** 外部 /cron 的分步续跑：一步跑完后通过自请求唤起下一个 invocation 继续，直到任务完成 */
-async function runCronJobChain(env, origin, jobId, ctx) {
-  const job = await advanceRunAllJob(env, origin, jobId, ctx);
-  if (!job || job.status !== 'running') return;
-  // 没有可用 origin（没配 WORKER_URL 且还没学习到站点域名）时无法自请求续跑：
-  // 本次先推进一步，下一次 /cron 调用会复用同一个 active 任务继续。
-  if (!origin) return;
-  const path = '/api/jobs/' + encodeURIComponent(jobId) + '/advance';
-  try {
-    const token = await signSelfToken(env, 'POST', path, '', 60000, origin);
-    if (!token) return;
-    const res = await fetchWithTimeout(origin + path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Internal-Token': token },
-      body: '',
-    }, 8000, selfFetchImpl(env));
-    await res.text().catch(() => null);
-  } catch (e) {
-    logEvent(env, 'warn', 'cron.chain_failed', { jobId, error: friendlyError(e) });
+/**
+ * 驱动分步签到任务跑到底：在当前 invocation 的时间预算内循环调用 advanceRunAllJob，
+ * 一步接一步推进直到任务定稿（done / partial）或预算耗尽。
+ * - 不再通过自请求 HTTP 递归接力（那会每步消耗一次完整 invocation，且在下游 5xx/超时/并发
+ *   /advance 时直接把任务断在半路）；现在由调用方自己持有循环：
+ *   /api/run-all 与 /cron 在 waitUntil（约 25s）内、scheduled 在自身墙钟（上限 4 分钟）内推进；
+ * - 租约被其他驱动者占用时（页面刚触发、恢复 Cron 与手动并存），等待后读取最新任务状态，
+ *   不重复执行也不放弃；预算内仍被占用就退出，把推进交给持有锁的一方或下一次恢复 Cron。
+ */
+async function driveRunAllJob(env, origin, jobId, ctx, { maxMs = RUN_JOB_DRIVE_MAX_MS } = {}) {
+  if (!env || !env.KV || !jobId) return null;
+  const cap = Math.max(5000, Math.min(Number(maxMs) || RUN_JOB_DRIVE_MAX_MS, CRON_DRIVE_MAX_MS));
+  const startedAt = Date.now();
+  let job = null;
+  for (let i = 0; i < 40; i++) {
+    const remain = cap - (Date.now() - startedAt);
+    // 剩余预算不够再跑一个像样的步骤时就收手；任务保持 running，由恢复 Cron 接着推进
+    if (remain < Math.min(runJobStepBudgetMs(env), 4000) + 2000) break;
+    const stepBudget = Math.max(2000, Math.min(runJobStepBudgetMs(env), remain - 2000));
+    const step = await advanceRunAllJob(env, origin, jobId, ctx, { budgetMs: stepBudget, leaseTtlMs: stepBudget + 15000 });
+    if (step !== null) {
+      job = step;
+      if (!job || job.status !== 'running') return job;
+      continue;
+    }
+    // null：任务不存在/损坏，或租约被其他驱动者占用
+    await delayMs(500 + Math.floor(Math.random() * 500));
+    const raw = await env.KV.get('system:job:' + jobId).catch(() => null);
+    if (!raw) return job;
+    try { job = JSON.parse(raw); } catch { return job; }
+    if (!job || job.status !== 'running') return job;
+    if (Date.now() - startedAt >= Math.min(cap, 12000)) return job;
   }
+  return job;
 }
 
 /* ------------------------------------------------------------------ */
@@ -14616,9 +14679,9 @@ function runAllNow(){
         return api('/api/jobs/' + encodeURIComponent(d.jobId)).then(function(job){
           if(!state.tok || seq !== runAllSeq) return null;
           pollErrs = 0;
-          if(job && job.status === 'done') return job.result || {};
+          if(job && (job.status === 'done' || job.status === 'partial')) return job.result || {};
           if(job && job.status === 'error') throw new Error(job.error || '全部签到失败');
-          // 服务端每次轮询会推进约 20 秒的一小步，按钮上显示已完成/总账号数
+          // 轮询只读任务快照（推进由服务端驱动循环与恢复 Cron 负责），按钮上显示已完成/总账号数
           if(job && job.progress && job.progress.total && btnLabel) btnLabel.textContent = '签到中… ' + job.progress.done + '/' + job.progress.total;
           if(tries > 300) throw new Error('任务仍在后台运行，请稍后刷新查看结果');
           return new Promise(function(res){ setTimeout(res, 2000); }).then(poll);
@@ -14636,7 +14699,8 @@ function runAllNow(){
       const byPlat = { trae:[], wb:[], qoder:[], doubao:[], mm:[] };
       let ok = 0, skip = 0, avail = 0, pending = 0;
       PLATFORM_KEYS.forEach(function(k){
-        const r = d[k] || {};
+        const r = d[k];
+        if(!r){ byPlat[k].push('该平台本轮未获得执行机会（未执行），请稍后重试'); return; }
         if(r.error){ byPlat[k].push(r.error); return; }
         (r.results || []).forEach(function(x){
           const st = String(x.state || '');
@@ -14652,7 +14716,7 @@ function runAllNow(){
       });
       const badCount = Object.keys(byPlat).reduce(function(n, k){ return n + byPlat[k].length; }, 0);
       const notifyErr = (d.notifyError && d.notifyError.length) ? '；通知失败：' + d.notifyError.join('；') : '';
-      toast('全部签到完成：新签 ' + ok + ' 个' + (skip ? '，跳过 ' + skip + ' 个已签' : '')
+      toast((d.partial ? '全部签到未完整完成' : '全部签到完成') + '：新签 ' + ok + ' 个' + (skip ? '，跳过 ' + skip + ' 个已签' : '')
         + (avail ? '，可领取 ' + avail + ' 个（未开启自动领取）' : '')
         + (pending ? '，待处理 ' + pending + ' 个' : '')
         + (badCount ? '，失败 ' + badCount + ' 个（请查看对应平台标签）' : '')
@@ -17730,21 +17794,21 @@ export default {
         }
         // 外部调度器（cron-job.org / GitHub Actions / curl）通常 30~60 秒就超时：
         // 同步跑完再返回，账号多时客户端会先断开。改成后台分步任务 + 立即 202：
-        // 每步约 20s（waitUntil 只有 ~30s 墙钟），没跑完会用自请求继续驱动下一步，
-        // 直到所有账号都拿到结果才写 system:cron:last 并发通知。
+        // waitUntil 预算内由驱动循环连续推进多步，仍未定稿则交给每 2 分钟的恢复 Cron 接着跑，
+        // 直到所有账号都拿到结果（或明确未完成）才定稿写 system:cron:last 并发通知。
         rememberSelfOrigin(env, ctx, url.origin);
         ctx.waitUntil((async () => {
           try {
-            // 没配 WORKER_URL 且还没学到 origin 时，用本次 /cron 请求自己的域名兜底：
-            // 调用方已经过了 CRON_SECRET 鉴权，这个 origin 就是部署本身，能立刻自请求续跑。
-            const origin = (await resolveSelfOrigin(env)) || url.origin;
             const jobId = await startRunAllJob(env, { force: false, source: 'cron', cron: 'external' });
             if (!jobId) {
               // 没绑定 KV：退回旧的一次性运行（单步）
               await runCronJob(env, 'external', ctx, { deadline: Date.now() + Math.min(runBudgetMs(env), 25000) });
               return;
             }
-            await runCronJobChain(env, origin, jobId, ctx);
+            const job = await driveRunAllJob(env, url.origin, jobId, ctx, { maxMs: RUN_JOB_DRIVE_MAX_MS });
+            if (job && job.status === 'running') {
+              logEvent(env, 'info', 'cron.resume_pending', { jobId, cron: 'external' });
+            }
           } catch (e) {
             logError(env, 'cron.external_failed', e, {});
           }
@@ -18086,32 +18150,27 @@ export default {
         if (!env.KV) return json({ error: '未绑定 KV' }, 500);
         const force = url.searchParams.get('force') === '1';
         // 后台分步任务 + 立即 202：HTTP waitUntil 在 CF 上只有约 30s 墙钟，
-        // 单次不可能跑完几十个账号。这里只创建/复用任务并推进第一步（约 20s），
-        // 后续由前端轮询 /api/jobs/:id 时继续推进，直到所有账号都有最终结果。
+        // 单次不可能跑完几十个账号。这里只创建/合并任务并在 waitUntil 预算内循环推进多步；
+        // 仍未定稿的任务由每 2 分钟的恢复 Cron 接着跑完，页面轮询只读快照、不承担推进职责。
         const jobId = await startRunAllJob(env, { force, source: 'ui' });
         ctx.waitUntil(
-          advanceRunAllJob(env, url.origin, jobId, ctx).catch((e) => {
+          driveRunAllJob(env, url.origin, jobId, ctx, { maxMs: RUN_JOB_DRIVE_MAX_MS }).catch((e) => {
             logError(env, 'runall.step_failed', e, { jobId });
           })
         );
         return json({ accepted: true, jobId }, 202);
       }
 
-      // 分步任务的续跑入口（内部自请求链用；外部 /cron 跑完一步后唤起下一次调用）
-      // 每一步在 waitUntil 里跑完后，如果任务还没定稿，会再签一枚内部令牌自请求本入口，
-      // 形成「一步一个 invocation」的链条：Cron 触发/外部 /cron 不需要前端轮询也能一直跑到完成。
+      // 分步任务的同步推进入口：在本次请求内跑完一小步并返回任务快照（调试 / 运维用，不再自请求链）。
       if (path.startsWith('/api/jobs/') && path.endsWith('/advance') && method === 'POST') {
         const jobId = String(path.slice('/api/jobs/'.length, -'/advance'.length) || '').replace(/[^a-zA-Z0-9_-]/g, '');
         if (!jobId) return json({ error: '缺少 jobId' }, 400);
         const a = await guardAdmin(request, env, { allowInternal: true });
         if (!a.ok) return a.res;
         if (!env.KV) return json({ error: '未绑定 KV' }, 500);
-        ctx.waitUntil(
-          runCronJobChain(env, url.origin, jobId, ctx).catch((e) => {
-            logError(env, 'runall.advance_failed', e, { jobId });
-          })
-        );
-        return json({ accepted: true, jobId }, 202);
+        const job = await advanceRunAllJob(env, url.origin, jobId, ctx);
+        if (!job) return json({ accepted: false, busy: true }, 202);
+        return json(job);
       }
 
       if (path.startsWith('/api/jobs/') && method === 'GET') {
@@ -18128,15 +18187,8 @@ export default {
         } catch {
           return json({ error: '任务记录损坏' }, 500);
         }
-        // 每次轮询都顺手推进下一小步：任务内部有 KV 租约锁，同一时刻只会有一个步骤在跑，
-        // 正在跑的步骤返回前不会重复执行；跑完/出错的任务直接返回快照。
-        if (job && job.status === 'running') {
-          ctx.waitUntil(
-            advanceRunAllJob(env, url.origin, jobId, ctx).catch((e) => {
-              logError(env, 'runall.advance_failed', e, { jobId });
-            })
-          );
-        }
+        // 纯只读快照：刷新页面、开多个标签页、关掉页面都不会创建任务或影响推进；
+        // 推进由 /api/run-all 的 waitUntil 驱动循环与恢复 Cron 负责。
         return json(job);
       }
 
@@ -18319,13 +18371,35 @@ export default {
     }
   },
 
-  /** Cloudflare Cron Trigger：按 cron 选择平台，和 /api/run-all、/cron 共用同一套分步任务（每步 ~20s + 自请求续跑） */
+  /**
+   * Cloudflare Cron Trigger：
+   * - 与 CRON_RESUME_EXPR（默认每 2 分钟）匹配的恢复型 Cron：不创建新签到任务，
+   *   只把仍在 running 的活动任务（页面触发或外部 /cron 触发的）在本次 scheduled 墙钟内继续推进；
+   * - 其余 Cron 按 CRON_PLATFORMS 映射选择平台，创建/合并任务后在 scheduled 主体内循环推进，
+   *   没跑完的留给下一次恢复 Cron 接着跑。
+   */
   async scheduled(event, env, ctx) {
     const cron = String(event?.cron || '');
     ctx.waitUntil((async () => {
       try {
         if (!env || !env.KV) {
           await runCronJob(env, cron, ctx);
+          return;
+        }
+        // 恢复型 Cron：只续跑已有任务，不创建新任务
+        if (cron === CRON_RESUME_EXPR) {
+          const active = String((await env.KV.get(RUN_JOB_ACTIVE_KEY)) || '');
+          if (!active) return;
+          const raw = await env.KV.get('system:job:' + active).catch(() => null);
+          if (!raw) return;
+          let job;
+          try { job = JSON.parse(raw); } catch { return; }
+          if (!job || job.status !== 'running') return;
+          const origin = await resolveSelfOrigin(env);
+          const done = await driveRunAllJob(env, origin, active, ctx, { maxMs: CRON_DRIVE_MAX_MS });
+          if (done && done.status === 'running') {
+            logEvent(env, 'warn', 'cron.resume_pending', { jobId: active, cron });
+          }
           return;
         }
         // CRON_PLATFORMS 映射：null=全部平台；空数组=这条 Cron 什么都不跑（例如给外部调度预留）
@@ -18335,14 +18409,15 @@ export default {
           return;
         }
         const origin = await resolveSelfOrigin(env);
-        const chainOrigin = chainOriginFor(env, origin);
-        if (!chainOrigin) logEvent(env, 'warn', 'cron.no_self_origin', { cron });
         const jobId = await startRunAllJob(env, { force: false, source: 'cron', keys, cron });
         if (!jobId) {
           await runCronJob(env, cron, ctx);
           return;
         }
-        await runCronJobChain(env, chainOrigin, jobId, ctx);
+        const job = await driveRunAllJob(env, origin, jobId, ctx, { maxMs: CRON_DRIVE_MAX_MS });
+        if (job && job.status === 'running') {
+          logEvent(env, 'warn', 'cron.resume_pending', { jobId, cron });
+        }
       } catch (e) {
         logError(env, 'cron.scheduled_failed', e, { cron });
         try {
