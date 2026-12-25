@@ -2,7 +2,7 @@
 
 把五个平台的每日签到搬到云端：**不用开电脑、不用装客户端、不用守时间**。各登录一次把账号托管进去，之后 Worker 自己续期令牌、按时签到。
 
-全部代码在 `worker.js` 一个文件里，没有构建、没有依赖，粘进 Cloudflare 网页控制台就能跑。
+全部运行时代码在 `worker.js` 一个文件里，运行时零依赖，粘进 Cloudflare 网页控制台就能跑（仓库里的 `devDependencies` 只用于本地 lint / 测试 / 部署脚本）。
 
 |        | Trae          | WorkBuddy        | Qoder                 | 豆包 / 豆包工作              | MiniMax Code              |
 | ------ | ------------- | ---------------- | --------------------- | ---------------------- | ------------------------- |
@@ -61,22 +61,23 @@
 | Secret          | `MASTER_KEY_OLD` | （仅轮换期）旧主密钥，可逗号/空白分隔多个；**只用于解密**，迁移完成后删除 |
 | Secret          | `ADMIN_TOKEN` | 你自己定的**页面登录密码**；只在 `/api/ping` 接受，登录后改用 HttpOnly 会话 Cookie |
 | Secret          | `CRON_SECRET` | `/cron` 专用口令，**必填**（不再回退 `ADMIN_TOKEN`）        |
-| Secret          | `INTERNAL_SECRET` | （建议配置）模块间自请求口令，**只用于 `/<platform>/api/run-one` 与 `/api/run-batch`**；Worker 用它签发 60 秒、绑定方法/路径的 HMAC 令牌，网络上不再传口令明文。不配时自动改用 `SESSION_SECRET` / `ADMIN_TOKEN` 签名，仍会走分片自请求 |
+| Secret          | `INTERNAL_SECRET` | （建议配置）内部自请求口令，用于签发 `/<platform>/api/run-one`、`/api/run-batch` 以及 `/api/jobs/<id>/advance` 的短时 HMAC 令牌（绑定方法/路径/目标 origin/请求体摘要，分片令牌 TTL 30 秒），网络上不再传口令明文。不配时自动改用 `SESSION_SECRET` / `ADMIN_TOKEN` 签名 |
 | Secret          | `SESSION_SECRET` | （可选）会话 Cookie 签名密钥；不配时用 `ADMIN_TOKEN`，换密码即让所有旧会话失效 |
 | Variable        | `WORKER_URL`  | （可选）部署后的完整地址，如 `https://signin-all.xxx.workers.dev`；用于 Cron 续跑和通知。已绑定 `SELF` 时不再是必需项（登录控制台后也会自动记住站点 origin 并每天续期） |
-| Service Binding | `SELF`        | **（远程必配，wrangler.jsonc 已内置）** 指向自身的 Service Binding。Cloudflare 默认禁止 Worker 用公网 `fetch()` 访问自身（1042），分片自请求和分步任务续跑必须走 `SELF` 绑定；配了之后自请求不经过公网、不受同 zone 路由 / WAF 影响，也不消耗外部子请求额度。`wrangler.jsonc` 已写 `"services": [{"binding": "SELF", "service": "workbuddy-trae-checkin"}]`，改了 Worker `name` 要同步改这里；`/api/version` 的 `selfRequest.binding` 可确认是否生效 |
+| Service Binding | `SELF`        | **（远程必配，wrangler.jsonc 已内置）** 指向自身的 Service Binding。Cloudflare 默认禁止 Worker 用公网 `fetch()` 访问自身（1042），批量签到的分片自请求必须走 `SELF` 绑定；配了之后自请求不经过公网、不受同 zone 路由 / WAF / Access 影响，但**仍计入 Worker 子请求配额与调用次数上限（单请求最多 32 次 Worker 调用）**，消耗的不是公网出网回环流量。分步任务本身由驱动循环 + 恢复型 Cron 推进，不再通过自请求接力。`wrangler.jsonc` 已写 `"services": [{"binding": "SELF", "service": "workbuddy-trae-checkin"}]`，改了 Worker `name` 要同步改这里；`/api/version` 的 `selfRequest.binding` 可确认是否生效 |
 | Variable        | `QQ_DAILY_LIMIT` | （可选）QQ 主动消息每日上限，默认 3 |
 | Variable        | `RUN_BUDGET_MS` | （可选）单次批量运行的时间预算，默认 240000（4 分钟），到点后剩余账号留到下一轮；分步任务每步的预算由 `JOB_STEP_BUDGET_MS` 控制 |
 | Variable        | `JOB_STEP_BUDGET_MS` | （可选）分步任务每一步的时间预算，默认 20000（20 秒），可设 5000~25000；Cloudflare 在 HTTP 响应后的 `waitUntil` 只有约 30 秒，单步不宜过大，账号很多时会自动多走几步 |
 | Variable        | `RUN_BATCH_SIZE` | （可选）每个分片自请求处理几个账号，默认 6（Trae 默认 4，因为它每账号要打 5~8 个上游请求）；账号重试多、上游慢时可调小，避免单次调用子请求触顶 |
-| Variable        | `CRON_PLATFORMS` | （可选）Cron → 平台映射，JSON 形如 `{"20 2 * * *":["qoder"]}`；只有列出的 Cron 才限定平台，没列到的跑全部平台。不配置时回退到「`20 2 * * *` 只跑 Qoder」的历史规则，改了 Cron 表达式却没配它会导致所有平台全跑。`/api/version` 会回显当前映射 |
+| Variable        | `CRON_PLATFORMS` | （可选）Cron → 平台映射，JSON 形如 `{"20 2 * * *":["qoder"]}`；只有列出的 Cron 才限定平台，没列到的跑全部平台。不配置时回退到「`20 2 * * *` 只跑 Qoder」的历史规则，改了 Cron 表达式却没配它会导致所有平台全跑。**恢复型 Cron `*/2 * * * *` 由代码单独识别（只推进未完成任务，不建新任务），不要写进这个映射**。`/api/version` 会回显当前映射 |
 | Variable        | `MINIMAX_DESKTOP_VERSION` | （可选）MiniMax Code 客户端版本号，参与签到请求的查询串与签到签名；默认 `3.1.19`，客户端升级导致接口不认时改这里 |
 | Variable        | `RUN_BATCH_SIZE_BY_PLATFORM` | （可选）按平台覆盖分片大小，JSON 形如 `{"trae":4,"wb":8}`，优先于 `RUN_BATCH_SIZE` |
 | Variable        | `LOG_LEVEL` | （可选）结构化日志级别：`debug` / `info` / `warn` / `error` / `silent`，默认 `info`；`silent` 关闭 |
-
-> 安全提示：`wrangler.jsonc` 里的 `LOGIN_LIMITER` 边缘限流**生产环境请保留并绑定**；仅靠 KV 最终一致计数无法完全阻止跨边缘并发猜密码。需要第二因子时，可以在 Cloudflare 控制台给该 Worker 域名套一层 **Cloudflare Access**（零代码改动），或只在可信网络中暴露控制台。
+| Variable        | `BACKUP_KDF_ITERATIONS` | （可选）加密备份导出的 PBKDF2 迭代次数，默认 60,000，钳制在 10,000–100,000（免费版 10ms CPU 下再高易 1102）；导入端兼容最高 2,000,000 次的备份（属已登录可信入口） |
 | Analytics Engine 绑定 | `METRICS` | （可选）运行指标数据集；不绑定自动关闭，见「运行指标」 |
 | Rate Limiting 绑定 | `LOGIN_LIMITER` | （可选，推荐）登录边缘限流，按 IP 计数；`wrangler.jsonc` 已给出 10 次/60 秒示例，不配时自动退回 KV 限流 |
+
+> 安全提示：`wrangler.jsonc` 里的 `LOGIN_LIMITER` 边缘限流**生产环境请保留并绑定**；仅靠 KV 最终一致计数无法完全阻止跨边缘并发猜密码。需要第二因子时，可以在 Cloudflare 控制台给该 Worker 域名套一层 **Cloudflare Access**（零代码改动），或只在可信网络中暴露控制台；套了 Access 后批量签到的分片自请求必须绑定 `SELF`（`global_fetch_strictly_public` 只放行公网回环，绕不过 Access）。
 
 > 当前仓库还提供 `wrangler.jsonc` / `.dev.vars.example`：本地开发执行 `cp .dev.vars.example .dev.vars`（Windows 用 `Copy-Item`），把 `wrangler.jsonc` 里的 KV `id` 换成自己的命名空间 ID，然后 `npm run dev`。生产密钥仍建议用 `wrangler secret put` 或控制台 Secret。
 >
@@ -118,13 +119,13 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 > 轮换期间请尽量不要同时跑「全部签到」。如果某条记录显示 `failed`，保留 `MASTER_KEY_OLD`，排查后再执行一次迁移即可（迁移是幂等的，已用新密钥的记录会跳过）。
 
 
-> 命令行部署（推荐，配置可版本化）：`npm install` → `npx wrangler kv namespace create KV` → 把返回的 id 填进 `wrangler.jsonc` → `npx wrangler secret put MASTER_KEY`（ADMIN_TOKEN / CRON_SECRET / INTERNAL_SECRET / SESSION_SECRET 同理）→ `npx wrangler deploy`。`wrangler.jsonc` 已内置指向自身的 `SELF` Service Binding；**全新账号首次部署**如果 wrangler 提示找不到 service `workbuddy-trae-checkin`，先临时删掉 `services` 段部署一次把 Worker 建出来，再恢复 `services` 重新部署。本地开发用 `.dev.vars.example` 复制成 `.dev.vars` 后 `npm run dev`（本地没有 `SELF` 绑定，会自动退回公网回环，Miniflare 支持这种自请求）。
+> 命令行部署（推荐，配置可版本化）：`npm install` → `npx wrangler kv namespace create KV` → **把返回的 id 替换掉 `wrangler.jsonc` 里的全 0 占位符**（忘记替换会部署失败或绑不上命名空间）→ `npx wrangler secret put MASTER_KEY`（ADMIN_TOKEN / CRON_SECRET / INTERNAL_SECRET / SESSION_SECRET 同理）→ `npx wrangler deploy`。`wrangler.jsonc` 已内置指向自身的 `SELF` Service Binding；**全新账号首次部署**如果 wrangler 提示找不到 service `workbuddy-trae-checkin`，先临时删掉 `services` 段部署一次把 Worker 建出来，再恢复 `services` 重新部署。本地开发用 `.dev.vars.example` 复制成 `.dev.vars` 后 `npm run dev`（本地没有 `SELF` 绑定，会自动退回公网回环，Miniflare 支持这种自请求）。
 
 > 控制面板粘贴代码部署（不走 wrangler，`wrangler.jsonc` 不生效）：把最新 `worker.js` 粘进 **Workers & Pages → 你的 Worker → 编辑代码 → 部署**，然后到 **设置（Settings）→ 绑定（Bindings）→ 添加 → 服务绑定（Service Binding）**：变量名（Variable name）填 `SELF`，服务（Service）选**当前这个 Worker 自己**，保存后点一次**部署**。面板的 Compatibility flags 是下拉白名单，搜不到 `global_fetch_strictly_public`，所以远程部署以 `SELF` 绑定为准。
-> 如果服务绑定下拉里选不到自己：新建一个 4 行的中转 Worker（如 `self-relay`，代码 `export default { async fetch(request, env) { return env.MAIN.fetch(request); } };`）→ 给 `self-relay` 加服务绑定 `MAIN` 指向主 Worker → 回主 Worker 加服务绑定 `SELF` 指向 `self-relay`，保存部署即可，效果与自绑定相同且不需要兼容开关。
+> 如果服务绑定下拉里选不到自己：可以新建一个 4 行的中转 Worker（如 `self-relay`，代码 `export default { async fetch(request, env) { return env.MAIN.fetch(request); } };`）→ 给 `self-relay` 加服务绑定 `MAIN` 指向主 Worker → 回主 Worker 加服务绑定 `SELF` 指向 `self-relay`。注意中转会多一次 Worker 调用与子请求跳转（仍计入配额），且**必须关闭 `self-relay` 的公网路由 / 不要给它绑定自定义域名或 workers.dev 路由**，否则它的公网地址可能绕过主域名的 Access / WAF；能直连自身 Service Binding 时优先直连。
 > 配好后刷新 `/api/version`，`selfRequest.binding` 应为 `true` 且 `warnings` 里没有未绑 `SELF` 的提示。
 
-1. **Settings → Triggers → Cron Triggers** 加一条：`10 0 * * *`（北京 08:10）；建议再加 `40 0 * * *`（北京 08:40，失败账号自动补跑）；想给 Qoder 补一轮，再加 `20 2 * * *`（北京 10:20，只跑 Qoder）
+1. **Settings → Triggers → Cron Triggers** 加一条：`10 0 * * *`（北京 08:10）；建议再加 `40 0 * * *`（北京 08:40，失败账号自动补跑）；想给 Qoder 补一轮，再加 `20 2 * * *`（北京 10:20，只跑 Qoder）；建议再加恢复型 `*/2 * * * *`（每 2 分钟只把仍未 running 的分步任务继续推进，不会新建签到任务；`wrangler.jsonc` 已内置这 4 条，手动配置时需自行加上）
 
 ---
 
@@ -170,7 +171,7 @@ WorkBuddy 国际版从客户端 **v5.12.5** 起上线「签到领积分」，旧
 | 备注 | 可选，留空自动生成 |
 | `X-User-Id` | 账号唯一 UID，抓包请求头中的 `X-User-Id` |
 | `X-Refresh-Token` | 长期离线刷新令牌，有效期约 300 天，请勿泄露 |
-| 域名（可选） | 默认 `www.workbuddy.ai`；仅支持公网 HTTPS 主机名，填了会优先使用并保存 |
+| 域名（可选） | 默认 `www.workbuddy.ai`；只接受官方域名后缀下的公网 HTTPS 主机名（`workbuddy.ai` / `workbuddy.cn` / `tencent.com` / `codebuddy.cn` / `codebuddy.ai`），填了会优先使用并保存 |
 
 抓包步骤（ProxyPin / Charles / Fiddler 均适用）：
 
@@ -323,8 +324,8 @@ pwsh ./scripts/import-workbuddy-intl.ps1 -WorkerUrl https://signin-all.xxx.worke
 顶栏「备份」打开加密备份窗口：
 
 - **导出**：输入至少 12 个字符、且包含两类字符（字母 / 数字 / 符号）的备份口令，或点「随机生成」拿一个 24 位随机口令，下载 `signin-backup-YYYY-MM-DD.json`。文件包含完整账号凭据，但整体用 PBKDF2-SHA256 + AES-GCM 加密，响应里不会出现明文令牌/Cookie。
-- **导入**：选择备份文件、输入同一口令。会先做一次**只读预览**（将新增 / 覆盖 / 跳过 / 失败各多少），确认后才分批写入；每批 20 条，前端按游标循环，避免单次调用超过 KV 操作数上限。导入走各平台自己的写入路径，metadata 与去重索引一起写；**已被删除的账号不会被导入复活**。重复导入同一份备份是幂等的。备份不依赖 `MASTER_KEY`，可以导入到另一套部署。历史备份（8 位口令）仍然可以导入。
-- KDF 迭代次数默认 60,000：免费版每次调用只有 10ms CPU，再高会直接报 1102。付费版可以用环境变量 `BACKUP_KDF_ITERATIONS` 上调，上限 100,000（导入端按同一上限校验，超过会被拒绝而不是真的去跑）。
+- **导入**：选择备份文件、输入同一口令（至少 6 个字符，历史 8 位口令备份仍可导入）。会先做一次**只读预览**（将新增 / 覆盖 / 跳过 / 失败各多少），确认后才分批写入；每批 20 条，前端按游标循环，避免单次调用超过 KV 操作数上限。首批解密后服务端会把明文包用服务端密钥加密暂存 15 分钟，后续批次只带 `importId`，不再重复上传整包与重复 PBKDF2。导入在**账号锁内合并**（`kit.importAccount`）：凭证字段以备份为准，本地较新的运行状态 / 积分 / 备注 / 启停状态默认保留，metadata 与去重索引一起写；**被删除（tombstone）的账号默认跳过不复活**，显式传 `allowRestoreDeleted:true` 才会清墓碑恢复；显式传 `overwriteMeta:true` 才用备份覆盖元信息。重复导入同一份备份是幂等的。备份不依赖 `MASTER_KEY`，可以导入到另一套部署。
+- KDF 迭代次数：导出默认 60,000（免费版每次调用只有 10ms CPU，再高易 1102），可配置上限 100,000；导入端放宽到 2,000,000（兼容更高迭代次数的备份，超过仍拒绝；属已登录可信入口）。
 - 口令丢了备份无法恢复；备份文件也不要在不受信任的地方保存。
 
 
@@ -343,43 +344,44 @@ pwsh ./scripts/import-workbuddy-intl.ps1 -WorkerUrl https://signin-all.xxx.worke
 「积分统计」标签页把每次签到的结果按天记下来，纯前端 SVG 画图，不引任何图表库：
 
 - **KPI**：今日、区间合计、日均、最佳单日、连续签到、成功率
-- **趋势图**：近 7 / 30 / 90 天，按平台堆叠的柱状图，鼠标悬停看当天明细
+- **趋势图**：近 7 / 15 / 30 天（后端强制钳制 1–30 天），按平台堆叠的柱状图，鼠标悬停看当天明细
 - **平台占比**：环形图，区间内五个平台各占多少
 - **账号排行**：谁领得最多、成功/失败天数
 - **导出 CSV**：把逐日数据下载下来，自己再做透视；列跟随图例筛选，筛了哪个平台就只导出哪个平台
 
-统计只读 KV 里的 `<platform>:stat:YYYY-MM-DD` 按天记录（旧版的 `<platform>:stat:YYYY-MM` 整月键仍兼容读取），**不会额外调用平台接口**，所以打开统计页不消耗签到配额，也不会触发风控。记录里只有状态、到账、余额、备注，不含任何令牌。
+统计只读 KV 里的 `<platform>:stat:YYYY-MM-DD` 按天记录、跨平台每日聚合 `stat:all:YYYY-MM-DD`（最近 3 天还会比对分平台日键按 `__at` 取新）、锁冲突 delta `<platform>:statd:*`（合并成功后清理）以及旧版 `<platform>:stat:YYYY-MM` 整月键，**不会额外调用平台接口**，所以打开统计页不消耗签到配额，也不会触发风控。记录里只有状态、到账、余额、备注，不含任何令牌。部分键读取失败时结果会标 `partial` 并附 `warning`，且不会写入 2 分钟缓存。
 
 > 「已签但没有新增到账」记 0 分，所以趋势图反映的是**实际到手**，不是「签了几次」。
 
 ### 数据与安全边界（需要知晓）
 
 - **账号令牌是加密的**（AES-GCM，密文与 KV key 绑定，包括国际版导入的 `X-Refresh-Token` 与轮换后的令牌）；但列表用的 KV metadata 里保存了备注、状态、余额、错误摘要等公开字段，方便免解密渲染。不要把令牌粘进备注，也不要把错误摘要当敏感信息处理。
-- **旧版 v1 密文仍可读取**，打开列表时会在账号锁内把旧记录渐进迁移为带 AAD 的 v2，并补全 metadata（每次最多 10 条，剩下的下次继续）。迁移在锁内重读后写回，不会覆盖并发签到刚更新的令牌。
+- **旧版 v1 密文仍可读取**，打开列表时会在账号锁内把旧记录渐进迁移为带 AAD 的 v2，并补全 metadata：单次最多解密 20 条旧记录（配置了 `MASTER_KEY_OLD` 时自动降为 8 条），实际重写迁移每次最多 10 条（轮换期 5 条），超出部分先标记 pending 隐藏、下次打开列表继续。迁移在锁内重读后写回，不会覆盖并发签到刚更新的令牌。
 - **退出登录是全局吊销**：所有设备/浏览器的会话都会失效；isolate 缓存 15 秒，叠加 KV 跨边缘传播最坏约 1 分钟内全边缘生效。
 - **Bark 服务器只做字面量私网校验**，没有解析 DNS。公网域名解析到内网属于已知限制；Bark 地址只有管理员能配置。
 - **更换 `MASTER_KEY` 必须走轮换流程**：先把旧密钥写入 `MASTER_KEY_OLD`，部署新密钥后用 `/api/maintenance/rekey` 迁移，确认全部成功再删除旧密钥；直接替换会导致旧账号记录无法解密。
 
 ### 免费版 CPU 与账号规模
 
-Workers 免费版每次调用只有 **10ms CPU 时间**（网络等待不计），付费版默认 30 秒。本工具的 CPU 主要花在：Trae 设备签名的 ECDSA（私钥导入已缓存）、首次列表把旧 v1 记录迁移为 v2（每次最多 10 条）、180 天统计聚合、以及账号/令牌的加解密。
+Workers 免费版每次调用只有 **10ms CPU 时间**（网络等待不计），付费版默认 30 秒。本工具的 CPU 主要花在：Trae 设备签名的 ECDSA（私钥导入已缓存）、首次列表把旧 v1 记录迁移为 v2（每轮最多解密 20 条、重写 10 条，轮换期 8/5 条）、30 天统计聚合、以及账号/令牌的加解密。
 
-账号少、只做日常签到时免费版通常够用；账号多、首次打开列表触发迁移、频繁强制重签或查看 180 天统计时更容易触顶。遇到 `1102 Worker exceeded CPU time limit` 时，可以升级 Workers Paid，或先把 `RUN_BATCH_SIZE` 调小（如 4）、统计只看 30 天、分几轮完成迁移。
+账号少、只做日常签到时免费版通常够用；账号多、首次打开列表触发迁移、频繁强制重签或查看 30 天统计时更容易触顶。遇到 `1102 Worker exceeded CPU time limit` 时，可以升级 Workers Paid，或先把 `RUN_BATCH_SIZE` 调小（如 4）、统计只看 7 天、分几轮完成迁移。
 
 #### 账号规模与免费版配额对照
 
-| 账号数（每平台） | 每日 KV 写 | 每日 KV 读 | 子请求峰值 | 免费版结论 |
+| 账号数（每平台） | 每日 KV 写（估算） | 每日 KV 读（估算） | 单次调用子请求峰值 | 免费版结论 |
 | :---: | :---: | :---: | :---: | --- |
-| ≤ 20 | ≈ 100 | ≈ 300 | ≈ 36 | ✅ 宽裕 |
-| 21–50 | ≈ 250 | ≈ 700 | ≈ 50 | ✅ 正常（接近子请求上限） |
-| 51–100 | ≈ 500 | ≈ 1,400 | ≈ 50（分片） | ⚠️ 写配额已用一半，建议按需升级 |
-| 101–190 | ≈ 950 | ≈ 2,700 | ≈ 50（分片） | ⚠️ 接近 1,000 次写/天上限，强烈建议 Workers Paid |
-| > 190 | > 1,000 | > 3,000 | ≈ 50（分片） | ❌ 超出免费版 KV 配额 |
+| ≤ 20 | ≈ 160–220 | ≈ 400–700 | ≈ 30–45 | ✅ 宽裕 |
+| 21–50 | ≈ 350–500 | ≈ 1,000–1,600 | ≈ 50（分片） | ⚠️ 写配额接近一半，建议按需升级 |
+| 51–100 | ≈ 700–950 | ≈ 2,000–3,000 | ≈ 50（分片） | ⚠️ 接近 1,000 写/天上限，建议 Workers Paid |
+| 101–190 | ≈ 1,000+ | ≈ 3,500+ | ≈ 50（分片） | ❌ 超出免费版 KV 写配额 |
+| > 190 | > 1,000 | > 4,000 | ≈ 50（分片） | ❌ 必须 Workers Paid |
 
 说明：
-- **KV 写**：每账号每天约 5 次（Qoder 约 7 次），固定开销约 57 次/天（统计 + Cron 状态）。
-- **KV 读**：每次列表加载约 7 次 + 统计请求；统计页 90 天约 385 次操作。
-- **子请求峰值**：Worker 单次调用上限 50 个子请求；分片机制保证每个分片内不超限，超出分片的账号进入 `ignoredIds` 由下一轮处理。
+- **KV 写**：每账号每天约 7 次（签到结果与令牌落盘 + 日统计桶 + `stat:all` 聚合 + 月度成功位图，Qoder 略多）；`recordStats` 已做幂等比对，无变化不写 KV。批量启停约 10 次 KV 操作/账号（一次性操作，已改为游标分批）。
+- **固定开销**：每次分步任务每步都有锁、任务快照、统计与通知 pending 的读写，一个 10 步任务累计固定写可达数百次；`/api/jobs/<id>` 轮询只读快照。Cron 3 条 + 每 2 分钟恢复型 Cron 只在有未完成任务时才写 KV。
+- **KV 读与其它每日配额**：每次列表加载（metadata 已就绪、无冷缓存）约 7 次读 + 1 次 `list`；统计页 30 天约 150–200 次操作（并发上限 5）。免费版每天还有 **1,000 次 `delete` 与 1,000 次 `list`** 上限，同一键 **每秒最多 1 次写**（超出会重试等待，账号锁与统计锁已尽量错开）。
+- **子请求与调用次数**：单次 invocation 外部子请求 50 次、Worker 调用最多 32 次（`SELF` 分片也计入）；分片预算不足时剩余账号标 `busy` 留到下一轮，不靠 `ignoredIds`（`/api/run-batch` 只用它交还未处理的多余 ID）。本地兜底会按剩余外部子请求预算截断本分片账号数，超出部分同样留到下一轮。
 - **免费版 KV 配额**：1,000 次写/天，100,000 次读/天。写配额是主要瓶颈。
 
 ### 运行日志
@@ -420,12 +422,14 @@ ORDER BY n DESC
 >
 > 现在三种入口（`/api/run-all`、外部 `/cron`、Cloudflare Cron Trigger）统一走**分步任务**：
 > - 任务状态存 KV（`system:job:<id>`），每一步最多约 20 秒（`JOB_STEP_BUDGET_MS` 可调），到点就把没跑完的账号干净地标成「留到下一轮」，不会误记失败；
-> - 控制台点「全部签到」后，前端每 2 秒轮询 `/api/jobs/<id>` 的同时驱动下一步；
-> - `/cron` 与 Cloudflare Cron 不依赖前端：每一步跑完若任务未完成，会签一枚内部令牌自请求 `/api/jobs/<id>/advance` 续跑下一步，直到所有启用账号都有最终结果，才写 `system:cron:last` 并只发一次通知；
+> - 创建任务后由服务端**驱动循环**在本次 `waitUntil` 内连续推进多步（`/api/run-all` 最多约 25 秒，Cron 最多 4 分钟）；控制台前端每 2 秒只读轮询 `/api/jobs/<id>` 快照，**不承担推进职责**，刷新/关页都不影响任务；
+> - 若本次调用结束时任务仍未完成（仍为 `running`），由 `*/2 * * * *` **恢复型 Cron** 继续推进已有 active 任务（不新建任务、不写 `cron:last`）；`GET /api/jobs/<id>` 只读，`POST /api/jobs/<id>/advance` 供运维/调试手动推进一步；
+> - 定稿时逐个平台核对：已完成平台写结果，未获得执行机会的平台明确记为 `incomplete/error`，整体未完整时 `job.status='partial'`、`result.partial=true`、`result.missing` 列出缺失平台并附 `warning`，`system:cron:last.ok` 为 `false`（不再假成功）；通知先写 `notify:pending` 标记再尝试发送（6 秒超时），失败或被截断由后续 GET/advance 幂等补发；
 > - 每一步会按步号轮换优先平台（避免固定顺序下后面的平台总被截断）；当天已经失败过的账号排在最后单独成片，不会再堵住其它账号；
+> - 分片自请求（`SELF`）负责把账号拆分到独立 invocation 配额，账号锁始终保留；分片自记统计，父任务再幂等汇总；平台自请求通道不可用按平台/错误类型记录，本地兜底按剩余外部子请求预算截断账号数；
 > - WorkBuddy 国际版改为先落盘「已签」再并行查余额（余额查询最多 8 秒、不重试、受本轮截止时间约束），查余额卡住不会再把签到结果拖没。
 >
-> 自请求续跑需要能访问到自身：**远程部署必须绑定 `SELF`**（`wrangler.jsonc` 已内置），它不经过公网、不受 1042 / 同 zone 路由限制。未绑定时会退化为公网回环 `fetch(origin + path)`，Cloudflare 会以 1042 拒绝（`/api/version` 的 `selfRequest.binding=false` 与 `warnings` 会提示），系统仍能跑但每次 invocation 只会在本地接住 1 个分片、其余留到下一轮。登录控制台后也会自动记住站点 origin 作为 `WORKER_URL` 的兜底。
+> 分片自请求需要能访问到自身：**远程部署必须绑定 `SELF`**（`wrangler.jsonc` 已内置），它不经过公网、不受 1042 / 同 zone 路由 / Access 影响，但仍计入 Worker 子请求与调用次数配额。未绑定时会退化为公网回环 `fetch(origin + path)`，Cloudflare 会以 1042 拒绝（`/api/version` 的 `selfRequest.binding=false` 与 `warnings` 会提示），系统仍能跑但每次 invocation 只会在本地接住 1 个分片（且按预算截断后继续减少），其余留到下一轮。登录控制台后也会自动记住站点 origin 作为 `WORKER_URL` 的兜底。
 
 ### 方式一：Cloudflare 自带的 Cron（推荐）
 
@@ -436,6 +440,7 @@ Cloudflare 的 Cron **只认 UTC**：
 | 必设 | `10 0 * * *` | 08:10 | 五个平台各跑一遍 |
 | 建议 | `40 0 * * *` | 08:40 | 失败账号自动补跑一轮（已签的跳过） |
 | 可选 | `20 2 * * *` | 10:20 | 只补 Qoder（它的活动 10:00 后才下发） |
+| 建议 | `*/2 * * * *` | 每 2 分钟 | 恢复型：只推进仍未完成的分步任务，不创建新任务（不要写进 `CRON_PLATFORMS`） |
 
 配置位置：Cloudflare 控制台 → Workers → 你的 Worker → **Settings → Triggers → Cron Triggers → Add**。
 
@@ -466,9 +471,9 @@ curl -X POST https://你的域名/cron \
 
 `?key=` 查询参数不再支持（会被拒绝）。如果调度器只能填 URL，请改用能自定义请求头的方案，或让脚本代为调用。
 
-`/cron` 是**异步**的：鉴权通过后立即返回 `202 {"accepted":true}`，签到在后台按分步任务继续跑（外部调度器普遍 30~60 秒超时，同步等待会先断开）。每步约 20 秒，没跑完会用自请求继续下一步，直到所有账号都有结果。结果写进 `system:cron:last`，可以在控制台的统计页或 `GET /api/version` 的 `lastCron` 里查看。
+`/cron` 是**异步**的：鉴权通过后立即返回 `202 {"accepted":true}`，签到在后台按分步任务继续跑（外部调度器普遍 30~60 秒超时，同步等待会先断开）。每步约 20 秒，由本次请求的驱动循环（最多 4 分钟）连续推进；仍未完成时由 `*/2 * * * *` 恢复型 Cron 继续推进，直到所有平台都得到最终结果（或明确标为 missing/error）才写 `system:cron:last`（`ok` 仅在完整完成且无失败账号时为 `true`）。结果可以在控制台的统计页或 `GET /api/version` 的 `lastCron` 里查看。
 
-> 没有配置 `WORKER_URL`、也没绑定 `SELF`、且管理员从未登录过控制台时学不到站点 origin，无法自请求续跑：这一次调用只跑完第一步（已签账号正常落盘），剩下的账号留到下一次 `/cron` 调用继续（15 分钟内的重复触发会复用同一个未完成任务）。所以外部调度器场景请务必配置 `WORKER_URL` 或 `SELF`，或先登录一次控制台。
+> 没有配置 `WORKER_URL`、也没绑定 `SELF`、且管理员从未登录过控制台时学不到站点 origin：分片自请求不可用，本次调用只会在本地兜底处理少量账号，剩下的账号留到下一次 `/cron` 调用或恢复型 Cron 继续。所以外部调度器场景请务必配置 `WORKER_URL` 或 `SELF`，或先登录一次控制台。
 
 #### 3. 接到各个调度器上
 
@@ -512,7 +517,7 @@ schtasks /Create /SC DAILY /ST 08:10 /TN "签到" /TR "powershell -NoProfile -Ex
 #### 5. 几个注意点
 
 - **不会重复加分**：签到接口是幂等的，多调几次只是多跑几遍流程，已经领过的会显示「今日已签」。
-- **同一次调用会并行跑五个平台（并发 2）**，每一步约 20 秒，账号多时自动分多步跑完；外部调度器拿到 202 就可以断开，不需要等签到结束。
+- **同一次调用会并行跑五个平台（并发 2）**，每一步约 20 秒，账号多时自动分多步跑完（同一次请求最多推进约 4 分钟，之后交给恢复型 Cron）；外部调度器拿到 202 就可以断开，不需要等签到结束。
 - **口令错了返回 401** `{"error":"口令不对"}`；没配任何口令返回 500。
 - **`/cron` 走的是 `force=false`**：账号在冷却期内、或今天已签，会直接跳过，不会硬刷接口。想强制重试用控制台的「强制重签」按钮（它带 `force=1`），或调 `POST /trae/api/run?force=1`（`/wb/`、`/qoder/` 同理）。
 
@@ -597,7 +602,7 @@ UI 保存的配置优先于环境变量；密钥类字段在 UI 中只显示“�
 | 一直没动静                                  | 检查 cron 是否配了，注意填的是 UTC                    |
 | 令牌失效                                   | 改过密码或在别处登出，删掉账号重新添加                       |
 | 统计页是空的                                 | 统计从这一版才开始记，之前的签到补不回来；跑一次签到就有数据            |
-| 批量签到每次只成功 2~3 个、提示「分片自请求不可用」，或报 `Too many subrequests` | 远程没有可用的自请求通道：以前 `wrangler.jsonc` 没绑 `SELF`，分片自请求走公网回环被 Cloudflare 1042 拒绝，退化成父调用本地跑分片、很快打满 50 子请求，还会把正常账号误记成「签到失败」。本版已在 `wrangler.jsonc` 内置 `SELF` Service Binding + `global_fetch_strictly_public`；**重新部署后**看 `/api/version` 的 `selfRequest.binding` 应为 `true`，账号上旧的「子请求超限」失败状态点一次「立即签到」即可刷新 |
+| 批量签到每次只成功 2~3 个、提示「分片自请求不可用」，或报 `Too many subrequests` | 远程没有可用的自请求通道：以前 `wrangler.jsonc` 没绑 `SELF`，分片自请求走公网回环被 Cloudflare 1042 拒绝，退化成父调用本地跑分片、很快打满 50 子请求，还会把正常账号误记成「签到失败」。本版已在 `wrangler.jsonc` 内置 `SELF` Service Binding + `global_fetch_strictly_public`（开了 Access 时必须用 `SELF`）；**重新部署后**看 `/api/version` 的 `selfRequest.binding` 应为 `true`，账号上旧的「子请求超限」失败状态点一次「立即签到」即可刷新 |
 | 报 `1102 Worker exceeded CPU time limit`      | 免费版单次只有 10ms CPU；升级 Workers Paid，或调小 `RUN_BATCH_SIZE`、统计改看 30 天，见「免费版 CPU 与账号规模」 |
 | 国际版账号一直「无可领」                           | 国际版活动按账号灰度开放，接口返回空就是没活动，不是脚本失败            |
 | WorkBuddy 国际版一直显示「无活动」                  | 状态接口返回 `active=false`（客户端未升级到 5.12.5 / 活动未对该账号开放），不会提交签到；升级客户端或等待下一轮 |
@@ -640,9 +645,11 @@ npm run lint              # eslint worker.js tests + 页面 JS 独立 ESLint
 npm run dev               # wrangler dev（需要先准备 .dev.vars）
 ```
 
-`.github/workflows/test.yml` 会在 Node 22/24 上跑 `node --check`、`npm run lint`、`npm test`，并单独跑一个 Playwright E2E job。页面 JS 仍是模板字符串，但 `scripts/lint-page.mjs` 会先把它落盘再用 `eslint.page.config.mjs` 检查重复声明、`const` 重赋值、重复键等历史白屏根因。
+`.github/workflows/test.yml` 会在 Node 22/24 上跑 `node --check`、`npm audit`（high+，官方 registry，不阻塞）、`npm run lint`、`npm run test:coverage`、`npm run test:integration`、`npm run check:bundle`，并单独跑一个 Playwright E2E job；`.github/dependabot.yml` 每周检查 npm devDependencies 与 GitHub Actions 版本。页面 JS 仍是模板字符串，但 `scripts/lint-page.mjs` 会先把它落盘再用 `eslint.page.config.mjs` 检查重复声明、`const` 重赋值、重复键与未使用变量（warn）等历史白屏根因；后端 eslint 的 `no-unused-vars` 已启用 `args: after-used`。
 
-E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML` / `PAGE_CSS` / `PAGE_JS` 端出来，所有 `/api/*` 由用例 mock。覆盖登录、21 个账号的分页、搜索、启停 switch、行菜单改名/删除、单账号/平台签到、通知弹窗和统计页；失败时保留截图与 trace。
+E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML` / `PAGE_CSS` / `PAGE_JS` 端出来，所有 `/api/*` 由用例 mock。覆盖登录、21 个账号的分页、搜索、启停 switch、行菜单改名/删除、单账号/平台签到、通知弹窗、统计页以及桌面端排序下拉框 / 操作列可见性等响应式回归；失败时保留截图与 trace。
+
+> 本地跑集成测试请**不要并行启动两个 `npm run test:integration`** 或同时重复跑同一个 Miniflare 测试文件：Windows 上多个 `workerd.exe` + 回环代理高并发会出现瞬时 `fetch failed` 或清理挂起（测试脚本已加 `--test-timeout`，夹具 `dispose()` 5 秒超时保护）。
 
 集成测试使用 `tests/integration/helpers.mjs` 启动真实 workerd：KV 是 Miniflare 本地命名空间，Worker 对自身 origin 的 fetch 会回环到同一实例，上游请求通过 `outboundService` mock。已覆盖登录/登出/限流、静态资源与 CSP、五平台 list/rename/remove、统计聚合、通知合并与渠道发送、Cron/scheduled、Trae/WB/Qoder/豆包/MiniMax Code 单账号签到、MiniMax 设备码与 MD5 签名、删除并发竞态、SSRF/非法 region 等。测试按领域拆分，不在一个文件里。
 
@@ -650,7 +657,7 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 
 五个平台的账号存储、列表摘要、改名删除、单账号自请求、批量执行、每日统计和模块路由都由同一个 `makePlatformKit` 提供，平台只描述自己的差异项（KV 绑定、HKDF info、签到函数、对外字段）。所以改一次并发/锁/鉴权逻辑，五个平台同时生效，不用再改五遍。
 
-控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存。批量签到按 6 个账号一片（Trae 4 个）发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；自请求通过 `SELF` Service Binding 直达本 Worker（不经过公网）；单账号入口带 KV 锁，降低并发轮换令牌的概率。分片自请求不可用时每次 invocation 最多只在本地兜底 1 个分片，其余账号标 `busy` 留到下一轮，且 invocation 级限制（Too many subrequests / 1102）不会被写成账号失败。
+控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存；`/api/version` 的 `assetsVer` 是 CSS+JS 内容哈希，不用手工改 `BUILD` 也能确认线上资源是否最新。批量签到按 6 个账号一片（Trae 4 个）发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；自请求通过 `SELF` Service Binding 直达本 Worker（不经过公网，但计入子请求与调用次数配额）；账号锁在单账号、分片和导入路径始终保留，降低并发轮换令牌的概率；分片自记统计（幂等去写，无变化不写 KV），父任务统一汇总。分片自请求不可用时每次 invocation 最多只在本地兜底 1 个分片，并按剩余外部子请求预算截断兜底账号数，其余账号标 `busy` 留到下一轮，且 invocation 级限制（Too many subrequests / 1102）不会被写成账号失败。
 
 `/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 只认会话 Cookie；内部 HMAC 令牌只用于 `/<platform>/api/run-one` 与 `/<platform>/api/run-batch`。
 
@@ -666,10 +673,10 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 | `/api/ping` | POST | `ADMIN_TOKEN` 或已有会话 |
 | `/api/session` | GET | 会话 |
 | `/api/logout` | POST | 会话（全局吊销） |
-| `/api/stats?days=7\|30\|90` | GET | 会话 |
-| `/api/run-all` | POST | 会话（返回 202 + `jobId`，前端轮询 `/api/jobs/<id>` 续跑分步任务） |
-| `/api/jobs/<id>` | GET | 会话（读取任务状态；任务运行中时顺手推进下一步） |
-| `/api/jobs/<id>/advance` | POST | 内部 HMAC 令牌（Cron 自请求链续跑用；会话也可调用） |
+| `/api/stats?days=7\|15\|30` | GET | 会话（后端钳制 1–30 天） |
+| `/api/run-all` | POST | 会话（返回 202 + `jobId`，后台驱动循环推进；前端只轮询 `/api/jobs/<id>` 只读快照） |
+| `/api/jobs/<id>` | GET | 会话（纯只读快照；若任务已定稿且通知仍 pending，后台幂等补发一次通知） |
+| `/api/jobs/<id>/advance` | POST | 会话，或内部 HMAC 令牌（`allowInternal`；运维/调试手动推进一步，不再用于自请求链） |
 | `/api/notify` | GET/POST | 会话 |
 | `/api/notify/test` | POST | 会话 |
 | `/api/version` | GET | 会话 |
@@ -680,7 +687,7 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 | `/{platform}/api/run-batch` | POST | 内部 HMAC 令牌（父调用分片用；会话也可调用） |
 | `/{platform}/api/add`、`cookie`、`mode`、`import`（WorkBuddy 国际版令牌导入）、`login/*`（含豆包 `login/qr/start`、`login/qr/poll`、`login/sms/send`、`login/sms/verify`）、`machine*`、`inspect`、`info` | GET/POST | 会话 |
 
-`platform` 取 `trae` / `wb` / `qoder` / `doubao` / `mm`。除 `/health`、`/qq/openid-helper.mjs`、静态资源和 `/cron` 外，所有接口都不接受 `INTERNAL_SECRET` 明文；只有 run-one / run-batch 接受内部 HMAC 令牌。
+`platform` 取 `trae` / `wb` / `qoder` / `doubao` / `mm`。除 `/health`、`/qq/openid-helper.mjs`、静态资源和 `/cron` 外，所有接口都不接受 `INTERNAL_SECRET` 明文；只有 `/{platform}/api/run-one`、`/{platform}/api/run-batch` 与 `/api/jobs/<id>/advance` 接受内部 HMAC 令牌。
 
 ---
 
@@ -706,7 +713,7 @@ curl -c jar -X POST https://你的域名/api/ping \
 curl -b jar https://你的域名/api/version
 ```
 
-返回里的 `build` 是页面版本，`upstream` 是五个平台当前生效的客户端版本，`overrides` 列出各自的覆盖入口。
+返回里的 `build` 是页面版本，`assetsVer` 是 CSS+JS 内容哈希（部署后比对它即可确认前端资源已更新），`upstream` 是五个平台当前生效的客户端版本，`overrides` 列出各自的覆盖入口。
 
 **失效症状对照**（都需要真实账号才能确认，本地单测只覆盖逻辑，不会连上游）：
 

@@ -915,6 +915,9 @@ function makePlatformKit(spec) {
    * 导入或升级后有 N 条旧记录时，一次性全解密很容易吃掉免费版 10ms CPU（1102）。
    */
   const LIST_DECRYPT_CAP = 20;
+  // 轮换期配置了 MASTER_KEY_OLD：旧记录先用新 key 试解失败再逐把旧 key 尝试，CPU 成倍增加，
+  // 自动把单次解密上限从 20 降到 8（宁多分几页渐进迁移，也别撞免费版 10ms CPU 1102）
+  const listDecryptCap = (env) => (masterKeyCandidates(env).length > 1 ? 8 : LIST_DECRYPT_CAP);
 
   /** 只返回未停用的账号；老 metadata 没有 enabled 字段时退回解密确认 */
   async function listEnabledAccounts(env) {
@@ -927,7 +930,7 @@ function makePlatformKit(spec) {
         if (m.metadata.enabled !== false) out.push(m);
         continue;
       }
-      if (decrypted >= LIST_DECRYPT_CAP) {
+      if (decrypted >= listDecryptCap(env)) {
         // 超出上限的旧记录先按「未停用」放行：签到路径会在账号锁内重读并复查
         // enabled，停用的账号在那里被跳过，不会被误签。
         out.push(m);
@@ -1948,8 +1951,9 @@ function makePlatformKit(spec) {
     const need = list.filter((m) => !m.metadata || typeof m.metadata !== 'object' || m.metadata.v !== META_VER);
     // 单次只解密前 LIST_DECRYPT_CAP 条：其余的这次先不显示，等渐进迁移把它们
     // 带到新 metadata 之后自然就出现在列表里，避免一次性全量解密触发 1102。
-    const needHead = need.slice(0, LIST_DECRYPT_CAP);
-    const pendingIds = need.slice(LIST_DECRYPT_CAP).map((m) => m.id);
+    const decryptCap = listDecryptCap(env);
+    const needHead = need.slice(0, decryptCap);
+    const pendingIds = need.slice(decryptCap).map((m) => m.id);
     const pendingSet = new Set(pendingIds);
     const loaded = new Map();
     const brokenIds = [];
@@ -1974,7 +1978,8 @@ function makePlatformKit(spec) {
     // 必须在账号锁内重读后再写，避免列表快照覆盖并发签到刚更新的令牌；
     // 每次最多处理 10 条，剩下的下次打开列表继续。
     if (needMigrate.length) {
-      await Promise.allSettled(needMigrate.slice(0, 10).map((id) =>
+      const migrateCap = masterKeyCandidates(env).length > 1 ? 5 : 10;
+      await Promise.allSettled(needMigrate.slice(0, migrateCap).map((id) =>
         withAccountLock(env, id, async (fresh) => {
           if (fresh) await putAccount(env, fresh);
         })
@@ -4706,7 +4711,7 @@ async function handleImport(request, env) {
   let domain = '';
   if (body.domain != null && String(body.domain).trim() !== '') {
     domain = normalizeWbDomain(body.domain);
-    if (!domain) return json({ error: '域名格式不正确（只填主机名，如 www.workbuddy.ai）' }, 400);
+    if (!domain) return json({ error: '域名不正确：只填官方支持域名下的主机名（workbuddy.ai / workbuddy.cn / tencent.com / codebuddy.cn / codebuddy.ai），如 www.workbuddy.ai' }, 400);
   }
   const targetRegion = domain ? { ...region, domain, api: 'https://' + domain } : region;
 
@@ -18478,7 +18483,7 @@ export default {
         }
         const hasSelfBinding = !!(env.SELF && typeof env.SELF.fetch === 'function');
         if (!hasSelfBinding) {
-          warnings.push('未绑定 SELF Service Binding：如果也没在 Dashboard 的 Compatibility flags 里开启 global_fetch_strictly_public，批量签到的分片自请求会被平台拒绝（1042），只能本地处理每平台首批账号。两种设置二选一：加 SELF Service Binding（Variable name=SELF, Service=本 Worker），或添加兼容开关 global_fetch_strictly_public');
+          warnings.push('未绑定 SELF Service Binding：如果也没在 Dashboard 的 Compatibility flags 里开启 global_fetch_strictly_public，批量签到的分片自请求会被平台拒绝（1042），只能本地处理每平台首批账号。若域名开启了 Cloudflare Access / WAF，global_fetch_strictly_public 无法绕过，必须绑定 SELF（Variable name=SELF, Service=本 Worker）。注意：SELF 调用不经过公网，但仍计入 Worker 子请求与调用次数配额（单次调用最多 32 次 Worker 调用）');
         }
         let lastCron = null;
         try {
