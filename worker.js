@@ -11201,10 +11201,11 @@ async function readStatMonth(env, platform, month) {
     const raw = await env.KV.get(`${platform}:stat:${month}`);
     return raw ? JSON.parse(raw) || {} : {};
   } catch (e) {
-    // 统计是旁路，读坏了不能把整页拖垮；但留一条告警，便于发现 KV 数据损坏
+    // 统计是旁路，读坏了不能把整页拖垮；但返回 null（区别于「确实没有数据」），
+    // 让 buildStats 把结果标成不完整且不写入缓存，避免把故障当成真零值缓存 2 分钟。
     logEvent(env, 'warn', 'stats.read_failed', { platform, month, error: String((e && e.message) || e) });
     recordMetric(env, 'stats_error', [platform, 'read'], [1]);
-    return {};
+    return null;
   }
 }
 
@@ -11269,7 +11270,7 @@ async function readStatDay(env, platform, day) {
   } catch (e) {
     logEvent(env, 'warn', 'stats.read_failed', { platform, day, error: String((e && e.message) || e) });
     recordMetric(env, 'stats_error', [platform, 'read'], [1]);
-    return {};
+    return null;
   }
 }
 
@@ -11305,13 +11306,17 @@ async function readStatDeltas(env, platform, days) {
     return [];
   }
   if (!keys.length) return [];
-  const vals = await Promise.all(keys.map((k) => env.KV.get(k).catch(() => null)));
+  const vals = await runPool(keys, 5, async (k) => {
+    const raw = await env.KV.get(k).catch(() => null);
+    if (!raw) return null;
+    try {
+      const obj = JSON.parse(raw);
+      if (obj && Array.isArray(obj.rows)) { obj._key = k; return obj; }
+    } catch { /* 损坏的 delta 跳过 */ }
+    return null;
+  });
   return vals
     .filter(Boolean)
-    .map((raw) => {
-      try { return JSON.parse(raw); } catch { return null; }
-    })
-    .filter((x) => x && Array.isArray(x.rows))
     .sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
 }
 
@@ -11340,37 +11345,43 @@ async function buildStats(env, days) {
   const cacheKey = String(n);
   const statsCache = statsCacheOf(env);
   const cached = statsCache && statsCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < 120000 && cached.value) {
+  if (cached && Date.now() - cached.at < 120000 && cached.value && !cached.value.partial) {
     return cached.value;
   }
+  let degraded = false;
   const list = dayRange(n);
   const months = Array.from(new Set(list.map((d) => d.slice(0, 7))));
 
-  // 一个月一个键，30 天最多读 2 个键 × 5 个平台
+  // 一个月一个键，30 天最多读 2 个键 × 5 个平台；并发上限 5（不超过 KV 同时连接 6 的上限）
   const boxes = {};
   const jobs = [];
   for (const p of STAT_PLATFORMS) {
     boxes[p.key] = {};
     for (const m of months) {
-      jobs.push(
-        readStatMonth(env, p.key, m).then((b) => {
-          boxes[p.key][m] = b;
-        })
-      );
+      jobs.push({ p: p.key, m });
     }
   }
-  await Promise.all(jobs);
+  await runPool(jobs, 5, async ({ p: pk, m }) => {
+    const b = await readStatMonth(env, pk, m);
+    if (b === null) { degraded = true; boxes[pk][m] = {}; }
+    else boxes[pk][m] = b;
+  });
 
   // 优先读跨平台每日聚合键 stat:all:YYYY-MM-DD（5 平台合 1 键，读次数降为 1/5）；
   // 没有聚合键的历史日期自动回退读旧的分平台日键，保证老数据零丢失。
   const dayAt = {};
   for (const p of STAT_PLATFORMS) dayAt[p.key] = {};
-  const mergeDayBucket = (platform, day, bucket) => {
+  const mergeDayBucket = (platform, day, bucket, sourceTag) => {
     const ids = Object.keys(bucket).filter((k) => k !== '__at');
     if (!ids.length) return;
     const month = day.slice(0, 7);
     const box = boxes[platform][month] || (boxes[platform][month] = {});
     const target = box[day] || (box[day] = {});
+    const at = Number(bucket.__at) || 0;
+    const prevAt = (dayAt[platform][month] || {})[day] || 0;
+    // 已经合并过更新的来源（例如 stat:all 比陈旧的分平台日键新）时，旧来源只补积分最大值，
+    // 不覆盖状态/余额/备注，避免「聚合已有新数据又被旧快照盖回去」。
+    const preferNew = at >= prevAt;
     for (const id of ids) {
       const row = bucket[id];
       if (!Array.isArray(row)) continue;
@@ -11378,30 +11389,38 @@ async function buildStats(env, days) {
       const prevPt = prev ? Number(prev[1]) || 0 : 0;
       const prevBal = prev && prev[2] != null ? Number(prev[2]) : null;
       const balNow = row[2] == null ? null : Number(row[2]);
-      // 日键比整月快照更新：成功状态不降级，积分取最大，余额/备注以新值为准
+      const nextState = preferNew
+        ? mergeStatState(prev ? prev[0] : '', row[0])
+        : (prev ? prev[0] : String(row[0] || ''));
       target[id] = [
-        mergeStatState(prev ? prev[0] : '', row[0]),
+        nextState,
         Math.max(prevPt, Number(row[1]) || 0),
-        Number.isFinite(balNow) ? balNow : prevBal,
-        String(row[3] || '') || (prev ? prev[3] || '' : ''),
+        preferNew && Number.isFinite(balNow) ? balNow : prevBal,
+        (preferNew ? String(row[3] || '') : '') || (prev ? prev[3] || '' : ''),
       ];
     }
-    const at = Number(bucket.__at) || 0;
-    if (at) (dayAt[platform][month] || (dayAt[platform][month] = {}))[day] = at;
+    if (at && at >= prevAt) (dayAt[platform][month] || (dayAt[platform][month] = {}))[day] = at;
+    if (sourceTag === 'day' && !Object.keys(bucket).filter((k) => k !== '__at').length) return;
   };
 
   const missingDays = [];
   const missingPlatformDays = [];
-  await runPool(list, 16, async (day) => {
+  const recentCheck = [];
+  const recentSet = new Set(list.slice(-3));
+  await runPool(list, 5, async (day) => {
     let agg = null;
+    let aggErr = false;
     try {
       const raw = await env.KV.get('stat:all:' + day);
       if (raw) agg = JSON.parse(raw);
-    } catch { agg = null; }
+    } catch { agg = null; aggErr = true; }
+    if (aggErr) degraded = true;
     if (agg && typeof agg === 'object') {
       for (const p of STAT_PLATFORMS) {
         if (agg[p.key] && typeof agg[p.key] === 'object') {
-          mergeDayBucket(p.key, day, agg[p.key]);
+          mergeDayBucket(p.key, day, agg[p.key], 'agg');
+          // 最近 3 天额外比对分平台日键：stat:all 抢锁失败停留旧快照时，补签的新数据仍能合并进来
+          if (recentSet.has(day)) recentCheck.push({ platform: p.key, day });
         } else {
           // 聚合键里缺这个平台（例如该平台写 stat:all 时抢锁失败，聚合键停在旧快照）：
           // 回退读该平台当天的分平台日键，避免当天的数据被静默漏掉
@@ -11413,23 +11432,35 @@ async function buildStats(env, days) {
     missingDays.push(day);
   });
 
-  if (missingDays.length || missingPlatformDays.length) {
+  if (missingDays.length || missingPlatformDays.length || recentCheck.length) {
     const dayTasks = [];
+    const seen = new Set();
+    const addTask = (platform, day) => {
+      const k = platform + '|' + day;
+      if (seen.has(k)) return;
+      seen.add(k);
+      dayTasks.push({ platform, day });
+    };
     for (const p of STAT_PLATFORMS) {
-      for (const d of missingDays) dayTasks.push({ platform: p.key, day: d });
+      for (const d of missingDays) addTask(p.key, d);
     }
-    for (const t of missingPlatformDays) dayTasks.push(t);
-    await runPool(dayTasks, 16, async ({ platform, day }) => {
+    for (const t of missingPlatformDays) addTask(t.platform, t.day);
+    for (const t of recentCheck) addTask(t.platform, t.day);
+    await runPool(dayTasks, 5, async ({ platform, day }) => {
       const bucket = await readStatDay(env, platform, day);
-      mergeDayBucket(platform, day, bucket);
+      if (bucket === null) { degraded = true; return; }
+      mergeDayBucket(platform, day, bucket, 'day');
     });
   }
 
   // 合并锁冲突时留下的 delta：积分取最大、余额缺失保留旧值、状态按时间后写覆盖
   const daySet = new Set(list);
-  await Promise.all(STAT_PLATFORMS.map(async (p) => {
+  const mergedDeltaKeys = [];
+  const dirtyToClear = [];
+  await runPool(STAT_PLATFORMS, 5, async (p) => {
     const deltas = await readStatDeltas(env, p.key, daySet);
     for (const delta of deltas) {
+      if (delta && delta._key) mergedDeltaKeys.push(delta._key);
       const day = String(delta.day || '');
       if (!daySet.has(day)) continue;
       const month = day.slice(0, 7);
@@ -11459,7 +11490,13 @@ async function buildStats(env, days) {
         ];
       }
     }
-  }));
+    if (deltas.length) dirtyToClear.push(p.key + ':statd:dirty');
+  });
+  // 合并成功后清理 delta 键与 dirty 标记，避免 8 天内每次冷读都重复 list/get 已合并的 delta
+  if (mergedDeltaKeys.length) {
+    await runPool(mergedDeltaKeys, 5, async (k) => { await env.KV.delete(k).catch(() => null); });
+  }
+  for (const dk of dirtyToClear) await env.KV.delete(dk).catch(() => null);
 
   // 排行只展示当前仍存在的账号：删除账号后历史记录还留在 stat 里，但不再出现在排行
   const currentIds = {};
@@ -11602,7 +11639,11 @@ async function buildStats(env, days) {
     accounts,
     generatedAt: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
   };
-  if (statsCache) {
+  if (degraded) {
+    result.partial = true;
+    result.warning = '部分统计数据读取失败，结果可能不完整，请稍后重试';
+  }
+  if (statsCache && !degraded) {
     if (statsCache.size >= 8 && !statsCache.has(cacheKey)) {
       const oldest = statsCache.keys().next().value;
       if (oldest !== undefined) statsCache.delete(oldest);
