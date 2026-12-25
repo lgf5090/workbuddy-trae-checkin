@@ -663,6 +663,13 @@ E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML
 
 > 本地跑集成测试请**不要并行启动两个 `npm run test:integration`** 或同时重复跑同一个 Miniflare 测试文件：Windows 上多个 `workerd.exe` + 回环代理高并发会出现瞬时 `fetch failed` 或清理挂起（测试脚本已加 `--test-timeout`，夹具 `dispose()` 5 秒超时保护）。
 
+#### 改动控制台/接口前的安全自查清单
+
+- **`innerHTML` 转义**：`PAGE_JS` 中所有 `innerHTML` 拼接的动态字段必须经过 `esc()`（或 `fmt()` / 数值格式化）再插入，接口返回的备注、错误信息、UA、会话标识等一律按不可信文本处理；纯静态占位落空态可直接使用。
+- **源码与下发产物**：`PAGE_CSS` / `PAGE_JS` 在 `pageAssets()` 中下发前会做保守压缩（去注释、去缩进、折叠空白，保留换行与字符串/正则字面量）；修改前端时仍改可读源码，并运行 `npm run lint` 校验压缩后的页面 JS。
+- **路由与响应头**：新增响应统一经 `securityHeaders()` 合并基线头，HTML 文档才叠加 CSP/COOP/CORP/Permissions-Policy；新增管理接口默认 `guardAdmin()`，公开入口必须在路由索引与文档中显式列出。
+- **管理员第二因素**：控制台只有单管理员口令，公网多人使用场景建议在 Cloudflare 控制台给域名套一层 Cloudflare Access（或在可信网络内访问）。
+
 集成测试使用 `tests/integration/helpers.mjs` 启动真实 workerd：KV 是 Miniflare 本地命名空间，Worker 对自身 origin 的 fetch 会回环到同一实例，上游请求通过 `outboundService` mock。已覆盖登录/登出/限流、静态资源与 CSP、五平台 list/rename/remove、统计聚合、通知合并与渠道发送、Cron/scheduled、Trae/WB/Qoder/豆包/MiniMax Code 单账号签到、MiniMax 设备码与 MD5 签名、删除并发竞态、SSRF/非法 region 等。测试按领域拆分，不在一个文件里。
 
 workerd 真实覆盖率由 `npm run test:coverage:workerd` 采集：覆盖率模式下 `helpers.mjs` 改用显式三模块入口（`coverage-entry.mjs` + `coverage-start.mjs` + `worker.js`），在 workerd 内通过 `node:inspector` 的 `Profiler.startPreciseCoverage` 采集 V8 执行计数，每个 harness 在 `dispose()` 前把覆盖率写入 `.coverage/workerd/cov-*.json`；`scripts/coverage-workerd.mjs` 合并全部 dump，输出 `.coverage/workerd-report/summary.json` 与 `summary.md`（业务代码口径已排除 `PAGE_CSS`/`PAGE_JS`/`PAGE_HTML` 内嵌静态资源行，并额外给出全文件参考口径）。已有 dump 时可用 `node scripts/coverage-workerd.mjs --raw <dir>` 只重跑聚合。该模式仅用于本地覆盖率采集，不改变生产部署的兼容标志。
@@ -671,7 +678,7 @@ workerd 真实覆盖率由 `npm run test:coverage:workerd` 采集：覆盖率模
 
 五个平台的账号存储、列表摘要、改名删除、单账号自请求、批量执行、每日统计和模块路由都由同一个 `makePlatformKit` 提供，平台只描述自己的差异项（KV 绑定、HKDF info、签到函数、对外字段）。所以改一次并发/锁/鉴权逻辑，五个平台同时生效，不用再改五遍。
 
-控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 直接返回前两个常量，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存；`/api/version` 的 `assetsVer` 是 CSS+JS 内容哈希，不用手工改 `BUILD` 也能确认线上资源是否最新。批量签到按 6 个账号一片（Trae 4 个）发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；自请求通过 `SELF` Service Binding 直达本 Worker（不经过公网，但计入子请求与调用次数配额）；账号锁在单账号、分片和导入路径始终保留，降低并发轮换令牌的概率；分片自记统计（幂等去写，无变化不写 KV），父任务统一汇总。分片自请求不可用时每次 invocation 最多只在本地兜底 1 个分片，并按剩余外部子请求预算截断兜底账号数，其余账号标 `busy` 留到下一轮，且 invocation 级限制（Too many subrequests / 1102）不会被写成账号失败。
+控制台页面的样式和脚本在源码里就拆成 `PAGE_CSS` / `PAGE_JS` / `PAGE_HTML` 三个常量（仍然只有一个 `worker.js`）：`/app.css`、`/app.js` 在 `pageAssets()` 中做保守压缩后返回，HTML 只留骨架和外部引用。静态资源带内容哈希版本号并长缓存，HTML 用 ETag 协商缓存；`/api/version` 的 `assetsVer` 是压缩后 CSS+JS 内容哈希，不用手工改 `BUILD` 也能确认线上资源是否最新。批量签到按 6 个账号一片（Trae 4 个）发分片自请求（父调用 2 片并发），每片各自拥有独立子请求配额；自请求通过 `SELF` Service Binding 直达本 Worker（不经过公网，但计入子请求与调用次数配额）；账号锁在单账号、分片和导入路径始终保留，降低并发轮换令牌的概率；分片自记统计（幂等去写，无变化不写 KV），父任务统一汇总。分片自请求不可用时每次 invocation 最多只在本地兜底 1 个分片，并按剩余外部子请求预算截断兜底账号数，其余账号标 `busy` 留到下一轮，且 invocation 级限制（Too many subrequests / 1102）不会被写成账号失败。
 
 `/health` 和 `/qq/openid-helper.mjs` 是**刻意公开**的两个入口，不需要登录：前者只回一个 `ok`（不含版本与配置），给探针做存活检查；后者是纯脚本，AppSecret 由你在本机运行时输入，文件里没有任何密钥。其它 `/api/*` 只认会话 Cookie；内部 HMAC 令牌只用于 `/<platform>/api/run-one` 与 `/<platform>/api/run-batch`。
 

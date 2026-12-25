@@ -28,12 +28,23 @@ try {
       const buf = fs.readFileSync(path.join(outDir, f));
       const gz = zlib.gzipSync(buf);
       totalGz += gz.length;
-      console.log(`${f}: ${(buf.length / 1024).toFixed(1)} KiB, gzip ${(gz.length / 1024).toFixed(1)} KiB`);
+      const pct = (gz.length / LIMIT_GZIP) * 100;
+      const headroom = LIMIT_GZIP - gz.length;
+      console.log(
+        `${f}: ${(buf.length / 1024).toFixed(1)} KiB, gzip ${(gz.length / 1024).toFixed(1)} KiB` +
+        `（上限的 ${pct.toFixed(1)}%，剩余余量 ${(headroom / 1024).toFixed(1)} KiB）`
+      );
       if (gz.length > LIMIT_GZIP) {
         console.error(`${f} gzip 体积超过 ${(LIMIT_GZIP / 1024).toFixed(0)} KiB 阈值`);
         failed = true;
       }
     }
+    const totalPct = (totalGz / LIMIT_GZIP) * 100;
+    const totalHeadroom = LIMIT_GZIP - totalGz;
+    console.log(
+      `gzip 合计：${(totalGz / 1024).toFixed(1)} KiB / 上限 ${(LIMIT_GZIP / 1024).toFixed(0)} KiB` +
+      `（${totalPct.toFixed(1)}%，剩余余量 ${(totalHeadroom / 1024).toFixed(1)} KiB）`
+    );
     if (totalGz > LIMIT_GZIP) {
       console.error(`总 gzip 体积 ${(totalGz / 1024).toFixed(1)} KiB 超过 ${(LIMIT_GZIP / 1024).toFixed(0)} KiB 阈值`);
       failed = true;
