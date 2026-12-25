@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { __test } from '../../worker.js';
 import { makeEnv } from './helpers.mjs';
 
-function makeKit(env) {
+function makeKit() {
   return __test.makePlatformKit({
     kv: (e) => e.KV,
     masterKey: (e) => e.MASTER_KEY,
@@ -22,7 +22,7 @@ async function checked(kit, env, day, points, label = '甲') {
 
 test('recordStats 只写当天键，不再重写整月明细', async () => {
   const env = makeEnv();
-  const kit = makeKit(env);
+  const kit = makeKit();
   await checked(kit, env, '2026-12-08', 10);
   await checked(kit, env, '2026-12-09', 20);
   await checked(kit, env, '2026-12-10', 30);
@@ -40,7 +40,7 @@ test('recordStats 只写当天键，不再重写整月明细', async () => {
 
 test('当天后续失败不降级日键状态，位图仍算成功', async () => {
   const env = makeEnv();
-  const kit = makeKit(env);
+  const kit = makeKit();
   await checked(kit, env, '2026-12-09', 20);
   await checked(kit, env, '2026-12-10', 30);
   await kit.recordStats(env, [{ id: 'a1', state: 'error', message: 'boom' }], '2026-12-10');
@@ -53,7 +53,7 @@ test('当天后续失败不降级日键状态，位图仍算成功', async () =>
 
 test('位图缺失时用今天的日键兜底连签', async () => {
   const env = makeEnv();
-  const kit = makeKit(env);
+  const kit = makeKit();
   await checked(kit, env, '2026-12-09', 20);
   await checked(kit, env, '2026-12-10', 30);
   await env.KV.delete('statok:2026-12');
@@ -62,7 +62,7 @@ test('位图缺失时用今天的日键兜底连签', async () => {
 
 test('连签可以跨月，旧整月键与新位图一起参与计算', async () => {
   const env = makeEnv();
-  const kit = makeKit(env);
+  const kit = makeKit();
   // 旧格式：11 月整月明细
   await env.KV.put('stat:2026-11', JSON.stringify({
     '2026-11-30': { a1: ['checked', 5, null, '甲'] },

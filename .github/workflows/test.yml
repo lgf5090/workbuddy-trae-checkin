@@ -28,6 +28,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node --check worker.js
+      - name: npm audit (high+)
+        run: npm audit --audit-level=high --registry=https://registry.npmjs.org
+        continue-on-error: true
       - run: npm run lint
       - run: npm run test:coverage
       - run: npm run test:integration

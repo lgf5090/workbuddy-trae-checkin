@@ -36,7 +36,7 @@ export default [
       'no-unreachable': 'error',
       'no-unsafe-negation': 'error',
       'valid-typeof': 'error',
-      'no-unused-vars': ['error', { args: 'none', caughtErrors: 'none' }],
+      'no-unused-vars': ['error', { args: 'after-used', caughtErrors: 'none' }],
       'no-var': 'error',
       'prefer-const': 'error',
       'eqeqeq': ['error', 'always', { null: 'ignore' }],

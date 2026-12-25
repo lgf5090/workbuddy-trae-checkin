@@ -406,7 +406,7 @@ async function readResponseTextBounded(res, limit = 512 * 1024) {
     throw new Error('响应体过大');
   }
   if (!res.body || typeof res.body.getReader !== 'function') {
-    const text = await res.text();
+    const text = await readResponseTextBounded(res, 1024 * 1024);
     if (_enc.encode(text).length > limit) throw new Error('响应体过大');
     return text;
   }
@@ -539,7 +539,10 @@ async function withKvLock(kv, name, fn, ttlMs = 45000) {
       }
       // raw 为 null 很可能是缓存尚未刷新（刚 put 成功），直接尝试删除，避免锁残留 5 分钟
       if (!keep) await kv.delete(key);
-    } catch { /* 释放失败等 TTL 过期 */ }
+    } catch (e) {
+      // 释放失败会让锁残留到 TTL 过期（账号锁 5 分钟），必须留痕便于排查
+      console.warn('[kv_lock] release_failed', name, String((e && e.message) || e));
+    }
   }
 }
 
@@ -1745,7 +1748,7 @@ function makePlatformKit(spec) {
         const take = Math.min(ids.length, safe);
         return { takeIds: ids.slice(0, take), rest: chunk.slice(take), safe };
       };
-      const runLocalFallback = async (chunk, ids) => {
+      const runLocalFallback = async (chunk) => {
         const split = fallbackSplit(chunk);
         const dlLocal = Math.max(Date.now() + 1500, deadline - 500);
         const got = await runIdsLocally(env, split.takeIds, force, dlLocal, { ignoreRunLock: true });
@@ -1807,7 +1810,7 @@ function makePlatformKit(spec) {
             if (claimLocalFallback()) {
               logEvent(env, 'warn', 'self_request.fallback', { platform, accounts: chunk.length, error: 'selfUnavailable' });
               recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-              return await runLocalFallback(chunk, ids);
+              return await runLocalFallback(chunk);
             }
             selfSkipped = true;
             return chunkBusy(chunk, '分片自请求不可用，留到下一轮重试');
@@ -1851,7 +1854,7 @@ function makePlatformKit(spec) {
                 error: friendlyError(e),
               });
               recordMetric(env, 'self_request', [platform, 'fallback'], [chunk.length]);
-              return await runLocalFallback(chunk, ids);
+              return await runLocalFallback(chunk);
             }
             selfSkipped = true;
             logEvent(env, 'warn', 'self_request.skipped', {
@@ -2449,7 +2452,7 @@ async function traeFetch(path, { method = 'POST', headers = {}, body = '{}', tim
         body: method === 'GET' ? undefined : body,
         signal: ctrl.signal,
       });
-      const text = await res.text();
+      const text = await readResponseTextBounded(res, 1024 * 1024);
       let json = null;
       try {
         json = JSON.parse(text);
@@ -3880,7 +3883,7 @@ async function wbFetch(region, path, { method = 'POST', headers = {}, body = '{}
         body: method === 'GET' ? undefined : body,
         signal: ctrl.signal,
       });
-      const text = await res.text();
+      const text = await readResponseTextBounded(res, 1024 * 1024);
       let json;
       try {
         json = JSON.parse(text);
@@ -5036,7 +5039,7 @@ async function qoderFetch(region, path, { method = 'GET', headers = {}, body, ti
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: ctrl.signal,
       });
-      const text = await res.text();
+      const text = await readResponseTextBounded(res, 1024 * 1024);
       let json = null;
       try {
         json = text ? JSON.parse(text) : {};
@@ -6266,7 +6269,7 @@ async function dbFetch(acct, path, body, { timeout = 12000, retries = 1 } = {}) 
         body: JSON.stringify(body || {}),
         signal: ctrl.signal,
       });
-      const text = await res.text();
+      const text = await readResponseTextBounded(res, 1024 * 1024);
       let json = {};
       try {
         json = text ? JSON.parse(text) : {};
@@ -7687,7 +7690,7 @@ async function postForm(url, form) {
       body: new URLSearchParams(form).toString(),
       signal: ctrl.signal,
     });
-    const text = await res.text();
+    const text = await readResponseTextBounded(res, 1024 * 1024);
     let json = null;
     try {
       json = text ? JSON.parse(text) : {};
@@ -7877,7 +7880,7 @@ async function sendRequest(req) {
       body: req.body,
       signal: ctrl.signal,
     });
-    const text = await res.text();
+    const text = await readResponseTextBounded(res, 1024 * 1024);
     let json = null;
     try {
       json = text ? JSON.parse(text) : null;
@@ -10217,7 +10220,7 @@ async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0, leaseTt
       // 通知不再和定稿绑死在同一段 waitUntil 预算里：先把待通知摘要写入 pending 标记（TTL 15 分钟），
       // 再尝试发送一次；若被运行时截断/超时导致标记未删除，后续首次 GET /api/jobs/:id 或 /advance 会补发。
       await env.KV.put(NOTIFY_PENDING_PREFIX + jobId, JSON.stringify(result), { expirationTtl: NOTIFY_PENDING_TTL }).catch(() => null);
-      try { await flushPendingNotify(env, jobId, { job }); } catch { /* 通知失败不影响任务结果 */ }
+      try { await flushPendingNotify(env, jobId); } catch { /* 通知失败不影响任务结果 */ }
       return job;
     }
     await env.KV.put(jobKey, JSON.stringify(job), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
@@ -10278,7 +10281,7 @@ const NOTIFY_PENDING_TTL = 15 * 60;
  *  - 用 notify:<jobId> 锁去重，避免恢复 Cron / GET / advance 并发重复推送；
  *  - 成功后删除 pending 标记并把 job.notifyPending 置 false；失败则保留标记，留待下次补发。
  */
-async function flushPendingNotify(env, jobId, { job = null } = {}) {
+async function flushPendingNotify(env, jobId) {
   if (!env || !env.KV || !jobId) return null;
   const pendingKey = NOTIFY_PENDING_PREFIX + jobId;
   const locked = await withKvLock(env.KV, 'notify:' + jobId, async () => {
@@ -10742,7 +10745,7 @@ async function notifyFetch(url, { method = 'POST', headers = {}, body, timeout =
     if (r.status >= 300 && r.status < 400) {
       throw new Error('通知渠道返回重定向（HTTP ' + r.status + '），已拒绝跟随');
     }
-    const text = await r.text();
+    const text = await readResponseTextBounded(r, 128 * 1024);
     let json = {};
     try { json = text ? JSON.parse(text) : {}; } catch { json = {}; }
     return { status: r.status, json, text };
@@ -11721,7 +11724,7 @@ async function buildStats(env, days) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2026-12-10a';
+const BUILD = '2026-12-25a';
 
 /* ------------------------------------------------------------------ */
 /* 站点图标                                                            */
@@ -16478,9 +16481,6 @@ function rekeyStats(r){
   });
   return n;
 }
-function rekeyTotal(r){
-  return rekeyStats(r).migrated;
-}
 $('#rekeyBtn').onclick = function(){
   const btn = this;
   btn.disabled = true;
@@ -18487,6 +18487,8 @@ export default {
         } catch { /* 状态读不到不影响版本接口 */ }
         return json({
           build: BUILD,
+          // 前端 CSS/JS 内容哈希：不依赖手工改 BUILD 也能确认线上资源是不是最新
+          assetsVer: pageAssets().ver.slice(0, 12),
           upstream: effectiveVersions(env),
           lastCron,
           keyRotation: {
@@ -18662,7 +18664,7 @@ export default {
         const job = await advanceRunAllJob(env, url.origin, jobId, ctx);
         if (!job) return json({ accepted: false, busy: true }, 202);
         if (job.status !== 'running' && job.notifyPending) {
-          await flushPendingNotify(env, jobId, { job }).catch(() => null);
+          await flushPendingNotify(env, jobId).catch(() => null);
         }
         return json(job);
       }

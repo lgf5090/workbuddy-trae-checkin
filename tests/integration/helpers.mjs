@@ -95,7 +95,18 @@ export async function createHarness({ bindings = {}, outbound = defaultOutbound,
   }
 
   async function dispose() {
-    await mf.dispose();
+    // Miniflare 偶发在关闭阶段卡住：最多等 5 秒，超时只提示不阻塞测试进程退出
+    let timer;
+    try {
+      await Promise.race([
+        mf.dispose(),
+        new Promise((resolve) => { timer = setTimeout(() => { console.warn('[harness] dispose timeout (5s)'); resolve(); }, 5000); }),
+      ]);
+    } catch (e) {
+      console.warn('[harness] dispose failed:', String((e && e.message) || e));
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   return { mf, kv, env, fetch, login, seedAccount, clearKV, dispose };
