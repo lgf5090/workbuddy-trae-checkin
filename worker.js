@@ -8780,12 +8780,235 @@ async function readRawBounded(request, limit = MAX_BODY_BYTES) {
 }
 
 /* 控制台静态资源：CSS / JS 在源码层面就是独立常量，部署仍然是单文件；
-   运行时只拼内容哈希版本号，不再用正则从 HTML 里抠 */
+   运行时只拼内容哈希版本号，不再用正则从 HTML 里抠。
+   下发前做保守压缩（去注释/缩进/多余空白，保留换行与字符串、正则字面量），
+   源码里的 PAGE_CSS/PAGE_JS 仍保持可读；首次请求时惰性计算并缓存。 */
+function minifyCssSource(src) {
+  const n = src.length;
+  let out = '';
+  let i = 0;
+  let pendingSpace = false;
+  const isWs = (c) => c === ' ' || c === '\n' || c === '\r' || c === '\t' || c === '\f';
+  const noSpace = (c) => c === '{' || c === '}' || c === ';' || c === ',';
+  const trimEnd = () => {
+    while (out.endsWith(' ')) out = out.slice(0, -1);
+  };
+  const flush = () => {
+    if (!pendingSpace) return;
+    pendingSpace = false;
+    if (!out || out.endsWith(' ') || out.endsWith('\n') || /[{};,\n]$/.test(out)) return;
+    out += ' ';
+  };
+  while (i < n) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      flush();
+      let j = i + 1;
+      while (j < n) {
+        if (src[j] === '\\') { j += 2; continue; }
+        if (src[j] === c) { j++; break; }
+        j++;
+      }
+      out += src.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (c === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 2;
+      pendingSpace = true;
+      continue;
+    }
+    if (isWs(c)) {
+      pendingSpace = true;
+      i++;
+      continue;
+    }
+    if (noSpace(c)) {
+      pendingSpace = false;
+      trimEnd();
+      out += c;
+      i++;
+      continue;
+    }
+    flush();
+    out += c;
+    i++;
+  }
+  trimEnd();
+  return out.replace(/^ +/, '');
+}
+
+function minifyJsSource(src) {
+  const n = src.length;
+  let out = '';
+  let i = 0;
+  let lineHasCode = false;
+  let pendingSpace = false;
+  let lastSig = '';
+  const REGEX_PREFIX_KEYWORDS = new Set([
+    'return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'new',
+    'else', 'do', 'yield', 'await', 'extends',
+  ]);
+  const isIdStart = (c) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c === '_' || c === '$';
+  const isIdPart = (c) => isIdStart(c) || (c >= '0' && c <= '9');
+  const isDigit = (c) => c >= '0' && c <= '9';
+  const trimTrail = () => {
+    let end = out.length;
+    while (end > 0 && (out[end - 1] === ' ' || out[end - 1] === '\t')) end--;
+    if (end !== out.length) out = out.slice(0, end);
+  };
+  const flushSpace = () => {
+    if (pendingSpace && out && !out.endsWith('\n') && !out.endsWith(' ')) out += ' ';
+    pendingSpace = false;
+  };
+  const newline = () => {
+    pendingSpace = false;
+    if (!lineHasCode) return;
+    trimTrail();
+    if (out && !out.endsWith('\n')) out += '\n';
+    lineHasCode = false;
+  };
+  while (i < n) {
+    const c = src[i];
+    if (c === '\n' || c === '\r') {
+      if (c === '\r' && src[i + 1] === '\n') i++;
+      i++;
+      newline();
+      continue;
+    }
+    if (c === ' ' || c === '\t' || c === '\f' || c === '\v') {
+      if (!lineHasCode) { i++; continue; }
+      pendingSpace = true;
+      i++;
+      continue;
+    }
+    if (c === '/' && src[i + 1] === '/') {
+      while (i < n && src[i] !== '\n' && src[i] !== '\r') i++;
+      pendingSpace = true;
+      continue;
+    }
+    if (c === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      const stop = end === -1 ? n : end + 2;
+      const hasNl = src.slice(i, stop).includes('\n') || src.slice(i, stop).includes('\r');
+      i = stop;
+      if (hasNl) newline();
+      else pendingSpace = true;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      flushSpace();
+      let j = i + 1;
+      while (j < n) {
+        if (src[j] === '\\') { j += 2; continue; }
+        if (src[j] === c) { j++; break; }
+        if (src[j] === '\n' || src[j] === '\r') break;
+        j++;
+      }
+      out += src.slice(i, j);
+      lineHasCode = true;
+      lastSig = 'value';
+      i = j;
+      continue;
+    }
+    if (c === '`') {
+      // 页面脚本目前不含模板字符串；若以后出现，原样保留（含换行）以免破坏语义
+      flushSpace();
+      let j = i + 1;
+      while (j < n) {
+        if (src[j] === '\\') { j += 2; continue; }
+        if (src[j] === '`') { j++; break; }
+        j++;
+      }
+      out += src.slice(i, j);
+      lineHasCode = true;
+      lastSig = 'value';
+      i = j;
+      continue;
+    }
+    if (c === '/') {
+      if (lastSig === 'value') {
+        flushSpace();
+        out += '/';
+        lineHasCode = true;
+        lastSig = 'op';
+        i++;
+        continue;
+      }
+      flushSpace();
+      let j = i + 1;
+      let inClass = false;
+      while (j < n) {
+        const d = src[j];
+        if (d === '\\') { j += 2; continue; }
+        if (d === '\n' || d === '\r') break;
+        if (inClass) {
+          if (d === ']') inClass = false;
+        } else if (d === '[') {
+          inClass = true;
+        } else if (d === '/') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      while (j < n && isIdStart(src[j])) j++;
+      out += src.slice(i, j);
+      lineHasCode = true;
+      lastSig = 'value';
+      i = j;
+      continue;
+    }
+    if (isIdStart(c)) {
+      flushSpace();
+      let j = i + 1;
+      while (j < n && isIdPart(src[j])) j++;
+      const word = src.slice(i, j);
+      out += word;
+      lineHasCode = true;
+      lastSig = REGEX_PREFIX_KEYWORDS.has(word) ? 'op' : 'value';
+      i = j;
+      continue;
+    }
+    if (isDigit(c)) {
+      flushSpace();
+      let j = i + 1;
+      while (j < n) {
+        if (isIdPart(src[j]) || src[j] === '.') { j++; continue; }
+        if ((src[j] === '+' || src[j] === '-') && (src[j - 1] === 'e' || src[j - 1] === 'E')) { j++; continue; }
+        break;
+      }
+      out += src.slice(i, j);
+      lineHasCode = true;
+      lastSig = 'value';
+      i = j;
+      continue;
+    }
+    if ((c === '+' && src[i + 1] === '+') || (c === '-' && src[i + 1] === '-')) {
+      flushSpace();
+      out += c + c;
+      lineHasCode = true;
+      lastSig = 'value';
+      i += 2;
+      continue;
+    }
+    flushSpace();
+    out += c;
+    lineHasCode = true;
+    lastSig = (c === ')' || c === ']') ? 'value' : 'op';
+    i++;
+  }
+  trimTrail();
+  return out.replace(/\n+$/, '') + '\n';
+}
+
 let _pageAssets = null;
 function pageAssets() {
   if (_pageAssets) return _pageAssets;
-  const css = PAGE_CSS;
-  const js = PAGE_JS;
+  const css = minifyCssSource(PAGE_CSS);
+  const js = minifyJsSource(PAGE_JS);
   const ver = hashHex(css + '\n' + js);
   const html = PAGE_HTML
     .replace('/app.css"', '/app.css?v=' + ver + '"')
@@ -19157,6 +19380,8 @@ export const __test = {
   importAllAccounts,
   backupPassphraseOk,
   pageAssets,
+  minifyCssSource,
+  minifyJsSource,
   runPool,
   withKvLock,
   cronPlatforms,
