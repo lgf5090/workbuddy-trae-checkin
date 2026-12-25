@@ -1,7 +1,12 @@
 import { Miniflare, NoOpLog, convertV4MiniflareOptions } from 'miniflare';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { __test } from '../../worker.js';
+
+// 设置后启用 workerd 内 V8 精确覆盖率：每次 dispose 前导出本 harness 的覆盖率到该目录
+const COVERAGE_DIR = process.env.WORKERD_COVERAGE_DIR || '';
+const COVERAGE_PATH = '/__workerd_coverage__';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const MASTER_KEY = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1)).toString('base64');
@@ -50,16 +55,33 @@ export async function createHarness({ bindings = {}, outbound = defaultOutbound,
     return outbound(request);
   };
 
-  const mf = new Miniflare(convertV4MiniflareOptions({
-    scriptPath: path.join(ROOT, 'worker.js'),
-    modules: true,
-    compatibilityDate: '2026-12-10',
-    kvNamespaces: ['KV'],
-    bindings: { ...DEFAULT_BINDINGS, ...bindings },
-    ...(ratelimits ? { ratelimits } : {}),
-    outboundService,
-    log: new NoOpLog(),
-  }));
+  const mf = new Miniflare(convertV4MiniflareOptions(COVERAGE_DIR
+    ? {
+        // 覆盖率模式需要入口 + coverage-start + worker.js 三个模块同时进入 workerd
+        modulesRoot: ROOT,
+        modules: [
+          { path: path.join(ROOT, 'tests/integration/coverage-entry.mjs'), type: 'ESModule' },
+          { path: path.join(ROOT, 'tests/integration/coverage-start.mjs'), type: 'ESModule' },
+          { path: path.join(ROOT, 'worker.js'), type: 'ESModule' },
+        ],
+        compatibilityDate: '2026-12-10',
+        compatibilityFlags: ['nodejs_compat', 'enable_nodejs_inspector_local_dev', 'enable_nodejs_inspector_module'],
+        kvNamespaces: ['KV'],
+        bindings: { ...DEFAULT_BINDINGS, ...bindings },
+        ...(ratelimits ? { ratelimits } : {}),
+        outboundService,
+        log: new NoOpLog(),
+      }
+    : {
+        scriptPath: path.join(ROOT, 'worker.js'),
+        modules: true,
+        compatibilityDate: '2026-12-10',
+        kvNamespaces: ['KV'],
+        bindings: { ...DEFAULT_BINDINGS, ...bindings },
+        ...(ratelimits ? { ratelimits } : {}),
+        outboundService,
+        log: new NoOpLog(),
+      }));
 
   const kv = await mf.getKVNamespace('KV');
   const env = await mf.getBindings();
@@ -95,6 +117,30 @@ export async function createHarness({ bindings = {}, outbound = defaultOutbound,
   }
 
   async function dispose() {
+    if (COVERAGE_DIR) {
+      // 在关闭 Miniflare 前导出本 isolate 的 V8 精确覆盖率（每个 harness 一份文件，由聚合脚本合并）
+      let dumpTimer;
+      try {
+        const res = await Promise.race([
+          mf.dispatchFetch(origin + COVERAGE_PATH),
+          new Promise((resolve) => { dumpTimer = setTimeout(() => resolve(null), 5000); }),
+        ]);
+        if (res && res.ok) {
+          fs.mkdirSync(COVERAGE_DIR, { recursive: true });
+          const file = path.join(
+            COVERAGE_DIR,
+            'cov-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2) + '.json',
+          );
+          fs.writeFileSync(file, await res.text());
+        } else {
+          console.warn('[harness] coverage dump failed:', res ? res.status : 'timeout');
+        }
+      } catch (e) {
+        console.warn('[harness] coverage dump error:', String((e && e.message) || e));
+      } finally {
+        if (dumpTimer) clearTimeout(dumpTimer);
+      }
+    }
     // Miniflare 偶发在关闭阶段卡住：最多等 5 秒，超时只提示不阻塞测试进程退出
     let timer;
     try {
