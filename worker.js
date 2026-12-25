@@ -13099,6 +13099,9 @@ const PAGE_CSS = `
 
 const PAGE_JS = [
 `
+/* ================================================================
+   1. 基础状态、转义与通用工具（esc/fmt/toast/复制/确认框）
+   ================================================================ */
 const PLATFORM_KEYS = ${JSON.stringify(PLATFORM_KEYS)};
 const PLATFORM_NAME = ${JSON.stringify(PLATFORM_LABEL)};
 const $ = function(s){ return document.querySelector(s); };
@@ -13301,6 +13304,9 @@ function copyTextFallback(txt){
   });
 }
 
+/* ================================================================
+   2. API 请求、登录态与通用交互（超时/中止、会话过期处理）
+   ================================================================ */
 function api(path, opts){
   opts = opts || {};
   const ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
@@ -13687,6 +13693,9 @@ function lastRunCellHtml(a){
 }
 function opsCellHtml(html){ return '<td data-label="操作" class="ops">' + html + '</td>'; }
 
+/* ================================================================
+   3. 账号列表、排序分页与表格渲染（含平台列定义与操作按钮）
+   ================================================================ */
 /* 五个平台列表共用同一套外壳：空态、搜索分页、表头、批量栏、事件重新绑定 */
 function renderAccountTable(p, d, cfg){
   const box = $('#list-' + p);
@@ -14613,6 +14622,9 @@ function renderDoubao(d){
   });
 }
 
+/* ================================================================
+   4. 统计页、积分走势图与 CSV 导出
+   ================================================================ */
 function renderStat(){
   const loaded = PLATFORM_KEYS.filter(function(k){ return state.data[k]; });
   if(!loaded.length){ $('#statAll').textContent = '—'; return; }
@@ -15287,6 +15299,9 @@ function load(p){
     });
 }
 
+/* ================================================================
+   5. 数据加载、Cron 状态与「全部签到」后台任务轮询
+   ================================================================ */
 function loadAll(){
   loadCronStatus();
   const tasks = [load('trae'), load('wb'), load('qoder'), load('doubao'), load('mm')];
@@ -15854,6 +15869,9 @@ $('#statExport').onclick = function(){
   setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1500);
 };
 
+/* ================================================================
+   6. 添加账号流程：Trae / WorkBuddy / Qoder / 豆包 / MiniMax
+   ================================================================ */
 /* ---------------- Trae 扫码登录 ---------------- */
 
 function startTraeQr(){
@@ -16696,6 +16714,9 @@ document.querySelectorAll('[data-search]').forEach(function(inp){
 });
 
 /* 账号备份：加密导出 / 导入 */
+/* ================================================================
+   7. 备份与恢复、主密钥迁移、登录设备管理、跨天自动刷新
+   ================================================================ */
 function backupPassphrase(){
   return String($('#backupPass').value || '');
 }
@@ -16974,6 +16995,9 @@ try{ sessionStorage.removeItem('signin-admin-pwd'); }catch(e){}
 try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
 `,
 `
+/* ================================================================
+   8. 辅助脚本下载、右键菜单、弹窗键盘模型与响应式细节
+   ================================================================ */
 /* 通知弹窗的绑定放这里：它必须等上面的弹窗 DOM 解析完 */
 (function(){
   let helperOs = (function(){
@@ -18420,6 +18444,20 @@ const PAGE_HTML = `<!DOCTYPE html>
 /* 入口                                                                */
 /* ------------------------------------------------------------------ */
 
+/* 路由索引（保持单文件下的线性 if 分发，只做导航；详细实现见对应分组）：
+ *   页面与静态：GET /、/index.html、/app.css、/app.js、/favicon.svg、/favicon.ico、
+ *              /apple-touch-icon.png、/health、/qq/openid-helper.mjs(.sha256)
+ *   登录与会话：POST /api/ping、GET /api/session、POST /api/logout、
+ *              GET /api/sessions、POST /api/sessions/revoke
+ *   版本与维护：GET /api/version（需登录，guardAdmin）、POST /api/maintenance/rekey、
+ *              GET /api/stats、POST /api/accounts/export、POST /api/accounts/import、
+ *              POST /api/accounts/enable
+ *   通知与任务：GET/POST /api/notify、POST /api/notify/test、POST /cron、
+ *              POST /api/run-all、POST /api/jobs/<id>/advance、GET /api/jobs/<id>
+ *   平台前缀：/{trae,wb,qoder,doubao,mm}/api/* 转发到对应平台模块；
+ *              内部 HMAC 令牌只允许 POST /api/run-one 与 POST /api/run-batch
+ */
+
 const SELF_ORIGIN_KEY = '__self_origin__';
 const SELF_ORIGIN_TTL_SEC = 7 * 86400;
 let _selfOriginCleared = false;
@@ -18813,6 +18851,8 @@ export default {
       }
 
       // 上游版本核对：接口突然不认请求时，先确认线上跑的是哪一版、用的是哪个客户端版本号
+      // 鉴权边界：与其它管理接口一致必须有效会话（guardAdmin）；匿名无凭据直接 401 且不查 KV；
+      // 无效会话只做限流检查（不计入密码失败桶与边缘限流桶）。
       if (path === '/api/version' && method === 'GET') {
         const a = await guardAdmin(request, env);
         if (!a.ok) return a.res;
