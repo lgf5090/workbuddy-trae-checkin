@@ -784,6 +784,51 @@ async function _openRecordWithKeys(keys, infoStr, text, aad) {
 }
 
 
+/* ------------------------------------------------------------------ */
+/* 跨平台登录 / 持久化公共片段                                          */
+/*                                                                     */
+/* 「登录成功快照」和「添加账号查重锁」在多个平台协议里结构一致；集中到 */
+/* 这里一份实现，避免改重试/TTL/报错文案时只改了一个平台。             */
+/* ------------------------------------------------------------------ */
+
+/** 读取登录成功快照（重复轮询幂等）；不存在或损坏时返回 null */
+async function readLoginDoneSnapshot(kv, key) {
+  const raw = await kv.get('login:done:' + key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** 登录成功快照的统一响应体：完整账号快照供前端乐观插入 */
+function loginDoneResponse(done) {
+  return json({
+    status: 'ok',
+    id: done.id,
+    label: done.label,
+    region: done.region,
+    ...(done.account ? { account: done.account } : {}),
+  });
+}
+
+/** 写入 5 分钟登录成功快照；写失败不影响主流程 */
+async function saveLoginDoneSnapshot(kv, key, acct, region, snapshot) {
+  await kv.put(
+    'login:done:' + key,
+    JSON.stringify({ id: acct.id, label: acct.label, region, account: snapshot }),
+    { expirationTtl: 300 },
+  ).catch(() => null);
+}
+
+/** 「查重 + 写入」放同一把账号锁里，避免并发授权同一账号产生两条记录 */
+async function withAddAccountLock(kv, identity, fn) {
+  const locked = await withKvLock(kv, 'add:' + hashHex(identity), fn, 60000);
+  if (locked.busy) throw new Error('正在添加同一个账号，请稍后重试');
+  return locked.value;
+}
+
 /* ================================================================== */
 /* 平台共用管道：账号存储 / 列表摘要 / 批量执行 / 统计 / 路由            */
 /*                                                                     */
@@ -4073,9 +4118,7 @@ function accountUid(acct) {
 /** 「查重 + 写入」放在同一把锁里，避免并发提交同一个账号产生两条记录 */
 async function persistAccount(env, args) {
   const identity = String(args.uid || '').trim() || accountUid({ accessToken: args.accessToken }) || String(args.refreshToken || '');
-  const locked = await withKvLock(env.WB_KV, 'add:' + hashHex(identity), () => persistAccountInner(env, args), 60000);
-  if (locked.busy) throw new Error('正在添加同一个账号，请稍后重试');
-  return locked.value;
+  return withAddAccountLock(env.WB_KV, identity, () => persistAccountInner(env, args));
 }
 
 async function persistAccountInner(env, { refreshToken, label, accessToken, region = 'cn', uid: inputUid = '', domain = '' }) {
@@ -4671,21 +4714,8 @@ async function handleLoginPoll(request, env) {
   if (!known) {
     // 幂等：成功后会把会话删掉，但多标签页/在途请求仍会再问一次。
     // 留 5 分钟的成功快照，让重复轮询拿到同一份结果，而不是 400 覆盖掉成功提示。
-    const done = await env.WB_KV.get(`login:done:${state}`);
-    if (done) {
-      try {
-        const d = JSON.parse(done);
-        return json({
-          status: 'ok',
-          id: d.id,
-          label: d.label,
-          region: d.region,
-          ...(d.account ? { account: d.account } : {}),
-        });
-      } catch {
-        /* 快照损坏就按过期处理 */
-      }
-    }
+    const done = await readLoginDoneSnapshot(env.WB_KV, state);
+    if (done) return loginDoneResponse(done);
     return json({ error: '登录会话已过期，请重新获取二维码' }, 400);
   }
 
@@ -4710,11 +4740,7 @@ async function handleLoginPoll(request, env) {
     region: region.key,
   });
   const snapshot = kit.publicAccount(acct, Date.now(), bjDay());
-  await env.WB_KV.put(
-    `login:done:${state}`,
-    JSON.stringify({ id: acct.id, label: acct.label, region: region.key, account: snapshot }),
-    { expirationTtl: 300 },
-  ).catch(() => null);
+  await saveLoginDoneSnapshot(env.WB_KV, state, acct, region.key, snapshot);
   await env.WB_KV.delete(`login:${state}`);
   return json({
     status: 'ok',
@@ -5309,21 +5335,8 @@ async function handleLoginPoll(request, env) {
   if (!raw) {
     // 幂等：成功后会话被删，但多标签页/在途请求仍会再问一次；
     // 留 5 分钟的成功快照，重复轮询拿到同一份结果而不是 400。
-    const done = await env.QODER_KV.get(`login:done:${nonce}`);
-    if (done) {
-      try {
-        const d = JSON.parse(done);
-        return json({
-          status: 'ok',
-          id: d.id,
-          label: d.label,
-          region: d.region,
-          ...(d.account ? { account: d.account } : {}),
-        });
-      } catch {
-        /* 快照损坏就按过期处理 */
-      }
-    }
+    const done = await readLoginDoneSnapshot(env.QODER_KV, nonce);
+    if (done) return loginDoneResponse(done);
     return json({ error: '授权会话已过期，请重新点「添加账号」' }, 400);
   }
 
@@ -5402,11 +5415,7 @@ async function handleLoginPoll(request, env) {
   });
   // 返回完整账号快照：KV 列表读取可能滞后，前端先乐观插入再等列表追平
   const snapshot = kit.publicAccount(acct, Date.now(), bjDay());
-  await env.QODER_KV.put(
-    `login:done:${nonce}`,
-    JSON.stringify({ id: acct.id, label: acct.label, region: region.key, account: snapshot }),
-    { expirationTtl: 300 },
-  ).catch(() => null);
+  await saveLoginDoneSnapshot(env.QODER_KV, nonce, acct, region.key, snapshot);
   await env.QODER_KV.delete(loginKey(nonce)).catch(() => null);
   return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key, account: snapshot });
 }
@@ -5415,9 +5424,7 @@ async function handleLoginPoll(request, env) {
 /** 「查重 + 写入」放在同一把锁里，避免并发授权同一个账号产生两条记录 */
 async function persistAccount(env, args) {
   const identity = String(args.userId || '').trim() || String(args.refreshToken || '').trim();
-  const locked = await withKvLock(env.QODER_KV, 'add:' + hashHex(identity), () => persistAccountInner(env, args), 60000);
-  if (locked.busy) throw new Error('正在添加同一个账号，请稍后重试');
-  return locked.value;
+  return withAddAccountLock(env.QODER_KV, identity, () => persistAccountInner(env, args));
 }
 
 async function persistAccountInner(env, { accessToken, refreshToken, userId, email, machineId, region = 'cn' }) {
@@ -8227,21 +8234,8 @@ async function handleLoginPoll(request, env) {
   const key = loginKey(nonce);
   const raw = await env.MM_KV.get(key);
   if (!raw) {
-    const done = await env.MM_KV.get(`login:done:${nonce}`);
-    if (done) {
-      try {
-        const d = JSON.parse(done);
-        return json({
-          status: 'ok',
-          id: d.id,
-          label: d.label,
-          region: d.region,
-          ...(d.account ? { account: d.account } : {}),
-        });
-      } catch {
-        /* 快照损坏按过期处理 */
-      }
-    }
+    const done = await readLoginDoneSnapshot(env.MM_KV, nonce);
+    if (done) return loginDoneResponse(done);
     return json({ status: 'expired', error: '授权会话已过期，请重新点「添加账号」' });
   }
 
@@ -8318,11 +8312,7 @@ async function handleLoginPoll(request, env) {
     return json({ error: e.message || String(e) }, 409);
   }
   const snapshot = kit.publicAccount(acct, Date.now(), bjDay());
-  await env.MM_KV.put(
-    `login:done:${nonce}`,
-    JSON.stringify({ id: acct.id, label: acct.label, region: region.key, account: snapshot }),
-    { expirationTtl: 300 },
-  ).catch(() => null);
+  await saveLoginDoneSnapshot(env.MM_KV, nonce, acct, region.key, snapshot);
   await env.MM_KV.delete(key).catch(() => null);
   return json({
     status: 'ok',
@@ -8335,9 +8325,7 @@ async function handleLoginPoll(request, env) {
 
 async function persistAccount(env, args) {
   const identity = str(args.subject) || str(args.refreshToken) || str(args.accessToken);
-  const locked = await withKvLock(env.MM_KV, 'add:' + hashHex(identity), () => persistAccountInner(env, args), 60000);
-  if (locked.busy) throw new Error('正在添加同一个账号，请稍后重试');
-  return locked.value;
+  return withAddAccountLock(env.MM_KV, identity, () => persistAccountInner(env, args));
 }
 
 async function persistAccountInner(env, { accessToken, refreshToken, expiresAtMs, expiresIn = 3600, subject = '', region = 'cn' }) {
