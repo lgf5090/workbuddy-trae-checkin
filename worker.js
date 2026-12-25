@@ -1246,6 +1246,49 @@ function makePlatformKit(spec) {
   }
 
   /**
+   * 备份导入单个账号：全程持有账号锁，默认与本地已有记录合并：
+   *  - 凭证字段以备份为准（恢复登录态）；
+   *  - 本地较新的运行状态 / 积分 / 备注 / 启停状态默认保留，避免用旧备份倒回签到结果；
+   *  - overwriteMeta=true 时用备份里的元信息覆盖；
+   *  - 已删除（tombstone）账号默认跳过，allowRestoreDeleted=true 才移除墓碑并恢复。
+   * 返回 { ok, action: created|restored|overwritten|skipped|failed }。
+   */
+  async function importAccount(env, acct, opts = {}) {
+    const id = String((acct && acct.id) || '').trim();
+    if (!id) return { ok: false, action: 'failed' };
+    const overwriteMeta = opts.overwriteMeta === true;
+    const allowRestoreDeleted = opts.allowRestoreDeleted === true;
+    const locked = await withAccountLock(env, id, async (fresh) => {
+      if (!fresh) {
+        let restored = false;
+        if (await isDeleted(env, id)) {
+          if (!allowRestoreDeleted) return { ok: false, action: 'skipped' };
+          await kv(env).delete('deleted:' + id);
+          restored = true;
+        }
+        const ok = await putAccount(env, { ...acct, id, enabled: acct.enabled !== false });
+        return { ok, action: ok ? (restored ? 'restored' : 'created') : 'skipped' };
+      }
+      let merged;
+      if (overwriteMeta) {
+        merged = { ...acct, id };
+      } else {
+        const PRESERVE = [
+          'lastState', 'lastMsg', 'lastRun', 'lastOkDate', 'lastCredit', 'totalCredit', 'credits',
+          'balanceAt', 'creditSource', 'failStreak', 'cooldownUntil', 'streak', 'total', 'totalSigned', 'enabled',
+        ];
+        merged = { ...acct, id };
+        for (const k of PRESERVE) if (fresh[k] !== undefined) merged[k] = fresh[k];
+        if (String(acct.label || '').trim()) merged.label = acct.label;
+      }
+      const ok = await putAccount(env, merged);
+      return { ok, action: ok ? 'overwritten' : 'skipped' };
+    }, 30000, { ignoreRunLock: true, tolerateError: true });
+    if (locked.busy) return { ok: false, action: 'busy' };
+    return locked.value || { ok: false, action: 'failed' };
+  }
+
+  /**
    * 月度成功位图：只给连签用，记录「这一天成功过」。
    * 值形如 { [id]: '0101...' }（下标 0 是 1 号），一个月一个键，
    * 不会随着月份里的明细增长而变大。
@@ -2139,6 +2182,7 @@ function makePlatformKit(spec) {
     listEnabledAccounts,
     getAccount,
     putAccount,
+    importAccount,
     findByIndex,
     publicAccount,
     recordStats,
@@ -3672,7 +3716,7 @@ const __mod = {
 return {
   fetch: __mod.fetch,
   // 备份导入用：走 kit 的 putAccount，metadata 与去重索引一起写，且不会复活已删除的账号
-  importAccount: (env, acct) => kit.putAccount(env, acct),
+  importAccount: (env, acct, opts) => kit.importAccount(env, acct, opts),
   __test: { importPrivateKey },
 };
 })();
@@ -4835,7 +4879,7 @@ const __mod = {
 return {
   fetch: __mod.fetch,
   // 备份导入用：走 kit 的 putAccount，metadata 与去重索引一起写，且不会复活已删除的账号
-  importAccount: (env, acct) => kit.putAccount(env, acct),
+  importAccount: (env, acct, opts) => kit.importAccount(env, acct, opts),
 };
 })();
 
@@ -6052,7 +6096,7 @@ const __mod = {
 return {
   fetch: __mod.fetch,
   // 备份导入用：走 kit 的 putAccount，metadata 与去重索引一起写，且不会复活已删除的账号
-  importAccount: (env, acct) => kit.putAccount(env, acct),
+  importAccount: (env, acct, opts) => kit.importAccount(env, acct, opts),
   __test: { machineIdentityFor },
 };
 })();
@@ -7505,7 +7549,7 @@ const __mod = {
 return {
   fetch: __mod.fetch,
   // 备份导入用：走 kit 的 putAccount，metadata 与去重索引一起写，且不会复活已删除的账号
-  importAccount: (env, acct) => kit.putAccount(env, acct),
+  importAccount: (env, acct, opts) => kit.importAccount(env, acct, opts),
 };
 })();
 
@@ -8435,7 +8479,7 @@ const __mod = {
 return {
   fetch: __mod.fetch,
   // 备份导入用：走 kit 的 putAccount，metadata 与去重索引一起写，且不会复活已删除的账号
-  importAccount: (env, acct) => kit.putAccount(env, acct),
+  importAccount: (env, acct, opts) => kit.importAccount(env, acct, opts),
 };
 })();
 
@@ -9479,7 +9523,9 @@ async function setAllAccountsEnabled(env, ctx, enabled, { cursors = {}, limit = 
 const BACKUP_FORMAT = 'signin-backup-v1';
 const BACKUP_KDF_ITERATIONS = 60000;
 const BACKUP_KDF_MIN_ITERATIONS = 10000;
-const BACKUP_KDF_MAX_ITERATIONS = 100000;
+const BACKUP_KDF_MAX_ITERATIONS = 100000; // 导出/默认上限保持 10 万次
+// 导入端放宽到 2,000,000：其他客户端/未来版本导出的备份可能用更高迭代次数（仍受 Workers CPU 预算约束，属已登录可信入口）
+const BACKUP_KDF_IMPORT_MAX = 2000000;
 
 /**
  * 导出用的迭代次数。默认 6 万：免费版每次调用只有 10ms CPU，PBKDF2 再高就会直接
@@ -9498,9 +9544,10 @@ function backupPassphraseOk(pass) {
   return classes >= 2;
 }
 
-/** 导入只做长度兜底：历史备份可能是 8 位口令，不能用新规则拒掉 */
+/** 导入只做长度兜底：历史备份可能是 8 位口令，放宽到 6 位但不能空口令（空口令等于无加密） */
+const BACKUP_MIN_PASSPHRASE_LEN = 6;
 function backupPassphraseLenOk(pass) {
-  return typeof pass === 'string' && pass.length >= 1 && pass.length <= 128;
+  return typeof pass === 'string' && pass.length >= BACKUP_MIN_PASSPHRASE_LEN && pass.length <= 128;
 }
 
 async function backupKey(passphrase, salt, iterations) {
@@ -9540,7 +9587,7 @@ async function decryptBackup(envelope, passphrase) {
   const iterations = Number(envelope.kdf && envelope.kdf.iterations);
   // 上限必须和导出端一致：导入请求里的 iterations 是攻击者可控的，放到 100 万次
   // 等于给已登录会话一个「一次请求打满 CPU」的开关。
-  if (!Number.isFinite(iterations) || iterations < BACKUP_KDF_MIN_ITERATIONS || iterations > BACKUP_KDF_MAX_ITERATIONS) {
+  if (!Number.isFinite(iterations) || iterations < BACKUP_KDF_MIN_ITERATIONS || iterations > BACKUP_KDF_IMPORT_MAX) {
     throw new Error('备份 KDF 参数不正确');
   }
   const key = await backupKey(passphrase, b64decode(envelope.kdf.salt), iterations);
@@ -9590,6 +9637,13 @@ async function exportAllAccounts(env) {
   return accounts;
 }
 
+const IMPORT_SESSION_PREFIX = 'import:session:';
+const IMPORT_SESSION_TTL = 15 * 60;
+function importSessionPass(env) {
+  // 暂存包用服务端密钥派生口令再加密，KV 中不落明文令牌；每次解密仅 1 万次 PBKDF2
+  return 'signin-import-session:' + String(env.MASTER_KEY || env.ADMIN_TOKEN || '').slice(0, 48);
+}
+
 /** 导入账号：按 id 覆盖写入当前 MASTER_KEY，并清掉删除 tombstone；metadata 由列表渐进重建 */
 /** 单次导入最多处理多少条：每条都要加锁+读 tombstone+重加密+维护索引，批次越小越不容易触发 CPU/KV 配额上限 */
 const IMPORT_BATCH = 20;
@@ -9605,7 +9659,7 @@ const DEDUP_FALLBACK_LIMIT = 100;
  *   避免单次调用超过 KV 操作数上限或触发 1102。
  * - dryRun：只读预览「将新增 / 覆盖 / 跳过」，不写任何数据。
  */
-async function importAllAccounts(env, accounts, { dryRun = false, offset = 0, limit = IMPORT_BATCH } = {}) {
+async function importAllAccounts(env, accounts, { dryRun = false, offset = 0, limit = IMPORT_BATCH, overwriteMeta = false, allowRestoreDeleted = false } = {}) {
   if (!env.KV) throw new Error('未绑定 KV');
   if (!String(env.MASTER_KEY || '').trim()) throw new Error('缺少 MASTER_KEY');
   const mods = new Map(platformModules(env).map(([k, mod, e]) => [k, { mod, e }]));
@@ -9626,7 +9680,7 @@ async function importAllAccounts(env, accounts, { dryRun = false, offset = 0, li
     platforms: {},
   };
   const bucket = (p) => (out.platforms[p] = out.platforms[p] || {
-    imported: 0, created: 0, overwritten: 0, skipped: 0, failed: 0,
+    imported: 0, created: 0, overwritten: 0, skipped: 0, failed: 0, restored: 0, busy: 0,
   });
   for (const { platform, raw } of slice) {
     const st = bucket(platform);
@@ -9644,17 +9698,26 @@ async function importAllAccounts(env, accounts, { dryRun = false, offset = 0, li
           kv.get('acct:' + id).catch(() => null),
           kv.get('deleted:' + id).catch(() => null),
         ]);
-        if (deleted) st.skipped++;
-        else if (exists) st.overwritten++;
+        if (deleted) {
+          if (allowRestoreDeleted) { st.created++; st.restored++; } else st.skipped++;
+        } else if (exists) st.overwritten++;
         else st.created++;
         continue;
       }
-      const ok = await m.mod.importAccount(m.e, obj);
-      if (ok) st.imported++; else st.skipped++;
+      const r = await m.mod.importAccount(m.e, obj, { overwriteMeta, allowRestoreDeleted });
+      const action = r && typeof r === 'object' ? r.action : (r ? 'created' : 'skipped');
+      if (action === 'created') { st.imported++; st.created++; }
+      else if (action === 'restored') { st.imported++; st.created++; st.restored++; }
+      else if (action === 'overwritten') { st.imported++; st.overwritten++; }
+      else if (action === 'busy') { st.busy++; }
+      else if (action === 'failed') { st.failed++; }
+      else st.skipped++;
     } catch {
       st.failed++;
     }
   }
+  const plats = Object.values(out.platforms);
+  out.partial = plats.some((st) => st.busy > 0 || st.failed > 0);
   return out;
 }
 
@@ -16330,15 +16393,19 @@ $('#backupExport').onclick = function(){
 /* 导入分两步：先只读预览（新增 / 覆盖 / 跳过），用户确认后再分批写入。
    一次调用只处理一批账号，前端按 next 游标循环，避免单次调用超过 KV 操作数上限或触发 1102。 */
 function importTotals(platforms){
-  const t = { imported:0, created:0, overwritten:0, skipped:0, failed:0 };
+  const t = { imported:0, created:0, overwritten:0, skipped:0, failed:0, restored:0, busy:0 };
   Object.keys(platforms || {}).forEach(function(k){
     const st = platforms[k] || {};
     Object.keys(t).forEach(function(key){ t[key] += Number(st[key] || 0); });
   });
   return t;
 }
-function importLoop(pass, payload, offset, acc, dryRun){
-  return api('/api/accounts/import', { method:'POST', body: JSON.stringify({ passphrase: pass, payload: payload, offset: offset, dryRun: !!dryRun }), timeout:120000 })
+function importLoop(pass, payload, offset, acc, dryRun, opts, importId){
+  const flags = opts || {};
+  const body = importId && !dryRun
+    ? { importId: importId, offset: offset, dryRun: false, overwriteMeta: !!flags.overwriteMeta, allowRestoreDeleted: !!flags.allowRestoreDeleted }
+    : { passphrase: pass, payload: payload, offset: offset, dryRun: !!dryRun, overwriteMeta: !!flags.overwriteMeta, allowRestoreDeleted: !!flags.allowRestoreDeleted };
+  return api('/api/accounts/import', { method:'POST', body: JSON.stringify(body), timeout:120000 })
     .then(function(r){
       const t = importTotals(r.platforms);
       Object.keys(t).forEach(function(k){ acc[k] += t[k]; });
@@ -16346,7 +16413,7 @@ function importLoop(pass, payload, offset, acc, dryRun){
       if(r.total) backupMessage((dryRun ? '正在核对…' : '导入中…') + '（已处理 ' + Math.min(done, r.total) + ' / ' + r.total + '）');
       if(r.next != null){
         if(Number(r.next) <= Number(offset)) throw new Error('导入游标异常，已中止防止死循环');
-        return importLoop(pass, payload, r.next, acc, dryRun);
+        return importLoop(pass, payload, r.next, acc, dryRun, flags, r.importId || importId);
       }
       return acc;
     }, function(e){
@@ -18498,31 +18565,58 @@ export default {
         if (!a.ok) return a.res;
         const body = await readBody(request);
         if (!body) return json({ error: '请求体JSON格式错误' }, 400);
-        if (!backupPassphraseLenOk(body.passphrase)) {
-          return json({ error: '请输入备份口令（1-128 个字符）' }, 400);
-        }
-        let envelope = body.payload;
-        if (typeof envelope === 'string') {
-          try { envelope = JSON.parse(envelope); } catch { envelope = null; }
-        }
-        if (!envelope || typeof envelope !== 'object') {
-          return json({ error: '缺少备份内容' }, 400);
-        }
-        let payload;
-        try {
-          payload = await decryptBackup(envelope, String(body.passphrase));
-        } catch (e) {
-          return json({ error: '备份解密失败：' + friendlyError(e) }, 400);
+        // 暂存会话：首批发 payload+口令，服务端解密后把明文账号包用服务端密钥加密暂存 15 分钟，
+        // 后续批次只带 importId（不再重复上传整包、不再重复 6 万次 PBKDF2）；不落明文令牌。
+        const sid = String(body.importId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        let payload = null;
+        let stageId = '';
+        if (sid && body.dryRun !== true) {
+          if (!env.KV) return json({ error: '未绑定 KV' }, 500);
+          const rawStage = await env.KV.get(IMPORT_SESSION_PREFIX + sid).catch(() => null);
+          if (!rawStage) return json({ error: '导入会话已过期，请重新导入' }, 400);
+          try {
+            payload = await decryptBackup(JSON.parse(rawStage), importSessionPass(env));
+          } catch {
+            return json({ error: '导入会话无效，请重新导入' }, 400);
+          }
+          stageId = sid;
+        } else {
+          if (!backupPassphraseLenOk(body.passphrase)) {
+            return json({ error: '请输入备份口令（6-128 个字符）' }, 400);
+          }
+          let envelope = body.payload;
+          if (typeof envelope === 'string') {
+            try { envelope = JSON.parse(envelope); } catch { envelope = null; }
+          }
+          if (!envelope || typeof envelope !== 'object') {
+            return json({ error: '缺少备份内容' }, 400);
+          }
+          try {
+            payload = await decryptBackup(envelope, String(body.passphrase));
+          } catch (e) {
+            return json({ error: '备份解密失败：' + friendlyError(e) }, 400);
+          }
+          if (body.dryRun !== true && env.KV) {
+            stageId = randomHex(12);
+            const envStage = await encryptBackup(payload, importSessionPass(env), BACKUP_KDF_MIN_ITERATIONS);
+            await env.KV.put(IMPORT_SESSION_PREFIX + stageId, JSON.stringify(envStage), { expirationTtl: IMPORT_SESSION_TTL }).catch(() => null);
+          }
         }
         const result = await importAllAccounts(env, payload.accounts, {
           dryRun: body.dryRun === true,
           offset: Math.max(0, Number(body.offset) || 0),
           limit: Math.max(1, Math.min(Number(body.limit) || IMPORT_BATCH, IMPORT_BATCH)),
+          overwriteMeta: body.overwriteMeta === true,
+          allowRestoreDeleted: body.allowRestoreDeleted === true,
         });
         if (body.dryRun !== true) {
-          logEvent(env, 'info', 'accounts.import', { offset: result.offset, processed: result.processed, platforms: result.platforms });
+          if (stageId && result.next == null && env.KV) {
+            await env.KV.delete(IMPORT_SESSION_PREFIX + stageId).catch(() => null);
+            stageId = '';
+          }
+          logEvent(env, 'info', 'accounts.import', { offset: result.offset, processed: result.processed, platforms: result.platforms, partial: !!result.partial });
         }
-        return json({ ok: true, ...result });
+        return json({ ok: true, ...result, ...(stageId ? { importId: stageId } : {}) });
       }
 
       if (path === '/api/accounts/enable' && method === 'POST') {
