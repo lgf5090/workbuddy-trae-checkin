@@ -654,6 +654,16 @@ function recordMetric(env, name, blobs = [], doubles = []) {
   } catch { /* 指标是旁路，失败不影响签到 */ }
 }
 
+/* 节流的旁路告警：同一 tag 每 isolate 每分钟最多一条，避免日志风暴本身消耗 CPU */
+const _warnThrottle = new Map();
+function warnThrottled(env, tag, event, err, fields = {}) {
+  const now = Date.now();
+  if (now - (_warnThrottle.get(tag) || 0) < 60000) return;
+  if (_warnThrottle.size > 64) _warnThrottle.clear();
+  _warnThrottle.set(tag, now);
+  logEvent(env, 'warn', event, { ...fields, error: String((err && err.message) || err || '') });
+}
+
 /** 稳定的短哈希：页面/静态资源 ETag 用 */
 function hashHex(str) {
   let h = 2166136261;
@@ -1268,7 +1278,11 @@ function makePlatformKit(spec) {
     if (indexOf) {
       try {
         for (const it of indexOf(acct) || []) await indexPut(env, it.kind, it.value, acct.id);
-      } catch { /* 索引是旁路 */ }
+      } catch (e) {
+        // 索引是旁路（账号本身已写入），但失败会让按 uid/sessionid 查重失效，留一条节流告警
+        warnThrottled(env, 'account.index_failed:' + platform, 'account.index_failed', e, { platform, account: acct.id });
+        recordMetric(env, 'account_error', [platform, 'index'], [1]);
+      }
     }
     return true;
   }
@@ -9667,8 +9681,9 @@ async function exportAllAccounts(env) {
       try {
         const opened = await _openRecordWithKeys(keys, info, raw, 'acct:' + id);
         rows.push({ ...opened.obj, id });
-      } catch {
-        /* 解不开的坏记录不导出，避免整包失败 */
+      } catch (e) {
+        /* 解不开的坏记录不导出，避免整包失败；计数留痕便于发现坏记录 */
+        warnThrottled(env, 'export.decrypt_failed:' + platform, 'export.record_decrypt_failed', e, { platform, account: id });
       }
     });
     rows.sort((a, b) => String(a.id).localeCompare(String(b.id)));
@@ -9779,8 +9794,9 @@ function cronPlatforms(env, cron) {
         return Array.isArray(v) ? v.filter((k) => typeof k === 'string') : null;
       }
       return null;
-    } catch {
-      /* JSON 写坏就按历史规则 */
+    } catch (e) {
+      /* JSON 写坏就按历史规则，但配置错误要能在日志里查到 */
+      warnThrottled(env, 'cron.platforms_invalid', 'cron.platforms_invalid', e);
     }
   }
   return String(cron || '') === '20 2 * * *' ? ['qoder'] : null;
@@ -9798,8 +9814,9 @@ async function runCronJob(env, cron, ctx = null, opts = {}) {
     if (!origin && env.KV) {
       try {
         origin = readSelfOriginValue(await env.KV.get(SELF_ORIGIN_KEY));
-      } catch {
+      } catch (e) {
         /* 读不到就让模块降级为直接执行 */
+        warnThrottled(env, 'cron.origin_read', 'cron.origin_read_failed', e, { cron });
       }
     }
     // 北京 08:10（UTC 00:10）五个平台全跑；08:40（UTC 00:40）再补跑一轮，
@@ -10029,7 +10046,9 @@ async function resolveSelfOrigin(env) {
   if (!origin && env && env.KV) {
     try {
       origin = readSelfOriginValue(await env.KV.get(SELF_ORIGIN_KEY));
-    } catch { /* 读不到按未学习处理 */ }
+    } catch (e) { /* 读不到按未学习处理 */
+      warnThrottled(env, 'self_origin.read', 'self_origin.read_failed', e);
+    }
   }
   return origin || '';
 }
@@ -10068,12 +10087,16 @@ async function startRunAllJob(env, { force = false, source = 'ui', keys = null, 
           if (source === 'cron' || j.cronTriggered) j.cronTriggered = true;
           if (source === 'cron' && cron && !j.cron) j.cron = String(cron).slice(0, 64);
           j.updatedAt = Date.now();
-          await env.KV.put('system:job:' + active, JSON.stringify(j), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
+          await env.KV.put('system:job:' + active, JSON.stringify(j), { expirationTtl: RUN_JOB_TTL_SEC }).catch((e) => {
+            warnThrottled(env, 'job.merge_write', 'job.merge_write_failed', e, { jobId: active });
+          });
           return active;
         }
       }
     }
-  } catch { /* 读不到就新建 */ }
+  } catch (e) { /* 读不到就新建 */
+    warnThrottled(env, 'job.start_read', 'job.start_read_failed', e);
+  }
   const jobId = randomHex(8);
   const job = {
     id: jobId,
@@ -10103,7 +10126,9 @@ async function clearActiveJob(env, jobId) {
     if (String((await env.KV.get(RUN_JOB_ACTIVE_KEY)) || '') === String(jobId)) {
       await env.KV.delete(RUN_JOB_ACTIVE_KEY);
     }
-  } catch { /* 清不掉等 TTL 过期 */ }
+  } catch (e) { /* 清不掉等 TTL 过期 */
+    warnThrottled(env, 'job.active_clear', 'job.active_clear_failed', e, { jobId });
+  }
 }
 
 /**
@@ -10123,7 +10148,10 @@ async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0, leaseTt
     const raw = await env.KV.get(jobKey);
     if (!raw) return null;
     let job;
-    try { job = JSON.parse(raw); } catch { return null; }
+    try { job = JSON.parse(raw); } catch (e) {
+      warnThrottled(env, 'job.snapshot_corrupt', 'job.snapshot_corrupt', e, { jobId });
+      return null;
+    }
     if (!job || job.status !== 'running') return job;
     if (!job.platforms || typeof job.platforms !== 'object') job.platforms = {};
     if (!job.platformErrors || typeof job.platformErrors !== 'object') job.platformErrors = {};
@@ -10256,8 +10284,12 @@ async function advanceRunAllJob(env, origin, jobId, ctx, { budgetMs = 0, leaseTt
       }
       // 通知不再和定稿绑死在同一段 waitUntil 预算里：先把待通知摘要写入 pending 标记（TTL 15 分钟），
       // 再尝试发送一次；若被运行时截断/超时导致标记未删除，后续首次 GET /api/jobs/:id 或 /advance 会补发。
-      await env.KV.put(NOTIFY_PENDING_PREFIX + jobId, JSON.stringify(result), { expirationTtl: NOTIFY_PENDING_TTL }).catch(() => null);
-      try { await flushPendingNotify(env, jobId); } catch { /* 通知失败不影响任务结果 */ }
+      await env.KV.put(NOTIFY_PENDING_PREFIX + jobId, JSON.stringify(result), { expirationTtl: NOTIFY_PENDING_TTL }).catch((e) => {
+        warnThrottled(env, 'notify.pending_write', 'notify.pending_write_failed', e, { jobId });
+      });
+      try { await flushPendingNotify(env, jobId); } catch (e) { /* 通知失败不影响任务结果 */
+        warnThrottled(env, 'notify.flush_failed', 'notify.flush_failed', e, { jobId });
+      }
       return job;
     }
     await env.KV.put(jobKey, JSON.stringify(job), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
@@ -10325,11 +10357,21 @@ async function flushPendingNotify(env, jobId) {
     const raw = await env.KV.get(pendingKey);
     if (!raw) return { done: true };
     let result;
-    try { result = JSON.parse(raw); } catch { await env.KV.delete(pendingKey).catch(() => null); return { done: true }; }
+    try { result = JSON.parse(raw); } catch (e) {
+      warnThrottled(env, 'notify.pending_corrupt', 'notify.pending_corrupt', e, { jobId });
+      await env.KV.delete(pendingKey).catch((err) => {
+        warnThrottled(env, 'notify.pending_delete', 'notify.pending_delete_failed', err, { jobId });
+      });
+      return { done: true };
+    }
     await finalizeRunNotifications(env, result);
     const failed = !!(result.notifyError && result.notifyError.length);
-    if (!failed) await env.KV.delete(pendingKey).catch(() => null);
-    else await env.KV.put(pendingKey, JSON.stringify(result), { expirationTtl: NOTIFY_PENDING_TTL }).catch(() => null);
+    if (!failed) await env.KV.delete(pendingKey).catch((e) => {
+      warnThrottled(env, 'notify.pending_delete', 'notify.pending_delete_failed', e, { jobId });
+    });
+    else await env.KV.put(pendingKey, JSON.stringify(result), { expirationTtl: NOTIFY_PENDING_TTL }).catch((e) => {
+      warnThrottled(env, 'notify.pending_write', 'notify.pending_write_failed', e, { jobId });
+    });
     // 把最终发送状态写回任务快照（仅改通知相关字段，不参与推进）
     try {
       const jobKey = 'system:job:' + jobId;
@@ -10341,10 +10383,14 @@ async function flushPendingNotify(env, jobId) {
           if (failed) j.notifyError = result.notifyError;
           else delete j.notifyError;
           j.updatedAt = Date.now();
-          await env.KV.put(jobKey, JSON.stringify(j), { expirationTtl: RUN_JOB_TTL_SEC }).catch(() => null);
+          await env.KV.put(jobKey, JSON.stringify(j), { expirationTtl: RUN_JOB_TTL_SEC }).catch((e) => {
+            warnThrottled(env, 'notify.job_backfill', 'notify.job_backfill_failed', e, { jobId });
+          });
         }
       }
-    } catch { /* 任务快照回写失败不影响通知结果 */ }
+    } catch (e) { /* 任务快照回写失败不影响通知结果 */
+      warnThrottled(env, 'notify.job_backfill', 'notify.job_backfill_failed', e, { jobId });
+    }
     return { done: !failed, errors: result.notifyError || [] };
   }, 30000);
   if (locked.busy) return null;
@@ -10826,7 +10872,9 @@ async function qqAccessToken(env, cfg) {
         if (cached && cached.appId === cfg.appId && cached.exp > Date.now()) return cached.token;
       }
     }
-  } catch { /* KV 读取失败就继续换 token */ }
+  } catch (e) { /* KV 读取失败就继续换 token */
+    warnThrottled(env, 'notify.qq_token_read', 'notify.qq_token_read_failed', e);
+  }
 
   const r = await notifyFetch('https://bots.qq.com/app/getAppAccessToken', {
     headers: { 'content-type': 'application/json' },
@@ -10840,7 +10888,9 @@ async function qqAccessToken(env, cfg) {
   const entry = { appId: cfg.appId, token, exp: Date.now() + Math.max(60, ttl - 120) * 1000 };
   try {
     if (env && env.KV) await env.KV.put(kvKey, await nvSeal(env, entry, info), { expirationTtl: Math.max(120, ttl) });
-  } catch { /* 缓存写入失败不影响本次发送 */ }
+  } catch (e) { /* 缓存写入失败不影响本次发送 */
+    warnThrottled(env, 'notify.qq_token_write', 'notify.qq_token_write_failed', e);
+  }
   return token;
 }
 
@@ -10853,12 +10903,16 @@ async function sendQQ(env, cfg, text, { alert = false } = {}) {
   const cap = Math.max(1, Number(env?.QQ_DAILY_LIMIT) || 3);
   const send = async () => {
     let sent = 0;
-    try { sent = Number(await env?.KV?.get(capKey)) || 0; } catch { /* 读不到就按 0 算 */ }
+    try { sent = Number(await env?.KV?.get(capKey)) || 0; } catch (e) { /* 读不到就按 0 算，但留痕便于发现 KV 故障 */
+      warnThrottled(env, 'notify.qq_cap_read', 'notify.qq_cap_read_failed', e);
+    }
     if (sent >= cap) throw new Error(`QQ 今日已发送 ${sent} 条，达到上限 ${cap}，已跳过`);
     const token = await qqAccessToken(env, cfg);
     // 换 token 期间可能已有别的发送方推进了计数：发送前再读一次，避免突破每日上限。
     let latest = sent;
-    try { latest = Math.max(latest, Number(await env?.KV?.get(capKey)) || 0); } catch { /* 读不到就按本地值 */ }
+    try { latest = Math.max(latest, Number(await env?.KV?.get(capKey)) || 0); } catch (e) { /* 读不到就按本地值 */
+      warnThrottled(env, 'notify.qq_cap_read', 'notify.qq_cap_read_failed', e);
+    }
     if (latest >= cap) throw new Error(`QQ 今日已发送 ${latest} 条，达到上限 ${cap}，已跳过`);
     const base = cfg.sandbox ? 'https://sandbox.api.sgroup.qq.com' : 'https://api.sgroup.qq.com';
     const r = await notifyFetch(base + '/v2/users/' + encodeURIComponent(cfg.openid) + '/messages', {
@@ -10868,7 +10922,9 @@ async function sendQQ(env, cfg, text, { alert = false } = {}) {
     if (r.status >= 400) {
       throw new Error('QQ 发送失败 HTTP ' + r.status + '：' + (r.json.message || r.text.slice(0, 140)));
     }
-    try { await env.KV.put(capKey, String(latest + 1), { expirationTtl: 172800 }); } catch { /* 计数失败不影响发送 */ }
+    try { await env.KV.put(capKey, String(latest + 1), { expirationTtl: 172800 }); } catch (e) { /* 计数失败不影响发送 */
+      warnThrottled(env, 'notify.qq_cap_write', 'notify.qq_cap_write_failed', e);
+    }
   };
   // 计数 + 发送 + 自增放在同一把锁里，避免并发时突破每日上限；TTL 60s 覆盖取 token + 发消息 + KV 重试耗时
   const locked = await withKvLock(env?.KV, (alert ? 'qq-alert-cap:' : 'qq-cap:') + bjDay(), send, 60000);
@@ -11411,7 +11467,9 @@ async function readStatDeltas(env, platform, days) {
   try {
     const dirty = await env.KV.get(prefix + 'dirty');
     if (!dirty) return [];
-  } catch { /* 读失败兜底走 list */ }
+  } catch (e) { /* 读失败兜底走 list，但要留痕：dirty 读失败会放大成每次冷读都 list */
+    warnThrottled(env, 'stats.dirty_read:' + platform, 'stats.dirty_read_failed', e, { platform });
+  }
   const keys = [];
   try {
     let cursor;
@@ -11427,17 +11485,23 @@ async function readStatDeltas(env, platform, days) {
       }
       cursor = r.list_complete || keys.length >= 200 ? null : r.cursor;
     } while (cursor);
-  } catch {
+  } catch (e) {
+    warnThrottled(env, 'stats.delta_list:' + platform, 'stats.delta_list_failed', e, { platform });
     return [];
   }
   if (!keys.length) return [];
   const vals = await runPool(keys, 5, async (k) => {
-    const raw = await env.KV.get(k).catch(() => null);
+    const raw = await env.KV.get(k).catch((e) => {
+      warnThrottled(env, 'stats.delta_get:' + platform, 'stats.delta_read_failed', e, { platform });
+      return null;
+    });
     if (!raw) return null;
     try {
       const obj = JSON.parse(raw);
       if (obj && Array.isArray(obj.rows)) { obj._key = k; return obj; }
-    } catch { /* 损坏的 delta 跳过 */ }
+    } catch (e) { /* 损坏的 delta 跳过 */
+      warnThrottled(env, 'stats.delta_parse:' + platform, 'stats.delta_corrupt', e, { platform });
+    }
     return null;
   });
   return vals
@@ -11617,9 +11681,17 @@ async function buildStats(env, days) {
   });
   // 合并成功后清理 delta 键与 dirty 标记，避免 8 天内每次冷读都重复 list/get 已合并的 delta
   if (mergedDeltaKeys.length) {
-    await runPool(mergedDeltaKeys, 5, async (k) => { await env.KV.delete(k).catch(() => null); });
+    await runPool(mergedDeltaKeys, 5, async (k) => {
+      await env.KV.delete(k).catch((e) => {
+        warnThrottled(env, 'stats.delta_delete', 'stats.delta_delete_failed', e, { key: k });
+      });
+    });
   }
-  for (const dk of dirtyToClear) await env.KV.delete(dk).catch(() => null);
+  for (const dk of dirtyToClear) {
+    await env.KV.delete(dk).catch((e) => {
+      warnThrottled(env, 'stats.dirty_delete', 'stats.dirty_delete_failed', e, { key: dk });
+    });
+  }
 
   // 排行只展示当前仍存在的账号：删除账号后历史记录还留在 stat 里，但不再出现在排行
   const currentIds = {};
@@ -12419,7 +12491,7 @@ const PAGE_CSS = `
   .list table button.go:hover{background:var(--pri);border-color:var(--pri);color:var(--pri-ink);opacity:.88}
   .list table button.go:disabled{background:var(--muted);border-color:transparent;color:var(--dim);opacity:1;cursor:not-allowed}
   .list table button.go svg,.list table button.re svg,.list table button[data-info] svg,
-  .list table button[data-reauth] svg,.list table button[data-del] svg,.list table button[data-bal] svg,.list table button[data-machine] svg,
+  .list table button[data-reauth] svg,.list table button[data-bal] svg,.list table button[data-machine] svg,
   .list table button[data-cookie] svg,.list table button[data-mode] svg{
     width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   .list table button.re{color:var(--warn)}
@@ -12430,8 +12502,6 @@ const PAGE_CSS = `
   .list table button[data-reauth]:hover{background:var(--surface);color:var(--txt)}
   .list table button[data-reauth].warn{color:var(--warn)}
   .list table button[data-reauth].warn:hover{background:var(--warn-bg);border-color:transparent;color:var(--warn)}
-  .list table button[data-del]{color:var(--bad)}
-  .list table button[data-del]:hover{background:var(--bad-bg);border-color:transparent;color:var(--bad)}
   .list table button[data-bal]{color:var(--dim)}
   .list table button[data-bal]:hover{background:var(--surface);color:var(--txt)}
   .list table button[data-bal]:disabled{opacity:.5;cursor:progress}
@@ -16342,12 +16412,12 @@ if(nvShowSecrets) nvShowSecrets.onchange = function(){
 };
 
 /* 打开详细设置：只打开弹窗，不静默改渠道开关；开关由用户显式勾选并保存。 */
-function openDetailModal(id, onCheckboxId){
+function openDetailModal(id){
   document.getElementById(id).hidden = false;
 }
 function closeDetailModal(id){ document.getElementById(id).hidden = true; }
 
-function bindDetailModal(prefix, onCheckboxId, statusElId, statusFn){
+function bindDetailModal(prefix, statusElId, statusFn){
   const saveBtn = document.getElementById(prefix + 'ModalSave');
   const testBtn = document.getElementById(prefix + 'ModalTest');
   const msgEl = document.getElementById(prefix + 'ModalMsg');
@@ -16355,7 +16425,6 @@ function bindDetailModal(prefix, onCheckboxId, statusElId, statusFn){
     msgEl.textContent = '保存中…';
     nvSave().then(function(r){
       msgEl.textContent = '已保存 · 当前渠道：' + (r.channels || []).join('、');
-      const cb = document.getElementById(onCheckboxId);
       const st = document.getElementById(statusElId);
       if(st) st.textContent = statusFn();
     }).catch(function(e){ msgEl.textContent = '保存失败：' + (e.message || e); });
@@ -16735,23 +16804,23 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
   if(infoMask) infoMask.addEventListener('click', function(ev){ if(ev.target === this) this.hidden = true; });
 
   const barkDetailBtn = document.getElementById('barkDetailBtn');
-  if(barkDetailBtn) barkDetailBtn.onclick = function(){ openDetailModal('barkModal', 'bkOn'); };
+  if(barkDetailBtn) barkDetailBtn.onclick = function(){ openDetailModal('barkModal'); };
   const barkModalClose = document.getElementById('barkModalClose');
   if(barkModalClose) barkModalClose.onclick = function(){ closeDetailModal('barkModal'); };
   const barkMask = document.getElementById('barkModal');
   if(barkMask) barkMask.addEventListener('click', function(ev){ if(ev.target === this) this.hidden = true; });
-  bindDetailModal('bark', 'bkOn', 'bkStatus', function(){
+  bindDetailModal('bark', 'bkStatus', function(){
     const ok = !!$('#bkKey').value.trim() || $('#bkKey').placeholder === '已配置';
     return statusText(ok, $('#bkOnlyFail').checked);
   });
 
   const emailDetailBtn = document.getElementById('emailDetailBtn');
-  if(emailDetailBtn) emailDetailBtn.onclick = function(){ openDetailModal('emailModal', 'emailOn'); };
+  if(emailDetailBtn) emailDetailBtn.onclick = function(){ openDetailModal('emailModal'); };
   const emailModalClose = document.getElementById('emailModalClose');
   if(emailModalClose) emailModalClose.onclick = function(){ closeDetailModal('emailModal'); };
   const emailMask = document.getElementById('emailModal');
   if(emailMask) emailMask.addEventListener('click', function(ev){ if(ev.target === this) this.hidden = true; });
-  bindDetailModal('email', 'emailOn', 'emailStatus', function(){
+  bindDetailModal('email', 'emailStatus', function(){
     const ok = ($('#emailApiToken').value.trim() || $('#emailApiToken').placeholder === '已配置')
       && $('#emailFrom').value.trim() && $('#emailTo').value.trim();
     return statusText(!!ok, $('#emailOnlyFail').checked);
@@ -16941,18 +17010,17 @@ try{ localStorage.removeItem('signin-admin-pwd'); }catch(e){}
       ? document.activeElement
       : (tr.querySelector('[data-more]') || tr.querySelector('.lab') || null));
     const opsBtn = tr.querySelector('[data-one]');
-    const delBtn = tr.querySelector('[data-del]');
     const infoBtn = tr.querySelector('[data-info]');
     const renameBtn = tr.querySelector('[data-rename]');
     const modeBtn = tr.querySelector('[data-mode]');
-    if(!opsBtn && !delBtn) return;
+    if(!opsBtn) return;
 
-    // 行内已不放删除按钮时，用 data-one 的平台/ID 拼出同样的删除目标
-    const oneParts = opsBtn ? opsBtn.dataset.one.split('|') : null;
+    // 行内已不放删除按钮，删除目标与 data-one 共用平台/ID
+    const oneParts = opsBtn.dataset.one.split('|');
     ctxTarget = {
       platform: null, id: null, label: null,
       oneParts: oneParts,
-      delParts: delBtn ? delBtn.dataset.del.split('|') : (oneParts ? [oneParts[0], oneParts[1]] : null),
+      delParts: [oneParts[0], oneParts[1]],
       infoParts: infoBtn ? infoBtn.dataset.info.split('|') : null,
       renameEl: renameBtn || null,
       modeBtn: modeBtn || null,
@@ -18175,8 +18243,9 @@ function rememberSelfOrigin(env, ctx, origin) {
       await env.KV.put(SELF_ORIGIN_KEY, JSON.stringify({ origin: clean, at: Date.now() }), {
         expirationTtl: SELF_ORIGIN_TTL_SEC,
       });
-    } catch {
+    } catch (e) {
       /* 记不上不影响本次请求 */
+      warnThrottled(env, 'self_origin.remember', 'self_origin.remember_failed', e);
     }
   })());
 }
@@ -18467,7 +18536,9 @@ export default {
             }
             cursor = r.list_complete ? null : r.cursor;
           } while (cursor);
-        } catch { /* 列表失败返回空 */ }
+        } catch (e) { /* 列表失败返回空 */
+          warnThrottled(env, 'sessions.list_failed', 'sessions.list_failed', e);
+        }
         sessions.sort((x, y) => (y.current ? 1 : 0) - (x.current ? 1 : 0) || y.iat - x.iat);
         return json({ sessions, current: currentSid });
       }
@@ -18929,8 +19000,9 @@ export default {
           try {
             // 先 clone 再交给 waitUntil：返回后原响应体会被消费，晚 clone 会抛异常
             ctx.waitUntil(notifyManualFailure(env, platform, res.clone()).catch(() => {}));
-          } catch {
+          } catch (e) {
             /* 通知是旁路，clone 失败不影响签到结果 */
+            warnThrottled(env, 'notify.manual_clone', 'notify.manual_clone_failed', e, { platform });
           }
         }
         return res;
