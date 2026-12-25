@@ -1951,12 +1951,15 @@ function makePlatformKit(spec) {
   async function handleBulkRemove(request, env) {
     const body = await readBody(request);
     if (!body) return json({ error: '请求体JSON格式错误' }, 400);
-    const ids = Array.from(new Set(
+    const allIds = Array.from(new Set(
       (Array.isArray(body.ids) ? body.ids : [])
         .map((x) => String(x ?? '').trim())
         .filter(Boolean)
-    )).slice(0, 100);
-    if (!ids.length) return json({ error: '缺少 ids' }, 400);
+    ));
+    if (!allIds.length) return json({ error: '缺少 ids' }, 400);
+    // 单次请求最多处理 100 条：超出的 ID 明确放进 ignoredIds 交还前端分批，绝不静默截断
+    const ids = allIds.slice(0, 100);
+    const ignoredIds = allIds.slice(100);
     const removed = [];
     const failed = [];
     await runPool(ids, 4, async (id) => {
@@ -1975,9 +1978,9 @@ function makePlatformKit(spec) {
         failed.push(id);
       }
     });
-    logEvent(env, 'info', 'accounts.bulk_remove', { platform, removed: removed.length, failed: failed.length });
+    logEvent(env, 'info', 'accounts.bulk_remove', { platform, removed: removed.length, failed: failed.length, ignored: ignoredIds.length });
     if (removed.length) invalidateStatsCache(env);
-    return json({ ok: true, removed, failed });
+    return json({ ok: true, removed, failed, ignoredIds, partial: failed.length > 0 || ignoredIds.length > 0 });
   }
 
   /** 改备注：昵称取不到时就靠这个，改成什么由用户定 */
@@ -2020,11 +2023,16 @@ function makePlatformKit(spec) {
 
     if (body.all === true) {
       const list = await listAccounts(env);
+      // 游标分批：单次请求约 10 次 KV 操作/账号，50 个账号约 500 次；避免一次调用撞上 1,000 次内部服务操作上限
+      const cursor = Math.max(0, Math.floor(Number(body.cursor) || 0));
+      const limit = Math.max(1, Math.min(50, Math.floor(Number(body.limit) || 50)));
+      const slice = list.slice(cursor, cursor + limit);
+      const next = cursor + limit < list.length ? cursor + limit : null;
       let updated = 0;
       let unchanged = 0;
       let busy = 0;
       let failed = 0;
-      await runPool(list, 4, async (m) => {
+      await runPool(slice, 4, async (m) => {
         // metadata 里已有当前版本 enabled：状态没变的账号直接跳过，省掉整把锁的 KV 开销
         const meta = m.metadata && typeof m.metadata === 'object' ? m.metadata : null;
         if (meta && meta.v === META_VER && typeof meta.enabled === 'boolean' && meta.enabled === enabled) {
@@ -2046,7 +2054,8 @@ function makePlatformKit(spec) {
           failed++;
         }
       });
-      return json({ ok: true, all: true, enabled, total: list.length, updated, unchanged, busy, failed });
+      const partial = busy > 0 || failed > 0;
+      return json({ ok: true, all: true, enabled, total: list.length, updated, unchanged, busy, failed, cursor, next, partial, hasMore: next != null });
     }
 
     const id = String(body.id ?? '').trim();
@@ -9348,23 +9357,33 @@ function platformModules(env) {
   return PLATFORM_KEYS.map((key) => [key, PLATFORM_RUNTIME[key][0], PLATFORM_RUNTIME[key][1](env)]);
 }
 
-/** 全局启停：依次调用各平台的 /api/enable（进程内受信调用） */
-async function setAllAccountsEnabled(env, ctx, enabled) {
+/** 全局启停：依次调用各平台的 /api/enable（进程内受信调用）。
+ *  五个平台共享同一个 invocation 的 1,000 次 KV/内部服务操作预算，因此按平台游标分批：
+ *  调用方可传入 { cursors: { trae: 20, ... }, limit } 继续推进，返回 { platforms, cursors, done }。 */
+async function setAllAccountsEnabled(env, ctx, enabled, { cursors = {}, limit = 20 } = {}) {
   const out = {};
+  const nextCursors = {};
+  const lim = Math.max(1, Math.min(50, Math.floor(Number(limit) || 20)));
   for (const [key, mod, e] of platformModules(env)) {
+    const cur = Math.max(0, Math.floor(Number(cursors && cursors[key]) || 0));
     try {
       const req = new Request('https://internal/api/enable', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ all: true, enabled }),
+        body: JSON.stringify({ all: true, enabled, cursor: cur, limit: lim }),
       });
       const res = await mod.fetch(req, e, trustedCtx(ctx));
       out[key] = await res.json();
+      if (!out[key] || out[key].error) nextCursors[key] = null;
+      else if (out[key].next != null) nextCursors[key] = out[key].next;
+      else nextCursors[key] = null;
     } catch (err) {
-      out[key] = { error: friendlyError(err) };
+      out[key] = { error: friendlyError(err), failed: 0 };
+      nextCursors[key] = null;
     }
   }
-  return out;
+  const done = Object.keys(nextCursors).every((k) => nextCursors[k] == null);
+  return { platforms: out, cursors: nextCursors, done };
 }
 
 /* ------------------------------------------------------------------ */
@@ -11878,6 +11897,9 @@ const PAGE_CSS = `
     height:100%;padding:0 2px;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--dim);
     font-size:11px;font-weight:500;overflow:hidden;white-space:nowrap}
   .bottom-item>span:not(.bi-ico){max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bottom-item .bn-short{display:none}
+  @media (max-width:375px){ .bottom-item .bn-full{display:none} .bottom-item .bn-short{display:inline} }
+  @media (max-width:390px){ .bottom-item>span:not(.bi-ico){font-size:11px} }
   .bottom-item svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;
     stroke-linecap:round;stroke-linejoin:round}
   .bottom-item .bi-ico{display:grid;place-items:center;height:26px;width:44px;border-radius:999px;
@@ -11942,14 +11964,17 @@ const PAGE_CSS = `
   @media (max-width:640px){
     .header-actions{gap:4px}
     .header-actions .chip{display:none}
-    .header-actions .btn-label{display:none}
-    #runAll{padding:0 10px}
+    .header-actions button:not(#runAll) .btn-label{display:none}
+    #runAll{padding:0 9px;max-width:132px}
+    #runAll>svg{display:none}
+    #runAll .btn-label{display:inline-block;max-width:114px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-xs)}
   }
 
   /* ==========================================================================
      页面标题、面板与卡片
      ========================================================================== */
-  .panel{min-width:0;container-type:inline-size}
+  .panel{min-width:0;container-type:inline-size;scroll-margin-top:72px}
+  .card,.page-head{scroll-margin-top:72px}
   .page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px}
   .page-head-text{min-width:0}
   .page-head-text h2{margin:0;font-size:var(--fs-lg);line-height:1.3;font-weight:600;letter-spacing:-.02em}
@@ -11967,7 +11992,7 @@ const PAGE_CSS = `
   .card-head h3{margin:0;font-size:var(--fs-base);letter-spacing:-.005em;color:var(--txt);font-weight:600}
   .card-head h2{margin:0;font-size:var(--fs-base);letter-spacing:-.005em;color:var(--txt);font-weight:600}
   .card-head .meta{font-family:var(--mono);font-size:var(--fs-xs);color:var(--dim);font-variant-numeric:tabular-nums}
-  .table-card{padding:0;overflow:hidden}
+  .table-card{padding:0;overflow:hidden;scroll-margin-top:72px}
   .table-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px 18px 0}
   .table-title{min-width:0}
   .table-title h3{margin:0;font-size:var(--fs-base);font-weight:600;letter-spacing:-.005em}
@@ -11992,7 +12017,8 @@ const PAGE_CSS = `
   /* ==========================================================================
      数据表（shadcn data-table 风格，第三批继续重构结构）
      ========================================================================== */
-  .list{min-width:0;overflow-x:auto}
+  .list{min-width:0}
+  .table-scroll{overflow-x:auto;scrollbar-width:thin}
   .list table{width:100%;border-collapse:separate;border-spacing:0;font-size:var(--fs-sm)}
   .list thead th{background:var(--muted);color:var(--dim);text-align:left;padding:9px 10px;
     font-size:var(--fs-xs);font-weight:500;letter-spacing:0;text-transform:none;white-space:nowrap;
@@ -12079,6 +12105,12 @@ const PAGE_CSS = `
     color:var(--dim);font-size:var(--fs-xs);font-weight:500;box-shadow:none;gap:4px;transition:background .15s,color .15s}
   .list table button:hover{background:var(--surface);border-color:var(--line);color:var(--txt);transform:none;box-shadow:none}
   .list td.ops{white-space:nowrap}
+  @media (min-width:1101px){
+    .list th:last-child,.list td.ops{position:sticky;right:0;z-index:1}
+    .list th:last-child{background:var(--muted)}
+    .list td.ops{background:var(--surface);box-shadow:-8px 0 12px -10px rgba(0,0,0,.18)}
+    .list tr:hover td.ops{background:var(--surface)}
+  }
   .list td.ops button{padding:0 8px}
   .list td.ops button + button{margin-left:2px}
   .op-t{display:inline}
@@ -12224,12 +12256,12 @@ const PAGE_CSS = `
   /* 内容区宽度足够时再并排显示侧栏卡片：侧栏折叠会改变内容宽度，按容器而不是视口判断 */
   .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
   @supports not (container-type: inline-size){
-    @media (min-width:1360px){
+    @media (min-width:1600px){
       .panel-grid{grid-template-columns:minmax(0,1fr) 340px}
       .side-col{grid-template-columns:minmax(0,1fr)}
     }
   }
-  @container (min-width:1040px){
+  @container (min-width:1240px){
     .panel-grid{grid-template-columns:minmax(0,1fr) 340px}
     .side-col{grid-template-columns:minmax(0,1fr)}
   }
@@ -12238,6 +12270,8 @@ const PAGE_CSS = `
   }
   @media (max-width:1100px){
     .sort-sel{display:inline-block}
+    .table-scroll{overflow-x:visible}
+    .list th:last-child,.list td.ops{position:static;box-shadow:none}
     .list table,.list tbody,.list tr,.list td{display:block}
     .list thead{display:none}
     .list tbody{display:grid;gap:10px;padding:0 18px 16px}
@@ -12282,7 +12316,7 @@ const PAGE_CSS = `
   .kpi .v{font-size:var(--fs-xl);font-weight:600;letter-spacing:-.025em;font-variant-numeric:tabular-nums;margin-top:4px;line-height:1.2}
   .kpi .v.bad{color:var(--bad)}
   .kpi .v.ok{color:var(--ok)}
-  .kpi .s{font-size:var(--fs-xs);color:var(--dim);margin-top:3px}
+  .kpi .s{font-size:var(--fs-xs);color:var(--dim);margin-top:3px;text-wrap:balance;min-height:2.6em}
   .card-desc{font-size:var(--fs-xs);color:var(--dim);margin:3px 0 0;line-height:1.5}
   .seg{display:inline-flex;gap:2px;padding:3px;border:1px solid var(--line);border-radius:9px;background:var(--muted)}
   .seg button{height:28px;padding:0 11px;border:0;border-radius:6px;background:transparent;font-size:var(--fs-xs);
@@ -12478,6 +12512,7 @@ const PAGE_CSS = `
     .sheet-item{height:46px}
     .nav-item{height:44px}
     .sort-sel{height:44px}
+    .seg button,.nv-os button{min-height:40px}
     .sw::before{content:"";position:absolute;inset:-10px}
     .list td.sel input{position:relative}
     .list td.sel input::after{content:"";position:absolute;inset:-12px}
@@ -12511,15 +12546,20 @@ function failBadge(a){
   return '<div class="hint hint-bad">⚠️ 连续失败 ' + n + ' 次，建议检查或重新登录</div>';
 }
 
-/* 令牌临期预警：到期时间戳（秒）距今不足 3 天时提示；已过期不提示（签到本身会刷新） */
+/* 令牌临期预警：只认真正的 refreshToken 到期时间（存在 refreshTokenExpiresAt 时）。
+   短效 accessToken（tokenExpiresAt，例如 24h JWT / MiniMax 1h）每次签到都会自动续期，
+   用它在 12h~3d 窗口刷黄标只会制造告警疲劳，不再作为提醒依据。 */
+function refreshTokenLeftMs(a){
+  const raw = Number(a && a.refreshTokenExpiresAt) || 0;
+  if (!raw) return 0;
+  const ms = raw > 1e12 ? raw : raw * 1000;
+  return ms - Date.now();
+}
 function tokenExpiryBadge(a){
-  const exp = Number(a && a.tokenExpiresAt) || 0;
-  if (!exp) return '';
-  const left = exp * 1000 - Date.now();
-  // 短效 accessToken（例如 MiniMax 1 小时）每次签到都会自动续期，不需要临期提醒
-  if (left <= 0 || left > 3 * 86400e3 || left < 12 * 3600e3) return '';
-  const days = Math.ceil(left / 86400e3);
-  return '<div class="hint hint-warn" title="令牌将在 ' + days + ' 天后过期，签到时会自动刷新；若账号长期不用建议重新登录">⏳ 令牌约 ' + days + ' 天后过期</div>';
+  const left = refreshTokenLeftMs(a);
+  if (left <= 0 || left > 3 * 86400e3) return '';
+  const days = Math.max(1, Math.ceil(left / 86400e3));
+  return '<div class="hint hint-warn" title="登录凭据（refreshToken）将在 ' + days + ' 天后过期，建议在此之前重新登录一次">⏳ 登录凭据约 ' + days + ' 天后过期</div>';
 }
 
 /* 状态由服务端按当天判定（signedToday / ranToday），前端不自行推测 */
@@ -12925,11 +12965,11 @@ function opsHtml(p, a){
       : p === 'mm'
         ? '刷新今日签到状态与连签（MiniMax Code 没有余额接口）'
         : '查询平台最新余额（只读，不会签到）';
-  const expMs = (Number(a && a.tokenExpiresAt) || 0) * 1000;
-  const expiring = expMs > 0 && expMs - Date.now() <= 3 * 86400e3 && expMs - Date.now() >= 12 * 3600e3;
+  const expLeft = refreshTokenLeftMs(a);
+  const expiring = expLeft > 0 && expLeft <= 3 * 86400e3;
   const reauthWarn = a.lastState === 'token_dead' || expiring;
   const reauthBtn = '<button data-reauth="' + p + '|' + id + '"' + (reauthWarn ? ' class="warn"' : '')
-    + ' title="重新登录并更新令牌（备注、积分、累计、状态等其他列保持不变）" aria-label="更新令牌">'
+    + ' title="重新登录并更新令牌（备注、积分与累计保持不变；旧的凭证失效/冷却状态将重置以便重试）" aria-label="更新令牌">'
     + ICON_KEY + '<span class="op-t">更新令牌</span></button>';
   const goLabel = off ? '停用' : signed ? '已签' : '签到';
   return '<button class="go" data-one="' + p + '|' + id + '|0" aria-label="' + goLabel + '"'
@@ -13046,7 +13086,14 @@ function enableCell(p, a){
   return '<td class="swcell" data-label="启用"><label class="sw" title="'
     + (on ? '点击停用：下次签到跳过这个账号' : '点击启用') + '">'
     + '<input type="checkbox" data-toggle="' + p + '|' + esc(a.id) + '"' + (on ? ' checked' : '')
-    + ' aria-label="' + (on ? '停用' : '启用') + '账号"><i></i></label></td>';
+    + ' aria-label="启用此账号"><i></i></label></td>';
+}
+/* 导航徽章对读屏器可见文本由这里统一写入整个 tab 按钮的 aria-label，徽章自身 aria-hidden */
+function setTabAria(p, text){
+  const name = (PAGE_META[p] && PAGE_META[p].name) || p;
+  document.querySelectorAll('[data-tab]').forEach(function(b){
+    if(b.dataset.tab === p) b.setAttribute('aria-label', name + '，' + text);
+  });
 }
 function refreshListCount(p, filtered, total){
   const el = document.getElementById('cntFilter-' + p);
@@ -13072,6 +13119,7 @@ function renderAccountTable(p, d, cfg){
   if(lastRunEl) lastRunEl.textContent = lastRunOf(d.accounts);
   const cntEl = document.getElementById(LIST_COUNT_ID[p]);
   if(cntEl) cntEl.textContent = signedCount(d.accounts);
+  setTabAria(p, '今日已签 ' + signedCount(d.accounts) + ' 个，共 ' + (countableAccounts(d.accounts).length) + ' 个可签账号');
   const filtered = sortAccounts(p, filterAccounts(p, d.accounts));
   refreshListCount(p, filtered.length, d.accounts.length);
   if(!d.accounts.length){
@@ -13089,9 +13137,9 @@ function renderAccountTable(p, d, cfg){
   const warn = cfg.banner ? cfg.banner(d) : '';
   box.innerHTML = pendingBanner(p, d) + brokenBanner(p, d) + warn
     + bulkBarHtml(p)
-    + '<table><thead><tr><th class="sel"><input type="checkbox" data-selall="' + p + '" aria-label="全选本页账号"></th>'
+    + '<div class="table-scroll"><table><thead><tr><th class="sel"><input type="checkbox" data-selall="' + p + '" aria-label="全选本页账号"></th>'
     + cfg.cols.map(function(c){ return '<th class="sortable" data-sort="' + c.key + '">' + c.label + ICON_SORT + '</th>'; }).join('')
-    + '<th></th></tr></thead><tbody>'
+    + '<th class="ops"></th></tr></thead><tbody>'
     + pg.rows.map(function(a){
         return '<tr data-id="' + esc(a.id) + '"' + (a.enabled === false ? ' class="off"' : '') + '>'
           + '<td class="sel"><input type="checkbox" data-sel="' + p + '|' + esc(a.id) + '" aria-label="选择此账号"'
@@ -13100,11 +13148,12 @@ function renderAccountTable(p, d, cfg){
           + enableCell(p, a)
           + cfg.rowCells(a, now, p)
           + '</tr>';
-      }).join('') + '</tbody></table>'
+      }).join('') + '</tbody></table></div>'
     + pagerHtml(p, pg)
     + '<div class="thint">' + cfg.footer + '</div>';
   bindDel();
   if(cfg.afterRender) cfg.afterRender(box, p);
+  syncSortSelect(p, cfg.cols);
   bindSort(box, p);
   syncSelAll(p);
   refreshBulkBar(p);
@@ -13466,14 +13515,27 @@ function bulkDelete(p){
     const btn = document.getElementById('bulkDel-' + p);
     if(btn) btn.disabled = true;
     const url = p === 'trae' ? '/trae/api/accounts/bulk-remove' : '/' + p + '/api/bulk-remove';
-    api(url, { method:'POST', body: JSON.stringify({ ids: ids }) })
-      .then(function(r){
+    const allRemoved = [], allFailed = [];
+    let off = 0;
+    const nextChunk = function(){
+      const chunk = ids.slice(off, off + 100);
+      if(!chunk.length) return Promise.resolve();
+      return api(url, { method:'POST', body: JSON.stringify({ ids: chunk }) }).then(function(r){
         const rm = Array.isArray(r && r.removed) ? r.removed : [];
-        if(selectedSet[p]) rm.forEach(function(id){ selectedSet[p].delete(String(id)); });
-        rm.forEach(function(id){ forgetAccountLocal(p, id); });
+        const fl = Array.isArray(r && r.failed) ? r.failed : [];
+        rm.forEach(function(id){ allRemoved.push(id); });
+        fl.forEach(function(id){ allFailed.push(id); });
+        off += 100;
+        return nextChunk();
+      });
+    };
+    nextChunk()
+      .then(function(){
+        if(selectedSet[p]) allRemoved.forEach(function(id){ selectedSet[p].delete(String(id)); });
+        allRemoved.forEach(function(id){ forgetAccountLocal(p, id); });
         statsAt = 0;
-        toast(name + '：已删除 ' + rm.length + ' 个账号'
-          + (r.failed && r.failed.length ? '，失败 ' + r.failed.length + ' 个' : ''));
+        toast(name + '：已删除 ' + allRemoved.length + ' 个账号'
+          + (allFailed.length ? '，失败 ' + allFailed.length + ' 个' : ''));
         return load(p);
       })
       .catch(function(e){ toast(name + '：批量删除失败 ' + String(e.message || e)); })
@@ -13499,21 +13561,67 @@ function setPlatformEnabled(p, enabled){
   const name = API_URL.name[p] || p;
   uiConfirm((enabled ? '启用 ' : '停用 ') + name + ' 的全部账号？'
     + (enabled ? '' : '停用后下一次签到会跳过这些账号。'), function(){
-    api(API_URL.enable[p], { method:'POST', body: JSON.stringify({ all:true, enabled:enabled }) })
-      .then(function(r){
-        toast(name + '：已' + (enabled ? '启用' : '停用') + ' ' + (r.updated || 0) + ' 个');
+    const sum = { updated:0, unchanged:0, busy:0, failed:0 };
+    const step = function(cursor){
+      return api(API_URL.enable[p], { method:'POST', body: JSON.stringify({ all:true, enabled:enabled, cursor:cursor || 0, limit:20 }) })
+        .then(function(r){
+          if(!r || r.error) throw new Error((r && r.error) || '操作失败');
+          sum.updated += r.updated || 0;
+          sum.unchanged += r.unchanged || 0;
+          sum.busy += r.busy || 0;
+          sum.failed += r.failed || 0;
+          if(r.next != null) return step(r.next);
+          return sum;
+        });
+    };
+    step(0)
+      .then(function(s){
+        const extra = [];
+        if(s.unchanged) extra.push('无需变更 ' + s.unchanged + ' 个');
+        if(s.busy) extra.push('处理中未变更 ' + s.busy + ' 个');
+        if(s.failed) extra.push('失败 ' + s.failed + ' 个');
+        toast(name + '：已' + (enabled ? '启用' : '停用') + ' ' + s.updated + ' 个'
+          + (extra.length ? '（' + extra.join('，') + '）' : ''));
         return load(p);
       })
-      .catch(function(e){ showErr(p, e); toast(name + '：操作失败'); });
+      .catch(function(e){ showErr(p, e); toast(name + '：操作失败 ' + String(e.message || e)); });
   });
 }
 
-/* 全局全部启停 */
+/* 全局全部启停：按平台游标分批循环，任何一个平台失败/忙碌都如实汇总提示 */
 function setAllPlatformsEnabled(enabled){
   uiConfirm((enabled ? '启用' : '停用') + '所有平台的账号？'
     + (enabled ? '' : '停用后下一次签到会跳过全部账号。'), function(){
-    api('/api/accounts/enable', { method:'POST', body: JSON.stringify({ enabled:enabled }) })
-      .then(function(){ toast('已' + (enabled ? '启用' : '停用') + '所有平台账号'); return loadAll(); })
+    const sum = { updated:0, unchanged:0, busy:0, failed:0 };
+    const problems = [];
+    const step = function(cursors){
+      return api('/api/accounts/enable', { method:'POST', body: JSON.stringify({ enabled:enabled, cursors:cursors || {}, limit:20 }) })
+        .then(function(r){
+          const plats = (r && r.platforms) || {};
+          Object.keys(plats).forEach(function(k){
+            const x = plats[k] || {};
+            if(x.error){ problems.push((API_URL.name[k] || k) + '：' + x.error); return; }
+            sum.updated += x.updated || 0;
+            sum.unchanged += x.unchanged || 0;
+            sum.busy += x.busy || 0;
+            sum.failed += x.failed || 0;
+          });
+          if(r && r.done === false && r.cursors) return step(r.cursors);
+          return r;
+        });
+    };
+    step({})
+      .then(function(){
+        const extra = [];
+        if(sum.unchanged) extra.push('无需变更 ' + sum.unchanged + ' 个');
+        if(sum.busy) extra.push('处理中未变更 ' + sum.busy + ' 个');
+        if(sum.failed) extra.push('失败 ' + sum.failed + ' 个');
+        if(problems.length) extra.push('异常平台：' + problems.join('；'));
+        const bad = sum.busy > 0 || sum.failed > 0 || problems.length > 0;
+        toast((bad ? '部分完成：' : '已完成：') + (enabled ? '启用' : '停用') + ' ' + sum.updated + ' 个账号'
+          + (extra.length ? '（' + extra.join('，') + '）' : ''));
+        return loadAll();
+      })
       .catch(function(e){ toast('操作失败：' + String(e.message || e)); });
   });
 }
@@ -13633,6 +13741,17 @@ function toggleSort(p, key, dir){
   listPage[p] = 1;
   if(state.data[p]) renderPlatform(p, state.data[p]);
 }
+/* 窄屏排序下拉框与桌面表头共享同一份 cfg.cols 字段清单，避免两份手写选项漂移 */
+function syncSortSelect(p, cols){
+  const sel = document.querySelector('[data-sortsel="' + p + '"]');
+  if(!sel || !cols || !cols.length) return;
+  let html = '<option value="">默认排序</option>';
+  cols.forEach(function(c){
+    html += '<option value="' + esc(c.key) + ':1">' + esc(c.label) + ' ↑</option>'
+      + '<option value="' + esc(c.key) + ':-1">' + esc(c.label) + ' ↓</option>';
+  });
+  sel.innerHTML = html;
+}
 /* 表头排序：只负责把当前排序状态画到表头上，点击后走数据层重排 */
 function bindSort(box, platform){
   const table = box.querySelector('table');
@@ -13657,7 +13776,13 @@ function bindSort(box, platform){
   // 移动端没有表头（≤640px 时 thead 隐藏），用工具栏里的下拉框提供排序入口
   const sel = document.querySelector('[data-sortsel="' + platform + '"]');
   if(sel){
-    sel.value = saved && saved.key && saved.dir ? saved.key + ':' + saved.dir : '';
+    const want = saved && saved.key && saved.dir ? saved.key + ':' + saved.dir : '';
+    let found = !want;
+    if(want){
+      for(let i = 0; i < sel.options.length; i++){ if(sel.options[i].value === want){ found = true; break; } }
+    }
+    if(!found){ state.sort[platform] = null; }
+    sel.value = found ? want : '';
     sel.onchange = function(){
       const v = String(sel.value || '');
       if(!v){ toggleSort(platform, '', 0); return; }
@@ -14224,6 +14349,7 @@ function renderStats(d){
   const filteredName = shownKeys.length < PLATFORM_KEYS.length ? '已筛选平台' : '全部平台';
   // 其它标签显示「已签 / 总数」，这里统一成同一口径
   $('#cntStats').textContent = signedCount(allAccounts());
+  setTabAria('stats', '今日已签 ' + signedCount(allAccounts()));
 
   const KI = {
     today:'<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
@@ -14849,12 +14975,18 @@ function updatePageMeta(p){
   }
 }
 
+const tabScroll = {};
 function switchTab(p){
+  const prev = state.tab;
+  if(prev && prev !== p && typeof window.scrollY === 'number') tabScroll[prev] = window.scrollY;
   state.tab = p;
   document.querySelectorAll('[data-tab]').forEach(function(x){
     const on = x.dataset.tab === p;
     x.classList.toggle('on', on);
-    x.setAttribute('aria-selected', on ? 'true' : 'false');
+    if(x.classList.contains('tab')){
+      x.setAttribute('aria-selected', on ? 'true' : 'false');
+      x.setAttribute('tabindex', on ? '0' : '-1');
+    }
     if(on) x.setAttribute('aria-current', 'page');
     else x.removeAttribute('aria-current');
   });
@@ -14866,20 +14998,27 @@ function switchTab(p){
   const app = document.getElementById('app');
   if(app && app.classList.contains('nav-open') && window.closeSidebarNav) window.closeSidebarNav();
   if(p === 'stats') loadStats();
+  // 每个标签记住自己的滚动位置；首次进入从顶部开始（移动端切 Tab 不再停在上一页底部）
+  const restore = function(){ try { window.scrollTo(0, tabScroll[p] || 0); } catch(e){} };
+  if(typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(restore); else restore();
 }
 
 document.querySelectorAll('[data-tab]').forEach(function(t){
   const p = t.dataset.tab;
   if(!p) return;
   t.setAttribute('aria-controls', 'panel-' + p);
-  t.setAttribute('aria-selected', t.classList.contains('on') ? 'true' : 'false');
+  const isTab = t.classList.contains('tab');
+  if(isTab){
+    t.setAttribute('aria-selected', t.classList.contains('on') ? 'true' : 'false');
+    t.setAttribute('tabindex', t.classList.contains('on') ? '0' : '-1');
+  }
   t.onclick = function(){ switchTab(p); };
 });
 updatePageMeta(state.tab);
 /* 初始加载时同步当前标签的 aria-current/aria-selected，避免读屏器只能在首次点击后才获知当前页 */
 document.querySelectorAll('[data-tab]').forEach(function(t){
   const on = t.dataset.tab === state.tab;
-  t.setAttribute('aria-selected', on ? 'true' : 'false');
+  if(t.classList.contains('tab')) t.setAttribute('aria-selected', on ? 'true' : 'false');
   if(on) t.setAttribute('aria-current', 'page'); else t.removeAttribute('aria-current');
 });
 
@@ -14909,13 +15048,21 @@ function topOpenModal(){
     if(!p) return;
     p.setAttribute('role', 'tabpanel');
     p.setAttribute('aria-label', (PAGE_META[k] || {}).name || k);
+    p.setAttribute('aria-labelledby', 'tab-' + k);
   });
-  // 导航按钮是真正的 tab 语义：父容器 tablist，按钮 tab（配 aria-current/aria-selected）
+  // 侧栏主导航是真正的 tab 语义（tablist / tab + roving tabindex）；
+  // 底部快捷导航保留原生 <nav> 地标角色，只作为按钮 + aria-current 页面切换入口
   document.querySelectorAll('.sidebar .nav-group').forEach(function(g){
     if(g.querySelector('[data-tab]')) g.setAttribute('role', 'tablist');
   });
-  document.querySelectorAll('.bottom-nav').forEach(function(n){ n.setAttribute('role', 'tablist'); });
-  document.querySelectorAll('[data-tab]').forEach(function(t){ t.setAttribute('role', 'tab'); });
+  document.querySelectorAll('.tab[data-tab]').forEach(function(t){
+    t.setAttribute('role', 'tab');
+    if(!t.id) t.id = 'tab-' + t.dataset.tab;
+  });
+  // 所有导航入口在激活时只保留一个 tabindex=0 的 Tab 停靠点（方向键在各自容器内移动焦点）
+  document.querySelectorAll('.sidebar [data-tab], .bottom-nav [data-tab]').forEach(function(t){
+    if(!t.classList.contains('tab')) t.setAttribute('tabindex', '0');
+  });
   // 扫码/设备码状态区与通知弹窗消息补实时播报语义
   ['traeQrStatus','wbQrStatus','qoderQrStatus','mmQrStatus','dbQrStatus','dbSmsStatus'].forEach(function(id){
     const el = document.getElementById(id);
@@ -16932,27 +17079,27 @@ const PAGE_HTML = `<!DOCTYPE html>
             <p class="nav-label">平台</p>
             <button class="tab nav-item on" data-tab="trae" title="Trae" aria-controls="panel-trae">
               <span class="plat-icon">${platformIconSvg('trae', 'side')}</span>
-              <span class="nav-text">Trae</span><b class="nav-count" id="cntTrae" aria-label="已签数量">0</b>
+              <span class="nav-text">Trae</span><b class="nav-count" id="cntTrae" aria-hidden="true">0</b>
             </button>
             <button class="tab nav-item" data-tab="wb" title="WorkBuddy" aria-controls="panel-wb">
               <span class="plat-icon">${platformIconSvg('wb', 'side')}</span>
-              <span class="nav-text">WorkBuddy</span><b class="nav-count" id="cntWb" aria-label="已签数量">0</b>
+              <span class="nav-text">WorkBuddy</span><b class="nav-count" id="cntWb" aria-hidden="true">0</b>
             </button>
             <button class="tab nav-item" data-tab="qoder" title="Qoder" aria-controls="panel-qoder">
               <span class="plat-icon">${platformIconSvg('qoder', 'side')}</span>
-              <span class="nav-text">Qoder</span><b class="nav-count" id="cntQoder" aria-label="已签数量">0</b>
+              <span class="nav-text">Qoder</span><b class="nav-count" id="cntQoder" aria-hidden="true">0</b>
             </button>
             <button class="tab nav-item" data-tab="doubao" title="豆包" aria-controls="panel-doubao">
               <span class="plat-icon">${platformIconSvg('doubao', 'side')}</span>
-              <span class="nav-text">豆包</span><b class="nav-count" id="cntDoubao" aria-label="已签数量">0</b>
+              <span class="nav-text">豆包</span><b class="nav-count" id="cntDoubao" aria-hidden="true">0</b>
             </button>
             <button class="tab nav-item" data-tab="mm" title="MiniMax Code" aria-controls="panel-mm">
               <span class="plat-icon">${platformIconSvg('mm', 'side')}</span>
-              <span class="nav-text">MiniMax Code</span><b class="nav-count" id="cntMm" aria-label="已签数量">0</b>
+              <span class="nav-text">MiniMax Code</span><b class="nav-count" id="cntMm" aria-hidden="true">0</b>
             </button>
             <button class="tab nav-item" data-tab="stats" title="积分统计" aria-controls="panel-stats">
               <svg viewBox="0 0 24 24"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>
-              <span class="nav-text">积分统计</span><b class="nav-count" id="cntStats" aria-label="今日签到的账号">—</b>
+              <span class="nav-text">积分统计</span><b class="nav-count" id="cntStats" aria-hidden="true">—</b>
             </button>
           </div>
 
@@ -17364,7 +17511,7 @@ const PAGE_HTML = `<!DOCTYPE html>
       </button>
       <button class="bottom-item" data-tab="wb" title="WorkBuddy" aria-controls="panel-wb">
         <span class="bi-ico"><span class="plat-icon">${platformIconSvg('wb', 'bottom')}</span></span>
-        <span>WorkBuddy</span>
+        <span><span class="bn-full">WorkBuddy</span><span class="bn-short" aria-hidden="true">WB</span></span>
       </button>
       <button class="bottom-item" data-tab="qoder" title="Qoder" aria-controls="panel-qoder">
         <span class="bi-ico"><span class="plat-icon">${platformIconSvg('qoder', 'bottom')}</span></span>
@@ -18219,9 +18366,12 @@ export default {
         if (typeof body.enabled !== 'boolean') {
           return json({ error: '缺少 enabled（true/false）' }, 400);
         }
-        const en = await setAllAccountsEnabled(env, ctx, body.enabled);
-        logEvent(env, 'info', body.enabled ? 'accounts.enable_all' : 'accounts.disable_all', { platforms: en });
-        return json({ ok: true, enabled: body.enabled, platforms: en });
+        const en = await setAllAccountsEnabled(env, ctx, body.enabled, {
+          cursors: body.cursors && typeof body.cursors === 'object' ? body.cursors : {},
+          limit: body.limit,
+        });
+        logEvent(env, 'info', body.enabled ? 'accounts.enable_all' : 'accounts.disable_all', { done: en.done });
+        return json({ ok: true, enabled: body.enabled, platforms: en.platforms, cursors: en.cursors, done: en.done });
       }
 
       if (path === '/api/run-all' && method === 'POST') {
