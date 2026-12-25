@@ -102,7 +102,7 @@ function statsPayload() {
  *   - 21 个 Trae 账号用于分页；其他平台为空
  *   - 启停/改名/删除会同步修改内存账号，页面随后重新拉列表能看到效果
  */
-async function installMocks(page, { sessionStatus = 200 } = {}) {
+async function installMocks(page, { sessionStatus = 200, jobOutcome = null } = {}) {
   const state = {
     accounts: Array.from({ length: 21 }, (_, i) => traeAccount(i)),
     calls: [],
@@ -157,6 +157,7 @@ async function installMocks(page, { sessionStatus = 200 } = {}) {
     if (path === '/api/jobs/job-e2e') {
       state.jobPolls = (state.jobPolls || 0) + 1;
       if (state.jobPolls < 2) return json({ id: 'job-e2e', status: 'running' });
+      if (jobOutcome) return json({ id: 'job-e2e', ...jobOutcome });
       return json({
         id: 'job-e2e',
         status: 'done',
@@ -866,6 +867,73 @@ test('全部签到走后台任务 202 + 轮询进度，完成后恢复按钮并�
   await expect(page.locator('#runAll')).toBeEnabled();
   await expect(page.locator('#runAll .btn-label')).toHaveText('全部签到');
   expect(errors).toEqual([]);
+});
+
+test('全部签到：job.status=partial 时提示未完整完成而不是全部签到完成', async ({ page }) => {
+  const state = await installMocks(page, {
+    jobOutcome: {
+      status: 'partial',
+      warning: '本轮任务未完整完成：1 个账号本次未处理完（上游响应慢或暂时不可用）。',
+      result: {
+        trae: { results: [{ id: 'a0', label: 'E2E-0', state: 'checked', points: 100 }] },
+        wb: { results: [] },
+        qoder: { results: [] },
+        doubao: { results: [] },
+        mm: { results: [] },
+      },
+    },
+  });
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+  await page.click('#runAll');
+  await expect.poll(() => state.jobPolls || 0).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('#toast')).toContainText('全部签到未完整完成');
+  await expect(page.locator('#toast')).toContainText('本轮任务未完整完成');
+  await expect(page.locator('#runAll')).toBeEnabled();
+});
+
+test('全部签到：结果缺少 wb 平台时提示未完整完成', async ({ page }) => {
+  const state = await installMocks(page, {
+    jobOutcome: {
+      status: 'done',
+      result: {
+        trae: { results: [{ id: 'a0', label: 'E2E-0', state: 'checked', points: 100 }] },
+        qoder: { results: [] },
+        doubao: { results: [] },
+        mm: { results: [] },
+      },
+    },
+  });
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+  await page.click('#runAll');
+  await expect.poll(() => state.jobPolls || 0).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('#toast')).toContainText('全部签到未完整完成');
+  await expect(page.locator('#toast')).toContainText('失败 1 个');
+  await expect(page.locator('#runAll')).toBeEnabled();
+});
+
+test('全部签到：结果带 warning 时提示未完整完成并展示警告', async ({ page }) => {
+  const state = await installMocks(page, {
+    jobOutcome: {
+      status: 'done',
+      result: {
+        warning: '部分平台未完成，请稍后补跑',
+        trae: { results: [{ id: 'a0', label: 'E2E-0', state: 'checked', points: 100 }] },
+        wb: { results: [] },
+        qoder: { results: [] },
+        doubao: { results: [] },
+        mm: { results: [] },
+      },
+    },
+  });
+  await page.goto('/');
+  await expect(page.locator('#list-trae tbody tr')).toHaveCount(20);
+  await page.click('#runAll');
+  await expect.poll(() => state.jobPolls || 0).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('#toast')).toContainText('全部签到未完整完成');
+  await expect(page.locator('#toast')).toContainText('部分平台未完成，请稍后补跑');
+  await expect(page.locator('#runAll')).toBeEnabled();
 });
 
 test('可访问性：关闭按钮、输入框与对话框都有可读名称，登录区是真正的表单', async ({ page }, testInfo) => {

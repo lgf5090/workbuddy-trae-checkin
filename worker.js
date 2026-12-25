@@ -15242,7 +15242,16 @@ function runAllNow(){
         return api('/api/jobs/' + encodeURIComponent(d.jobId)).then(function(job){
           if(!state.tok || seq !== runAllSeq) return null;
           pollErrs = 0;
-          if(job && (job.status === 'done' || job.status === 'partial')) return job.result || {};
+          if(job && (job.status === 'done' || job.status === 'partial')){
+            const res = job.result || {};
+            // 兼容只带 job.status/warning/missing 的响应：把任务级状态合并进结果，
+            // 避免结果对象缺少 partial 标记时被误报成「全部签到完成」
+            const merged = Object.assign({}, res);
+            merged._jobStatus = job.status;
+            if(job.warning && !merged.warning) merged.warning = job.warning;
+            if(job.missing && !merged.missing) merged.missing = job.missing;
+            return merged;
+          }
           if(job && job.status === 'error') throw new Error(job.error || '全部签到失败');
           // 轮询只读任务快照（推进由服务端驱动循环与恢复 Cron 负责），按钮上显示已完成/总账号数
           if(job && job.progress && job.progress.total && btnLabel) btnLabel.textContent = '签到中… ' + job.progress.done + '/' + job.progress.total;
@@ -15263,10 +15272,10 @@ function runAllNow(){
       if(!d || !state.tok || seq !== runAllSeq) return;
       statsAt = 0;
       const byPlat = { trae:[], wb:[], qoder:[], doubao:[], mm:[] };
-      let ok = 0, skip = 0, avail = 0, pending = 0;
+      let ok = 0, skip = 0, avail = 0, pending = 0, missingPlat = false;
       PLATFORM_KEYS.forEach(function(k){
         const r = d[k];
-        if(!r){ byPlat[k].push('该平台本轮未获得执行机会（未执行），请稍后重试'); return; }
+        if(!r){ missingPlat = true; byPlat[k].push('该平台本轮未获得执行机会（未执行），请稍后重试'); return; }
         if(r.error){ byPlat[k].push(r.error); return; }
         (r.results || []).forEach(function(x){
           const st = String(x.state || '');
@@ -15282,11 +15291,14 @@ function runAllNow(){
       });
       const badCount = Object.keys(byPlat).reduce(function(n, k){ return n + byPlat[k].length; }, 0);
       const notifyErr = (d.notifyError && d.notifyError.length) ? '；通知失败：' + d.notifyError.join('；') : '';
-      toast((d.partial ? '全部签到未完整完成' : '全部签到完成') + '：新签 ' + ok + ' 个' + (skip ? '，跳过 ' + skip + ' 个已签' : '')
+      const incomplete = !!(d.partial || d._jobStatus === 'partial' || d.warning || missingPlat
+        || (Array.isArray(d.missing) && d.missing.length));
+      toast((incomplete ? '全部签到未完整完成' : '全部签到完成') + '：新签 ' + ok + ' 个' + (skip ? '，跳过 ' + skip + ' 个已签' : '')
         + (avail ? '，可领取 ' + avail + ' 个（未开启自动领取）' : '')
         + (pending ? '，待处理 ' + pending + ' 个' : '')
         + (badCount ? '，失败 ' + badCount + ' 个（请查看对应平台标签）' : '')
         + (d.warning ? '；' + d.warning : '')
+        + (incomplete && !d.warning ? '；本轮未完整完成，请查看各平台提示或稍后补跑' : '')
         + notifyErr);
       PLATFORM_KEYS.forEach(function(k){
         const r = d[k] || {};
