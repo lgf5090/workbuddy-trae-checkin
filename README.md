@@ -74,6 +74,7 @@
 | Variable        | `RUN_BATCH_SIZE_BY_PLATFORM` | （可选）按平台覆盖分片大小，JSON 形如 `{"trae":4,"wb":8}`，优先于 `RUN_BATCH_SIZE` |
 | Variable        | `LOG_LEVEL` | （可选）结构化日志级别：`debug` / `info` / `warn` / `error` / `silent`，默认 `info`；`silent` 关闭 |
 | Variable        | `BACKUP_KDF_ITERATIONS` | （可选）加密备份导出的 PBKDF2 迭代次数，默认 60,000，钳制在 10,000–100,000（免费版 10ms CPU 下再高易 1102）；导入端兼容最高 2,000,000 次的备份（属已登录可信入口） |
+| Variable        | `KDF_ITERATIONS` | （可选）`SESSION_SECRET`/`INTERNAL_SECRET` 未配置而回退到 `ADMIN_TOKEN` 时，isolate 内派生回退密钥的 PBKDF2-SHA256 迭代次数；默认 100,000，钳制在 10,000–200,000。免费版 10ms CPU 下建议设 `KDF_ITERATIONS=30000` 降低 1102 风险；`/api/version` 会对长度不足、可猜测或复用同一值的 `ADMIN_TOKEN`/`CRON_SECRET`/`INTERNAL_SECRET`/`SESSION_SECRET` 以及越界的 `KDF_ITERATIONS` 返回 `warnings` |
 | Analytics Engine 绑定 | `METRICS` | （可选）运行指标数据集；不绑定自动关闭，见「运行指标」 |
 | Rate Limiting 绑定 | `LOGIN_LIMITER` | （可选，推荐）登录边缘限流，按 IP 计数；`wrangler.jsonc` 已给出 10 次/60 秒示例，不配时自动退回 KV 限流 |
 
@@ -349,7 +350,7 @@ pwsh ./scripts/import-workbuddy-intl.ps1 -WorkerUrl https://signin-all.xxx.worke
 - **账号排行**：谁领得最多、成功/失败天数
 - **导出 CSV**：把逐日数据下载下来，自己再做透视；列跟随图例筛选，筛了哪个平台就只导出哪个平台
 
-统计只读 KV 里的 `<platform>:stat:YYYY-MM-DD` 按天记录、跨平台每日聚合 `stat:all:YYYY-MM-DD`（最近 3 天还会比对分平台日键按 `__at` 取新）、锁冲突 delta `<platform>:statd:*`（合并成功后清理）以及旧版 `<platform>:stat:YYYY-MM` 整月键，**不会额外调用平台接口**，所以打开统计页不消耗签到配额，也不会触发风控。记录里只有状态、到账、余额、备注，不含任何令牌。部分键读取失败时结果会标 `partial` 并附 `warning`，且不会写入 2 分钟缓存。
+统计只读 KV 里的 `<platform>:stat:YYYY-MM-DD` 按天记录、跨平台月度聚合 `stat:all:YYYY-MM`（旧版的 `stat:all:YYYY-MM-DD` 日聚合键已不再写入；30 天查询最多读 2 个月度键，最近 3 天还会额外比对分平台日键按 `__at` 取新）、锁冲突 delta `<platform>:statd:*`（合并成功后清理）以及旧版 `<platform>:stat:YYYY-MM` 整月键（仅月份内存在未命中月度聚合的日期时惰性回读），**不会额外调用平台接口**，所以打开统计页不消耗签到配额，也不会触发风控。记录里只有状态、到账、余额、备注，不含任何令牌。部分键读取失败或月度聚合损坏时结果会标 `partial` 并附 `warning`，且不会写入 2 分钟缓存。
 
 > 「已签但没有新增到账」记 0 分，所以趋势图反映的是**实际到手**，不是「签了几次」。
 
@@ -378,7 +379,7 @@ Workers 免费版每次调用只有 **10ms CPU 时间**（网络等待不计）�
 | > 190 | > 1,000 | > 4,000 | ≈ 50（分片） | ❌ 必须 Workers Paid |
 
 说明：
-- **KV 写**：每账号每天约 7 次（签到结果与令牌落盘 + 日统计桶 + `stat:all` 聚合 + 月度成功位图，Qoder 略多）；`recordStats` 已做幂等比对，无变化不写 KV。批量启停约 10 次 KV 操作/账号（一次性操作，已改为游标分批）。
+- **KV 写**：每账号每天约 7 次（签到结果与令牌落盘 + 日统计桶 + 月度聚合 `stat:all:YYYY-MM` + 月度成功位图，Qoder 略多）；`recordStats` 已做幂等比对，无变化不写 KV。批量启停约 10 次 KV 操作/账号（一次性操作，已改为游标分批）。
 - **固定开销**：每次分步任务每步都有锁、任务快照、统计与通知 pending 的读写，一个 10 步任务累计固定写可达数百次；`/api/jobs/<id>` 轮询只读快照。Cron 3 条 + 每 2 分钟恢复型 Cron 只在有未完成任务时才写 KV。
 - **KV 读与其它每日配额**：每次列表加载（metadata 已就绪、无冷缓存）约 7 次读 + 1 次 `list`；统计页 30 天约 150–200 次操作（并发上限 5）。免费版每天还有 **1,000 次 `delete` 与 1,000 次 `list`** 上限，同一键 **每秒最多 1 次写**（超出会重试等待，账号锁与统计锁已尽量错开）。
 - **子请求与调用次数**：单次 invocation 外部子请求 50 次、Worker 调用最多 32 次（`SELF` 分片也计入）；分片预算不足时剩余账号标 `busy` 留到下一轮，不靠 `ignoredIds`（`/api/run-batch` 只用它交还未处理的多余 ID）。本地兜底会按剩余外部子请求预算截断本分片账号数，超出部分同样留到下一轮。
@@ -639,19 +640,23 @@ npm install
 npm run test:unit         # tests/unit：工具/加密/会话/统计/池/安全/共享管道
 npm run test:integration  # tests/integration：Miniflare 真 KV + workerd + mock 上游
 npm test                  # 顺序执行 unit + integration
-npm run test:e2e:install  # 首次运行 E2E 前安装 Chromium
-npm run test:e2e          # Playwright 前端冒烟（登录/搜索/分页/启停/菜单/统计/侧边栏/底部导航）
+npm run test:e2e:install  # 首次运行 E2E 前安装 Chromium 与 WebKit（Windows 下 WebKit 冒烟较慢）
+npm run test:e2e          # Playwright 前端冒烟（登录/搜索/分页/启停/菜单/统计/侧边栏/底部导航；本机装了 WebKit 时自动追加 Mobile Safari 冒烟）
+npm run test:e2e:webkit   # 只跑 Mobile Safari WebKit 冒烟（登录、账号列表、账号弹窗与踢设备确认文案）
+npm run test:coverage:workerd  # 跑全量集成测试并在 workerd 内采集 V8 精确覆盖率，输出 `.coverage/workerd-report/summary.md`
 npm run lint              # eslint worker.js tests + 页面 JS 独立 ESLint
 npm run dev               # wrangler dev（需要先准备 .dev.vars）
 ```
 
-`.github/workflows/test.yml` 会在 Node 22/24 上跑 `node --check`、`npm audit`（high+，官方 registry，不阻塞）、`npm run lint`、`npm run test:coverage`、`npm run test:integration`、`npm run check:bundle`，并单独跑一个 Playwright E2E job；`.github/dependabot.yml` 每周检查 npm devDependencies 与 GitHub Actions 版本。页面 JS 仍是模板字符串，但 `scripts/lint-page.mjs` 会先把它落盘再用 `eslint.page.config.mjs` 检查重复声明、`const` 重赋值、重复键与未使用变量（warn）等历史白屏根因；后端 eslint 的 `no-unused-vars` 已启用 `args: after-used`。
+`.github/workflows/test.yml` 会在 Node 22/24 上跑 `node --check`、`npm audit`（high+，官方 registry，不阻塞）、`npm run lint`、`npm run test:coverage`、`npm run test:integration`、`npm run check:bundle`，并单独跑一个 Playwright E2E job；`.github/dependabot.yml` 每周检查 npm devDependencies 与 GitHub Actions 版本。页面 JS 仍是模板字符串，但 `scripts/lint-page.mjs` 会先把它落盘再用 `eslint.page.config.mjs` 检查重复声明、`const` 重赋值、重复键与未使用变量（已升为 error）等历史白屏根因；后端 eslint 的 `no-unused-vars` 已启用 `args: after-used`。
 
-E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML` / `PAGE_CSS` / `PAGE_JS` 端出来，所有 `/api/*` 由用例 mock。覆盖登录、21 个账号的分页、搜索、启停 switch、行菜单改名/删除、单账号/平台签到、通知弹窗、统计页以及桌面端排序下拉框 / 操作列可见性等响应式回归；失败时保留截图与 trace。
+E2E 不启动 wrangler、不连 KV：`tests/e2e/server.mjs` 直接把 `PAGE_HTML` / `PAGE_CSS` / `PAGE_JS` 端出来，所有 `/api/*` 由用例 mock。覆盖登录、21 个账号的分页、搜索、启停 switch、行菜单改名/删除、单账号/平台签到、通知弹窗、统计页以及桌面端排序下拉框 / 操作列可见性等响应式回归；失败时保留截图与 trace。本机已安装 WebKit 时全局 `test:e2e` 会自动追加 `webkit-smoke` 项目（iPhone 13 视口，验证登录、列表、账号弹窗与踢设备确认文案）；未安装时自动跳过，不阻塞本地与 CI。批量签到任务结果不完整、缺少平台或带 `warning` 时，页面会明确提示「全部签到未完整完成」并给出补跑提示。
 
 > 本地跑集成测试请**不要并行启动两个 `npm run test:integration`** 或同时重复跑同一个 Miniflare 测试文件：Windows 上多个 `workerd.exe` + 回环代理高并发会出现瞬时 `fetch failed` 或清理挂起（测试脚本已加 `--test-timeout`，夹具 `dispose()` 5 秒超时保护）。
 
 集成测试使用 `tests/integration/helpers.mjs` 启动真实 workerd：KV 是 Miniflare 本地命名空间，Worker 对自身 origin 的 fetch 会回环到同一实例，上游请求通过 `outboundService` mock。已覆盖登录/登出/限流、静态资源与 CSP、五平台 list/rename/remove、统计聚合、通知合并与渠道发送、Cron/scheduled、Trae/WB/Qoder/豆包/MiniMax Code 单账号签到、MiniMax 设备码与 MD5 签名、删除并发竞态、SSRF/非法 region 等。测试按领域拆分，不在一个文件里。
+
+workerd 真实覆盖率由 `npm run test:coverage:workerd` 采集：覆盖率模式下 `helpers.mjs` 改用显式三模块入口（`coverage-entry.mjs` + `coverage-start.mjs` + `worker.js`），在 workerd 内通过 `node:inspector` 的 `Profiler.startPreciseCoverage` 采集 V8 执行计数，每个 harness 在 `dispose()` 前把覆盖率写入 `.coverage/workerd/cov-*.json`；`scripts/coverage-workerd.mjs` 合并全部 dump，输出 `.coverage/workerd-report/summary.json` 与 `summary.md`（业务代码口径已排除 `PAGE_CSS`/`PAGE_JS`/`PAGE_HTML` 内嵌静态资源行，并额外给出全文件参考口径）。已有 dump 时可用 `node scripts/coverage-workerd.mjs --raw <dir>` 只重跑聚合。该模式仅用于本地覆盖率采集，不改变生产部署的兼容标志。
 
 `worker.js` 末尾的 `__test` 导出只给测试用，不含任何密钥。
 
