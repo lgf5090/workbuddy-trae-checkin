@@ -25,6 +25,12 @@ export default [
       'prefer-const': 'error',
       'eqeqeq': ['error', 'always', { null: 'ignore' }],
       'no-unused-vars': ['error', { args: 'none', caughtErrors: 'none', varsIgnorePattern: '^_' }],
+      // 页面脚本同样加结构软护栏：单函数过长或分支过深时给出 warning
+      'complexity': ['warn', 80],
+      'max-depth': ['warn', 6],
+      'max-params': ['warn', 8],
+      'max-nested-callbacks': ['warn', 5],
+      'max-lines-per-function': ['warn', { max: 300, skipBlankLines: true, skipComments: true }],
     },
   },
 ];

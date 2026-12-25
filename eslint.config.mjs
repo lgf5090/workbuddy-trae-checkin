@@ -40,6 +40,12 @@ export default [
       'no-var': 'error',
       'prefer-const': 'error',
       'eqeqeq': ['error', 'always', { null: 'ignore' }],
+      // 单文件 Worker 的结构质量软护栏：只告警不阻断，提示继续膨胀的函数/分支
+      'complexity': ['warn', 100],
+      'max-depth': ['warn', 8],
+      'max-params': ['warn', 8],
+      'max-nested-callbacks': ['warn', 5],
+      'max-lines-per-function': ['warn', { max: 500, skipBlankLines: true, skipComments: true }],
     },
   },
 ];
